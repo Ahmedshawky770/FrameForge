@@ -430,6 +430,8 @@ scrub_latency() -> LatencyInfo
 player_load(src: String) -> PlayerState
 player_play_pause() -> PlayerState
 player_seek(seconds: f64) -> PlayerState
+player_play_window(start: f64, end: f64) -> u64
+player_clear_window() -> ()
 player_set_speed(rate: f64) -> PlayerState
 player_set_volume(volume: f64) -> PlayerState
 player_set_muted(muted: bool) -> PlayerState
@@ -445,6 +447,7 @@ player_get_volume() -> Option<f64>
 player_get_speed() -> Option<f64>
 player_is_wayland() -> bool
 player_resize_child_window(x: i32, y: i32, width: u32, height: u32) -> ()
+player_set_child_window_visible(visible: bool) -> ()
 
 // Subtitles
 player_get_tracks() -> Vec<TrackInfoResponse>
@@ -467,7 +470,10 @@ save_project_dialog() -> Option<String>
 load_project_dialog() -> Option<String>
 open_file_dialog() -> Option<String>
 open_video_files_dialog() -> Option<Vec<String>>
-project_delete_ranges(source_path: Option<String>, duration: f64, delete_ranges: Vec<(f64, f64)>) -> String
+project_delete_ranges(source_path: String, duration: f64, delete_ranges: Vec<(f64, f64)>) -> String
+project_export_delete_ranges(source_path: String, duration: f64, delete_ranges: Vec<(f64, f64)>, output_path: String) -> ()
+split_video(source_path: String, segments: Vec<SplitSegment>) -> ()
+project_export_encoder() -> Option<String>
 media_probe_duration(path: String) -> Option<f64>
 ```
 

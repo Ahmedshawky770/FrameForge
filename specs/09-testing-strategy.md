@@ -2,7 +2,7 @@
 
 ## 9.1 Media corpus
 Test files (committed via Git LFS or fetched by checksum at test time; not large binaries in repo):
-- `test-video.mp4` — 1080p H.264, general playback test (committed, 216 MB)
+- `test-video.mp4` — 1080p H.264, general playback test (external/LFS; not committed in repo)
 - `all-intra.mp4` — all-intra, every frame is a keyframe; tests lossless cut at any point.
 - `long-gop.ts` — MPEG-TS, long GOP, no index; tests partial-index fallback.
 - `4k-hevc.mkv` — 4K HEVC; tests HW decode path, RAM, 4K scrub.
@@ -11,7 +11,7 @@ Test files (committed via Git LFS or fetched by checksum at test time; not large
 - `arabic-sub.mkv` — libass Arabic subtitle with shaping + RTL; tests subtitle rendering.
 - `different-fps.mp4` + `different-res.mp4` — merge compatibility matrix inputs.
 
-Corpus manifest `test-media/corpus.yaml` with sha256 checksums; tests download/generate if missing.
+Corpus manifest `test-media/corpus.yaml` with sha256 checksums; tests download/generate if missing (not present in repo yet).
 
 ## 9.2 Golden-frame tests
 - Decode a known frame at a known PTS from `all-intra.mp4`; compare pixel hash to golden hash.

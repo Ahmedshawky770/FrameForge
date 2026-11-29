@@ -39,7 +39,7 @@ For each matrix entry:
 
 ### Video Playback Test
 1. Launch FrameForge: `frameforge`
-2. Load a test file: `test-media/test-video.mp4` (1080p H.264)
+2. Load a test file: `test-media/test-video.mp4 (external)` (1080p H.264)
 3. Verify:
    - Video displays without black frames
    - Audio plays with correct A/V sync
@@ -72,11 +72,11 @@ For each matrix entry:
 | 4 | NVENC not available on consumer NVIDIA | 5, 6, 11, 12 | Use software x264 fallback |
 | 5 | X11 child window resize race | All X11 entries | Frontend calls `player_resize_child_window` on resize |
 
-## Test Files
+## Test Files (external/LFS; not committed in this repo)
 
 | File | Codec | Resolution | Frame Rate | Purpose |
 |------|-------|------------|------------|---------|
-| test-media/test-video.mp4 | H.264 | 1920x1080 | 60 fps | General playback |
+| test-media/test-video.mp4 (external) | H.264 | 1920x1080 | 60 fps | General playback |
 | test-media/all-intra.mp4 | H.264 (all-intra) | 1920x1080 | 30 fps | Keyframe snapping |
 | test-media/long-gop.ts | MPEG-2 | 1920x1080 | 25 fps | Partial-index fallback |
 | test-media/4k-hevc.mkv | HEVC | 3840x2160 | 30 fps | 4K HW decode |

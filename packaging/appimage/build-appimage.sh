@@ -43,8 +43,8 @@ chmod +x "${APPDIR}/AppRun"
 cp "${PROJECT_DIR}/packaging/debian/frameforge.desktop" "${APPDIR}/usr/share/applications/frameforge.desktop"
 
 # Copy icon (placeholder - replace with real icon)
-if [ -f "${PROJECT_DIR}/apps/tauri-app/icons/icon.png" ]; then
-    cp "${PROJECT_DIR}/apps/tauri-app/icons/icon.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/frameforge.png"
+if [ -f "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/icon.png" ]; then
+    cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/icon.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/frameforge.png"
 fi
 
 # Step 3: Bundle runtime dependencies

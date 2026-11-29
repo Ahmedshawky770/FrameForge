@@ -11,8 +11,6 @@ FrameForge/
 ├── kilo.json                       # Kilo project config
 ├── Cargo.toml                      # Workspace root manifest
 ├── Cargo.lock                      # Locked dependencies
-├── rust-toolchain.toml             # Pin Rust toolchain
-├── justfile                        # Task runner (build, test, bench, pkg)
 ├── README.md                       # Deliverable 11
 ├── LICENSE                         # GPL-3.0-or-later with LGPL exceptions
 ├── CONTRIBUTING.md                 # Contribution guidelines
@@ -66,19 +64,18 @@ FrameForge/
 │       │   ├── commands/
 │       │   │   ├── mod.rs
 │       │   │   ├── locale_theme.rs # locale_get/set, theme_get/set
-│       │   │   ├── player.rs       # player_load, player_play_pause, player_seek, player_set_speed, player_set_volume, player_set_muted, player_step_frame, player_toggle_fullscreen, player_state, player_get_last_error, player_set_hwdec, player_get_hwdec, player_set_vo, player_get_vo, player_get_volume, player_get_speed, player_is_wayland, player_resize_child_window
+│       │   ├── player.rs       # player_load, player_play_pause, player_seek, player_play_window, player_clear_window, player_set_speed, player_set_volume, player_set_muted, player_step_frame, player_toggle_fullscreen, player_state, player_get_last_error, player_set_hwdec, player_get_hwdec, player_set_vo, player_get_vo, player_get_volume, player_get_speed, player_is_wayland, player_resize_child_window, player_set_child_window_visible, player_set_fullscreen
 │       │   │   ├── scrub.rs        # player_scrub_seek, player_scrub_next_frame, player_scrub_prev_frame, scrub_latency
 │       │   │   ├── subtitle.rs     # player_get_tracks, player_select_subtitle_track, player_disable_subtitles, player_set_subtitle_visibility, player_set_subtitle_delay, player_load_subtitle, open_subtitle_dialog
-│       │   │   └── project.rs      # project_compatibility, project_save, project_load, project_export, project_export_cancel, project_export_progress, save_file_dialog, save_project_dialog, load_project_dialog, open_file_dialog, open_video_files_dialog, project_delete_ranges, media_probe_duration
+│       │   │   └── project.rs      # project_compatibility, project_save, project_load, project_export, project_export_cancel, project_export_progress, project_export_encoder, save_file_dialog, save_project_dialog, load_project_dialog, open_file_dialog, open_video_files_dialog, project_delete_ranges, project_export_delete_ranges, split_video, media_probe_duration
 │       │   ├── setup.rs            # Wayland detection, X11 XID extraction, X11 child window creation (XCreateSimpleWindow)
 │       │   ├── state.rs            # WindowXidState, WaylandState, LocaleState, ThemeState, ScrubState, LatencySamples, ExportState, TrackInfoResponse, CompatibilityInfo
 │       │   ├── mpris.rs            # MPRIS D-Bus (org.mpris.MediaPlayer2) via zbus: Root, Player, TrackList interfaces
 │       │   └── capabilities.json   # Tauri capabilities (auto-generated)
-│       ├── src/                    # frontend (vanilla JS + Vite)
-│       │   ├── main.js             # app entry, Tauri command imports, event listeners
-│       │   ├── index.html          # UI: video surface, transport controls, timeline, track panel, export dialog
-│       │   └── styles/
-│       │       └── main.css        # styling with CSS custom properties, RTL support
+│       ├── index.html              # UI: video surface, transport controls, timeline, track panel, export dialog (all CSS/JS inline; no src/ dir)
+│       ├── assets/                 # logo-sm.png etc.
+│       ├── dist/                   # Vite build output (frontendDist)
+│       └── vite.config.js          # Vite config
 │
 ├── packages/                       # npm workspace
 │   └── media-player/               # playback-only web component `<media-player>`
@@ -101,21 +98,12 @@ FrameForge/
 │   ├── Cargo.toml
 │   └── src/main.rs                 # p50/p95 scrub latency, export throughput, RAM
 │
-├── test-media/                     # media corpus (not committed large files; LFS or script)
-│   ├── corpus.yaml                 # list of test files + checksums
-│   ├── test-video.mp4              # 1080p H.264 test file
-│   ├── all-intra.mp4               # (expected) all-intra for keyframe testing
-│   ├── long-gop.ts                 # (expected) MPEG-TS long GOP
-│   ├── 4k-hevc.mkv                 # (expected) 4K HEVC
-│   ├── vfr.mkv                     # (expected) VFR
-│   ├── mixed-audio.mkv             # (expected) multiple audio tracks
-│   └── arabic-sub.mkv              # (expected) Arabic subtitles
+├── test-media/                     # external/LFS (not committed in repo; corpus/checksums not present)
 │
-├── docs/                           # user-facing docs (ADR summaries, API guide)
 └── packaging/
     ├── debian/                     # .deb packaging (control, rules, install)
     ├── appimage/                   # AppImage recipe
-    └── flatpak/                    # Flatpak (evaluation only)
+    # (no flatpak/ directory in repo; evaluation only in packaging/README.md)
 ```
 
 Folder conventions:

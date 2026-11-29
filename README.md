@@ -8,7 +8,7 @@ Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + 
 - You want a playback-only web component for your site (no cut/merge in browser).
 
 ## Scope (v1)
-**In:** playback, precision scrubbing, multi-segment cut (keep/remove), ordered merge, lossless stream-copy or re-encode export, EDL JSON projects, keyboard shortcuts, Arabic/RTL UI, `<media-player>` web component (playback only), MPRIS D-Bus integration, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass.
+**In:** playback, precision scrubbing, multi-segment cut (keep/remove), split at playhead, delete-ranges, ordered merge, preview edited/original + around-cut, undo/redo, lossless stream-copy or re-encode export, encoder selection (Copy/x264/x265/SVT-AV1/VAAPI/NVENC) + quality presets, EDL JSON projects, keyboard shortcuts, theme toggle, diagnostics, Arabic/RTL UI, `<media-player>` web component (playback only), MPRIS D-Bus integration, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass.
 **Out:** effects/transitions/color grading, DRM, streaming service, library management, Windows/macOS in v1, zero-copy across WebView boundary.
 
 ## Honest limitations
@@ -105,7 +105,21 @@ let mut exec: Box<dyn ExportExecutor> = if plan.merge_plan.lossless {
 exec.run(&plan, |p| println!("{:.1}%", p), cancel_token)?;
 ```
 
-## Supported formats (container/codec, via libav)
+## Keyboard shortcuts (desktop app)
+| Key | Action |
+|-----|--------|
+| Space | Play/Pause |
+| ← / → | Step 1s (RTL-aware) |
+| ↑ / ↓ | Volume ±5% |
+| J / K / L | Seek -10s / Play-Pause / Seek +10s |
+| P | Toggle edited/original preview |
+| O | Open file |
+| F | Fullscreen toggle |
+| Esc | Exit fullscreen |
+| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / Redo |
+| Double-click time display | Edit time |
+
+## ## Supported formats (container/codec, via libav)
 MKV, MP4, MPEG-TS, WebM, MOV, AVI. Codecs: H.264, H.265/HEVC, VP8, VP9, AV1, MPEG-2, MPEG-4 Part 2; audio AAC, MP3, Opus, Vorbis, FLAC, PCM. Subtitles via libass. Actual support depends on FFmpeg build (system FFmpeg 4.4.2 on Ubuntu 22.04).
 
 ## License

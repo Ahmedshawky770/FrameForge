@@ -14,10 +14,10 @@ Linux only. Primary targets: Pop!_OS 22.04 and current release, GNOME and COSMIC
 ## Core features (v1)
 1. **Player**: play/pause/seek/speed/volume, audio tracks, subtitles (Arabic shaping + RTL via libass through libmpv), fullscreen, keyboard shortcuts, frame step, MPRIS D-Bus integration.
 2. **Precision scrubbing**: frame-accurate preview while dragging the timeline via latest-wins seek-and-decode.
-3. **Cut**: one or more non-overlapping segments; "keep these segments" or "remove these segments" modes via keyframe snapping.
-4. **Merge**: ordered, reorderable clip list with optional per-clip trim; compatibility analyzer with human-readable reasons.
+3. **Cut**: one or more non-overlapping segments; "keep these segments" or "remove these segments" modes via keyframe snapping; split at playhead; delete-ranges.
+4. **Merge**: ordered, reorderable clip list with optional per-clip trim; compatibility analyzer with human-readable reasons; preview edited/original + around-cut.
 5. **Export**: lossless stream-copy (keyframe-aligned cuts only) or re-encode (libav, VAAPI/NVENC hw, x264/x265/SVT-AV1 sw fallback), quality presets, normalization, compatibility analyzer, atomic output (temp file + rename), disk-space precheck, progress events, cancellation.
-6. **Project model**: serializable EDL as JSON with save/load and undo/redo (command pattern in edit-engine).
+6. **Project model**: serializable EDL as JSON with save/load and undo/redo (command pattern in edit-engine); theme toggle; diagnostics panel.
 7. **Web component `<media-player>`**: playback only, tiered strategy (native `<video>` -> MSE remux -> WebCodecs + JS/WASM demuxer -> "unsupported" message).
 8. **UI languages**: English and Arabic, runtime-switchable, RTL with mirroring table.
 9. **Hardware diagnostics**: VAAPI/NVDEC/NVENC detection with rejection reasons.

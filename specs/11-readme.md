@@ -53,7 +53,7 @@ apps/tauri-app/ (Tauri 2 GUI)
   src-tauri/commands/  → Tauri #[command] handlers
   src-tauri/setup.rs   → Wayland detect, X11 child window
   src-tauri/mpris.rs   → MPRIS D-Bus (zbus)
-  src/                 → vanilla JS + Vite frontend
+  index.html           → UI (all CSS/JS inline); dist/ → Vite build output
 
 packages/media-player/ (npm web component)
   src/index.ts      → <media-player> custom element
@@ -92,6 +92,8 @@ Container = Mp4 | Mkv | Ts
 | `player_load` | `src: String` | `PlayerState` |
 | `player_play_pause` | — | `PlayerState` |
 | `player_seek` | `seconds: f64` | `PlayerState` |
+| `player_play_window` | `start, end: f64` | `u64` |
+| `player_clear_window` | — | `()` |
 | `player_set_speed` | `rate: f64` | `PlayerState` |
 | `player_set_volume` | `volume: f64` | `PlayerState` |
 | `player_set_muted` | `muted: bool` | `PlayerState` |
@@ -107,6 +109,7 @@ Container = Mp4 | Mkv | Ts
 | `player_get_speed` | — | `Option<f64>` |
 | `player_is_wayland` | — | `bool` |
 | `player_resize_child_window` | `x, y, width, height` | `()` |
+| `player_set_child_window_visible` | `visible: bool` | `()` |
 | `player_scrub_seek` | `path, seconds` | `ScrubFrameResult { data_url, width, height, pts_seconds, latency_ms }` |
 | `player_scrub_next_frame` | — | `ScrubFrameResult` |
 | `player_scrub_prev_frame` | — | `ScrubFrameResult` |
@@ -130,6 +133,9 @@ Container = Mp4 | Mkv | Ts
 | `open_file_dialog` | — | `Option<String>` |
 | `open_video_files_dialog` | — | `Option<Vec<String>>` |
 | `project_delete_ranges` | `source_path, duration, delete_ranges` | `String` (EDL JSON) |
+| `project_export_delete_ranges` | `source_path, duration, delete_ranges, output_path` | `()` |
+| `split_video` | `source_path, segments` | `()` |
+| `project_export_encoder` | — | `Option<String>` (last encoder report) |
 | `media_probe_duration` | `path` | `Option<f64>` |
 
 ## Frontend → Backend Data Flow

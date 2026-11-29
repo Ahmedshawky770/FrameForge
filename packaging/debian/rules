@@ -25,7 +25,7 @@ override_dh_auto_install:
 	install -m 0755 -d debian/frameforge/usr/share/icons/hicolor/256x256/apps
 	install -m 0755 target/release/frameforge-tauri-app debian/frameforge/usr/bin/frameforge
 	install -m 0644 packaging/debian/frameforge.desktop debian/frameforge/usr/share/applications/frameforge.desktop
-	install -m 0644 apps/tauri-app/icons/icon.png debian/frameforge/usr/share/icons/hicolor/256x256/apps/frameforge.png
+	install -m 0644 apps/tauri-app/src-tauri/icons/icon.png debian/frameforge/usr/share/icons/hicolor/256x256/apps/frameforge.png
 
 override_dh_auto_clean:
 	cd $(CURDIR)/.. && cargo clean

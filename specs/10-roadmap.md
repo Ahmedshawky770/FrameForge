@@ -38,7 +38,7 @@ Work:
 Acceptance:
 - App launches and plays a file on X11 and Wayland.
 - Language switch en<->ar at runtime flips direction and strings.
-- Keyboard shortcuts (space, arrows, J/K/L, I/O, S, Delete) work.
+- Keyboard shortcuts (Space, ←/→, ↑/↓, J/K/L, P, O, F, Esc, Ctrl+Z/Y) work.
 - MPRIS controls work from system media indicator.
 **Status: COMPLETE** (implemented in `apps/tauri-app`)
 
@@ -60,7 +60,7 @@ Work:
 - `edit-engine` planning, `export-engine` stream-copy executor with timestamp rebasing.
 - EDL JSON schema, save/load projects, undo/redo command pattern (in edit-engine).
 - Cut modes: keep/remove segments, keyframe-aligned cut points shown to user.
-- `project_delete_ranges` command for remove-ranges workflow.
+- `project_delete_ranges` command for remove-ranges workflow; `split_video` for split-at-playhead export.
 - Atomic output (temp + rename), disk-space precheck, progress, cancellation.
 Acceptance:
 - Lossless export of `all-intra.mp4` segments is bit-identical to source segments (ffprobe compare).
