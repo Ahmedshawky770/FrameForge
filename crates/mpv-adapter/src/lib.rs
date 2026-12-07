@@ -404,6 +404,26 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// Set A/V sync offset via mpv's `audio-delay` property (seconds).
+    ///
+    /// Per the mpv manual: **positive values delay the audio** (it is heard
+    /// later), **negative values delay the video** (audio is heard earlier).
+    /// This is the correct lever for a file whose audio leads the picture:
+    /// a positive value pushes the audio back to match the video.
+    ///
+    /// Playback-only: this does not modify the source file.
+    pub fn set_audio_delay(&mut self, seconds: f64) -> Result<()> {
+        self.inner
+            .set_property("audio-delay", seconds)
+            .map_err(|e| FrameForgeError::Probe(format!("audio delay failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Get the current A/V sync offset (mpv `audio-delay`) in seconds.
+    pub fn get_audio_delay(&self) -> Option<f64> {
+        self.inner.get_property("audio-delay").ok()
+    }
+
     /// Set the X11 window ID that mpv should render into (wid).
     /// Must be called before `load` to embed video in a specific window.
     pub fn set_wid(&mut self, wid: u64) {

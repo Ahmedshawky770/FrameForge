@@ -182,6 +182,17 @@ pub fn player_set_subtitle_delay_inner(
     p.set_subtitle_delay(seconds)
 }
 
+/// Set A/V sync offset via mpv `audio-delay` (seconds).
+/// Positive = audio later (use when audio leads the picture).
+pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64) {
+    let _ = p.set_audio_delay(seconds);
+}
+
+/// Get the current A/V sync offset (mpv `audio-delay`) in seconds.
+pub fn player_get_audio_delay_inner(p: &MpvPlayer) -> Option<f64> {
+    p.get_audio_delay()
+}
+
 /// Get last error message from mpv
 pub fn player_last_error(p: &MpvPlayer) -> String {
     p.last_error()

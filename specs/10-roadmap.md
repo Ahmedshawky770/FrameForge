@@ -86,6 +86,7 @@ Acceptance:
 ## P6 — Polish + web component + packaging + docs
 Work:
 - Subtitles (libass Arabic shaping + RTL), shortcuts, a11y (ARIA, focus order, contrast), MPRIS.
+- A/V sync (audio-lead correction): global + per-range additional offsets, playback (mpv `audio-delay`) and export (baked via forced re-encode). See `specs/13-av-sync.md`.
 - Web component `<media-player>` playback only, tiered strategy, npm publish.
 - .deb for Pop!_OS/Ubuntu 22.04+24.04; AppImage; Flatpak evaluation.
 - GitHub Actions build + smoke test; README; docs.

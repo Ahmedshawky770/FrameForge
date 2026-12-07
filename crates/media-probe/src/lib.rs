@@ -56,7 +56,7 @@ pub enum StreamKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamInfo {
     pub index: u32,
     pub kind: StreamKind,
@@ -72,6 +72,9 @@ pub struct StreamInfo {
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
     pub profile: Option<String>,
+    /// Stream start timestamp in seconds, if the container declares one.
+    /// `None` when the value is `AV_NOPTS_VALUE`.
+    pub start_time: Option<f64>,
     pub extradata: Option<Vec<u8>>,
 }
 
@@ -173,6 +176,18 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
     // decisions should be based on.
     let fps = stream.rate();
 
+    // Stream start timestamp (seconds). `start_time()` returns the raw value in
+    // the stream time base, or `AV_NOPTS_VALUE` when the container does not
+    // declare one. Convert to seconds; treat NOPTS as absent.
+    let start_time = {
+        let st = stream.start_time();
+        if st == ffmpeg_next::ffi::AV_NOPTS_VALUE {
+            None
+        } else {
+            Some(st as f64 * (time_base.0 as f64 / time_base.1 as f64))
+        }
+    };
+
     // Read width/height/format/sample_rate/channels via unsafe FFI
     // SAFETY: codecpar is a reference to ffmpeg_next::codec::Parameters obtained from
     // stream.parameters(), which borrows the InputContext (ictx). The InputContext is
@@ -240,6 +255,7 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
         sample_rate,
         channels,
         profile: None,
+        start_time,
         extradata: unsafe {
             let ptr = codecpar.as_ptr();
             if ptr.is_null() || (*ptr).extradata.is_null() || (*ptr).extradata_size <= 0 {
@@ -302,6 +318,31 @@ pub fn probe(path: &Path) -> Result<ProbeResult, FrameForgeError> {
             bit_rate,
         },
     })
+}
+
+/// Suggest an A/V sync offset (seconds) from the container's per-stream
+/// `start_time` values.
+///
+/// Returns `Some(delta)` where `delta = audio_start - video_start`:
+/// - `delta > 0`  -> the audio stream starts *after* the video (audio lags).
+/// - `delta < 0`  -> the audio stream starts *before* the video (audio leads).
+///
+/// IMPORTANT: this is a **hint only**. mpv already applies container start
+/// offsets during playback, so feeding this value straight into `audio-delay`
+/// can double-correct a file that is actually in sync. Callers must surface it
+/// as a *suggestion* for the user to accept or ignore, never apply it silently.
+/// Returns `None` when either stream is missing or has no declared start time.
+pub fn detect_av_offset(path: &Path) -> Option<f64> {
+    let probed = probe(path).ok()?;
+    let video = probed
+        .streams
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)?;
+    let audio = probed
+        .streams
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio)?;
+    Some(audio.start_time? - video.start_time?)
 }
 
 /// Build a keyframe index for the whole file by reading its packet table.

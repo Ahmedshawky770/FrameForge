@@ -301,6 +301,80 @@
       pointer-events: none !important;
     }
 
+    #avsync-input {
+      width: 5.5em;
+      text-align: center;
+    }
+    .avsync-unit {
+      opacity: 0.7;
+      font-size: 0.85em;
+    }
+    .avsync-note {
+      font-size: 0.8em;
+      opacity: 0.7;
+      margin: 2px var(--space-2, 8px);
+    }
+    /* ---- Sync panel layout ---- */
+    #panel-sync .sync-block { margin-bottom: var(--space-4); }
+    #panel-sync .sync-label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      font-weight: 600;
+      margin-bottom: var(--space-2);
+    }
+    #panel-sync .sync-stepper {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    #panel-sync .sync-stepper #avsync-input {
+      width: 6em;
+      text-align: center;
+    }
+    #panel-sync .sync-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    #panel-sync .sync-grid label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    #panel-sync .sync-grid input {
+      width: 100%;
+      box-sizing: border-box;
+      font-size: var(--text-xs);
+    }
+    #panel-sync .sync-offset {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      min-width: 0;
+    }
+    #panel-sync .sync-offset input { width: 100%; min-width: 0; }
+    #panel-sync .sync-add { grid-column: 1 / -1; width: 100%; margin-top: var(--space-1); }
+    #panel-sync .sync-export { width: 100%; margin-top: var(--space-2); }
+    #sync-ranges-list { list-style: none; padding: 0; margin: var(--space-2) 0 0; }
+    #sync-ranges-list li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding: var(--space-1) var(--space-2);
+      margin-bottom: var(--space-1);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      font-size: var(--text-xs);
+    }
+    #sync-ranges-list li .icon {
+      padding: var(--space-1);
+      min-width: auto;
+      flex: 0 0 auto;
+    }
+
     #video-progress-bar {
       width: 100%;
       height: 6px;
@@ -1561,7 +1635,7 @@
       .clip-item { flex-wrap: wrap; }
     }
   </style>
-  <script type="module" crossorigin src="/assets/index-Dg2V8j0h.js"></script>
+  <script type="module" crossorigin src="/assets/index-B7EZJ_d1.js"></script>
 </head>
 <body>
   <a id="skip-to-content" href="#app" data-i18n="skip.content">Skip to main content</a>
@@ -1661,6 +1735,7 @@
         <button class="panel-tab" id="tab-ranges" data-tab="ranges" role="tab" aria-selected="false" aria-controls="delete-ranges-section" data-i18n="tab.ranges">Ranges</button>
         <button class="panel-tab" id="tab-export" data-tab="export" role="tab" aria-selected="false" aria-controls="panel-export" data-i18n="tab.export">Export</button>
         <button class="panel-tab" id="tab-split" data-tab="split" role="tab" aria-selected="false" aria-controls="panel-split" data-i18n="tab.split">Split</button>
+        <button class="panel-tab" id="tab-sync" data-tab="sync" role="tab" aria-selected="false" aria-controls="panel-sync" data-i18n="tab.sync">Sync</button>
       </div>
 
       <!-- Delete ranges section -->
@@ -1699,6 +1774,43 @@
         </div>
         <ul id="split-list" role="list"></ul>
         <button id="btn-split-export" class="primary" data-i18n="btn.splitExport">Split & Export</button>
+      </div>
+
+      <!-- A/V sync section -->
+      <div id="panel-sync" data-tab-panel="sync" class="panel-section" role="tabpanel" aria-labelledby="tab-sync">
+        <h4 data-i18n="label.avsync">A/V Sync</h4>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.avsync">A/V Sync</div>
+          <div class="sync-stepper" id="avsync-row" data-i18n-title="title.avsync" title="Fix audio ahead/behind the picture (playback only)">
+            <button id="btn-audio-earlier" class="icon" disabled aria-label="Audio earlier" title="Audio earlier (playback only)" data-i18n-title="btn.audioEarlier" data-i18n="btn.audioEarlier">◀</button>
+            <input id="avsync-input" type="number" step="10" value="0" disabled aria-label="Audio delay in milliseconds" data-i18n-aria="label.avsyncMs" />
+            <span class="avsync-unit" data-i18n="label.ms">ms</span>
+            <button id="btn-audio-later" class="icon" disabled aria-label="Audio later" title="Audio later (playback only)" data-i18n-title="btn.audioLater" data-i18n="btn.audioLater">▶</button>
+            <button id="btn-avsync-reset" class="icon" disabled aria-label="Reset A/V sync" title="Reset A/V sync" data-i18n-title="btn.avsyncReset" data-i18n="btn.avsyncReset">↺</button>
+          </div>
+          <div class="avsync-note" data-i18n="note.avsyncPlaybackOnly">Playback only — does not affect exports.</div>
+        </div>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.ranges">Ranges</div>
+          <div class="sync-grid">
+            <label for="sync-from" data-i18n="label.from">From</label>
+            <input id="sync-from" type="text" placeholder="00:00:00.000" />
+            <label for="sync-to" data-i18n="label.to">To</label>
+            <input id="sync-to" type="text" placeholder="00:00:00.000" />
+            <label for="sync-range-offset" data-i18n="label.rangeOffset">Offset</label>
+            <div class="sync-offset">
+              <input id="sync-range-offset" type="number" step="10" value="0" />
+              <span class="avsync-unit" data-i18n="label.ms">ms</span>
+            </div>
+            <button id="btn-sync-add-range" class="primary sync-add" data-i18n="btn.addRange">Add Range</button>
+          </div>
+          <ul id="sync-ranges-list" role="list"></ul>
+          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching happens on seek and on the playhead poll, so a boundary can take up to ~0.5 s to apply.</div>
+        </div>
+
+        <button id="btn-export-with-sync" class="primary sync-export" disabled data-i18n="btn.exportWithSync">Export with sync sound and video</button>
       </div>
 
       <!-- Clip list -->

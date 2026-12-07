@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use frameforge_mpv_adapter::MpvPlayer;
-use frameforge_tauri_app::commands::{locale_theme, player, project, scrub, subtitle};
+use frameforge_tauri_app::commands::{audio_sync, locale_theme, player, project, scrub, subtitle};
 use frameforge_tauri_app::mpris::MprisServer;
 use frameforge_tauri_app::setup;
 use frameforge_tauri_app::state::{
@@ -82,6 +82,7 @@ fn main() {
             project::project_save,
             project::project_load,
             project::project_export,
+            project::project_export_with_sync,
             project::project_export_cancel,
             project::project_export_progress,
             project::project_export_encoder,
@@ -94,6 +95,13 @@ fn main() {
             project::project_export_delete_ranges,
             project::split_video,
             project::media_probe_duration,
+            // A/V sync (audio-delay) + per-file persistence
+            audio_sync::media_file_signature,
+            audio_sync::audio_sync_get,
+            audio_sync::audio_sync_set,
+            audio_sync::player_set_audio_delay,
+            audio_sync::player_get_audio_delay,
+            audio_sync::media_detect_av_offset,
         ])
         .setup(|app| tauri::async_runtime::block_on(async move { setup::setup(app).await }))
         .run(tauri::generate_context!())

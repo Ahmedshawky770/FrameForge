@@ -137,6 +137,13 @@ Container = Mp4 | Mkv | Ts
 | `split_video` | `source_path, segments` | `()` |
 | `project_export_encoder` | — | `Option<String>` (last encoder report) |
 | `media_probe_duration` | `path` | `Option<f64>` |
+| `project_export_with_sync` | `edl_json, output_path, encoder_pref, quality_preset, sync_global, sync_ranges` | `()` (bakes A/V sync; see `specs/13-av-sync.md`) |
+| `media_file_signature` | `path` | `Option<FileSignature { size, mtime_nanos }>` |
+| `audio_sync_get` | `path` | `FileSync { global, ranges[] }` |
+| `audio_sync_set` | `path, global, ranges` | `()` |
+| `player_set_audio_delay` | `seconds` | `()` |
+| `player_get_audio_delay` | — | `Option<f64>` |
+| `media_detect_av_offset` | `path` | `Option<f64>` (suggestion only) |
 
 ## Frontend → Backend Data Flow
 

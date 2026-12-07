@@ -150,6 +150,7 @@ pub struct StreamInfo {
     pub pix_fmt: Option<String>,
     pub sample_rate: Option<u32>, pub channels: Option<u32>,
     pub profile: Option<String>,
+    pub start_time: Option<f64>, // seconds; None if AV_NOPTS_VALUE
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,6 +175,11 @@ impl KeyframeIndex {
 
 pub fn probe(path: &Path) -> Result<ProbeResult>;
 pub fn build_keyframe_index(path: &Path) -> Result<KeyframeIndex>;
+
+/// A/V sync hint (never applied automatically). Returns
+/// `audio_start - video_start` in seconds, or None when either stream is
+/// missing / has no declared start time. See `specs/13-av-sync.md`.
+pub fn detect_av_offset(path: &Path) -> Option<f64>;
 ```
 
 ### scrub-engine
@@ -302,6 +308,19 @@ impl ReencodeExecutor {
     pub fn with_normalization(self, width: Option<u32>, height: Option<u32>, fps_num: Option<u32>, fps_den: Option<u32>, pix_fmt: Option<String>, audio_sample_rate: Option<u32>, audio_channels: Option<u32>) -> Self;
 }
 
+// A/V sync baked into an export (see specs/13-av-sync.md)
+pub struct SyncRange { pub start: f64, pub end: f64, pub offset: f64 } // seconds; + = audio later
+pub struct SyncPlan { pub global: f64, pub ranges: Vec<SyncRange> }
+impl SyncPlan { pub fn is_active(&self) -> bool; }
+
+pub struct SmartRenderExecutor;
+impl SmartRenderExecutor {
+    pub fn new(clips: Vec<Clip>, destination: PathBuf, encoder_pref: String, quality_preset: String) -> Self;
+    pub fn with_normalization(self, width: Option<u32>, height: Option<u32>, fps_num: Option<u32>, fps_den: Option<u32>, pix_fmt: Option<String>, audio_sample_rate: Option<u32>, audio_channels: Option<u32>) -> Self;
+    pub fn with_force_reencode(self, force: bool) -> Self;
+    pub fn with_audio_sync(self, sync: Option<SyncPlan>) -> Self;
+}
+
 pub fn disk_space_free(destination: &Path) -> Result<u64>;
 pub fn atomic_write<F>(destination: &Path, write: F) -> Result<()> where F: FnMut(&Path, Option<&'static str>) -> Result<()>;
 ```
@@ -340,6 +359,8 @@ impl MpvPlayer {
     pub fn disable_subtitles(&mut self) -> Result<()>;
     pub fn set_subtitle_visibility(&mut self, visible: bool) -> Result<()>;
     pub fn set_subtitle_delay(&mut self, seconds: f64) -> Result<()>;
+    pub fn set_audio_delay(&mut self, seconds: f64) -> Result<()>; // + = audio later
+    pub fn get_audio_delay(&self) -> Option<f64>;
     pub fn set_wid(&mut self, wid: u64); // X11 embedding
     pub fn set_wayland_mode(&mut self); // Wayland native window
     pub fn get_mpv_window_id(&self) -> Option<u64>;
@@ -402,6 +423,8 @@ pub fn player_select_subtitle_track_inner(p: &mut MpvPlayer, index: u32) -> Resu
 pub fn player_disable_subtitles_inner(p: &mut MpvPlayer) -> Result<()>;
 pub fn player_set_subtitle_visibility_inner(p: &mut MpvPlayer, visible: bool) -> Result<()>;
 pub fn player_set_subtitle_delay_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
+pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64);
+pub fn player_get_audio_delay_inner(p: &MpvPlayer) -> Option<f64>;
 pub fn player_load_subtitle_inner(p: &mut MpvPlayer, path: &str) -> Result<()>;
 pub fn player_last_error(p: &MpvPlayer) -> String;
 pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str);
@@ -463,6 +486,7 @@ project_compatibility(clip_paths: Vec<String>) -> CompatibilityInfo
 project_save(edl_json: String, path: String) -> ()
 project_load(path: String) -> String
 project_export(edl_json: String, output_path: String, encoder_pref: String, quality_preset: String) -> ()
+project_export_with_sync(edl_json: String, output_path: String, encoder_pref: String, quality_preset: String, sync_global: f64, sync_ranges: Vec<SyncRangeDto>) -> ()
 project_export_cancel() -> ()
 project_export_progress() -> f32
 save_file_dialog() -> Option<String>
@@ -475,6 +499,14 @@ project_export_delete_ranges(source_path: String, duration: f64, delete_ranges: 
 split_video(source_path: String, segments: Vec<SplitSegment>) -> ()
 project_export_encoder() -> Option<String>
 media_probe_duration(path: String) -> Option<f64>
+
+// A/V sync (see specs/13-av-sync.md)
+media_file_signature(path: String) -> Option<FileSignature>          // { size: u64, mtime_nanos: u64 }
+audio_sync_get(path: String) -> FileSync                             // { global: f64, ranges: Vec<SyncRegion> }
+audio_sync_set(path: String, global: f64, ranges: Vec<SyncRegion>) -> ()
+player_set_audio_delay(seconds: f64) -> ()
+player_get_audio_delay() -> Option<f64>
+media_detect_av_offset(path: String) -> Option<f64>                  // suggestion only
 ```
 
 ## 7.3 TypeScript — `PlayerBackend` interface (web component)

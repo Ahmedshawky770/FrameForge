@@ -301,6 +301,80 @@
       pointer-events: none !important;
     }
 
+    #avsync-input {
+      width: 5.5em;
+      text-align: center;
+    }
+    .avsync-unit {
+      opacity: 0.7;
+      font-size: 0.85em;
+    }
+    .avsync-note {
+      font-size: 0.8em;
+      opacity: 0.7;
+      margin: 2px var(--space-2, 8px);
+    }
+    /* ---- Sync panel layout ---- */
+    #panel-sync .sync-block { margin-bottom: var(--space-4); }
+    #panel-sync .sync-label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      font-weight: 600;
+      margin-bottom: var(--space-2);
+    }
+    #panel-sync .sync-stepper {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    #panel-sync .sync-stepper #avsync-input {
+      width: 6em;
+      text-align: center;
+    }
+    #panel-sync .sync-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    #panel-sync .sync-grid label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    #panel-sync .sync-grid input {
+      width: 100%;
+      box-sizing: border-box;
+      font-size: var(--text-xs);
+    }
+    #panel-sync .sync-offset {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      min-width: 0;
+    }
+    #panel-sync .sync-offset input { width: 100%; min-width: 0; }
+    #panel-sync .sync-add { grid-column: 1 / -1; width: 100%; margin-top: var(--space-1); }
+    #panel-sync .sync-export { width: 100%; margin-top: var(--space-2); }
+    #sync-ranges-list { list-style: none; padding: 0; margin: var(--space-2) 0 0; }
+    #sync-ranges-list li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding: var(--space-1) var(--space-2);
+      margin-bottom: var(--space-1);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      font-size: var(--text-xs);
+    }
+    #sync-ranges-list li .icon {
+      padding: var(--space-1);
+      min-width: auto;
+      flex: 0 0 auto;
+    }
+
     #video-progress-bar {
       width: 100%;
       height: 6px;
@@ -1660,6 +1734,7 @@
         <button class="panel-tab" id="tab-ranges" data-tab="ranges" role="tab" aria-selected="false" aria-controls="delete-ranges-section" data-i18n="tab.ranges">Ranges</button>
         <button class="panel-tab" id="tab-export" data-tab="export" role="tab" aria-selected="false" aria-controls="panel-export" data-i18n="tab.export">Export</button>
         <button class="panel-tab" id="tab-split" data-tab="split" role="tab" aria-selected="false" aria-controls="panel-split" data-i18n="tab.split">Split</button>
+        <button class="panel-tab" id="tab-sync" data-tab="sync" role="tab" aria-selected="false" aria-controls="panel-sync" data-i18n="tab.sync">Sync</button>
       </div>
 
       <!-- Delete ranges section -->
@@ -1698,6 +1773,43 @@
         </div>
         <ul id="split-list" role="list"></ul>
         <button id="btn-split-export" class="primary" data-i18n="btn.splitExport">Split & Export</button>
+      </div>
+
+      <!-- A/V sync section -->
+      <div id="panel-sync" data-tab-panel="sync" class="panel-section" role="tabpanel" aria-labelledby="tab-sync">
+        <h4 data-i18n="label.avsync">A/V Sync</h4>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.avsync">A/V Sync</div>
+          <div class="sync-stepper" id="avsync-row" data-i18n-title="title.avsync" title="Fix audio ahead/behind the picture (playback only)">
+            <button id="btn-audio-earlier" class="icon" disabled aria-label="Audio earlier" title="Audio earlier (playback only)" data-i18n-title="btn.audioEarlier" data-i18n="btn.audioEarlier">◀</button>
+            <input id="avsync-input" type="number" step="10" value="0" disabled aria-label="Audio delay in milliseconds" data-i18n-aria="label.avsyncMs" />
+            <span class="avsync-unit" data-i18n="label.ms">ms</span>
+            <button id="btn-audio-later" class="icon" disabled aria-label="Audio later" title="Audio later (playback only)" data-i18n-title="btn.audioLater" data-i18n="btn.audioLater">▶</button>
+            <button id="btn-avsync-reset" class="icon" disabled aria-label="Reset A/V sync" title="Reset A/V sync" data-i18n-title="btn.avsyncReset" data-i18n="btn.avsyncReset">↺</button>
+          </div>
+          <div class="avsync-note" data-i18n="note.avsyncPlaybackOnly">Playback only — does not affect exports.</div>
+        </div>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.ranges">Ranges</div>
+          <div class="sync-grid">
+            <label for="sync-from" data-i18n="label.from">From</label>
+            <input id="sync-from" type="text" placeholder="00:00:00.000" />
+            <label for="sync-to" data-i18n="label.to">To</label>
+            <input id="sync-to" type="text" placeholder="00:00:00.000" />
+            <label for="sync-range-offset" data-i18n="label.rangeOffset">Offset</label>
+            <div class="sync-offset">
+              <input id="sync-range-offset" type="number" step="10" value="0" />
+              <span class="avsync-unit" data-i18n="label.ms">ms</span>
+            </div>
+            <button id="btn-sync-add-range" class="primary sync-add" data-i18n="btn.addRange">Add Range</button>
+          </div>
+          <ul id="sync-ranges-list" role="list"></ul>
+          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching happens on seek and on the playhead poll, so a boundary can take up to ~0.5 s to apply.</div>
+        </div>
+
+        <button id="btn-export-with-sync" class="primary sync-export" disabled data-i18n="btn.exportWithSync">Export with sync sound and video</button>
       </div>
 
       <!-- Clip list -->
@@ -1830,6 +1942,9 @@
         'tab.ranges': 'Ranges',
         'tab.export': 'Export',
         'tab.split': 'Split',
+        'tab.sync': 'Sync',
+        'btn.exportWithSync': 'Export with sync sound and video',
+        'msg.exportWithSyncSoon': 'Export with sync is not available yet.',
         'tab.sections': 'Project sections',
         'label.project': 'Project',
         'skip.content': 'Skip to main content',
@@ -1874,6 +1989,27 @@
         'label.time': 'Time',
         'label.speed': 'Speed',
         'label.volume': 'Volume',
+        'label.avsync': 'A/V Sync',
+        'label.ranges': 'Ranges',
+        'label.avsyncMs': 'Audio delay in milliseconds (positive = audio later)',
+        'label.ms': 'ms',
+        'note.avsyncPlaybackOnly': 'Playback only — does not affect exports.',
+        'btn.audioEarlier': 'Audio earlier',
+        'btn.audioLater': 'Audio later',
+        'btn.avsyncReset': 'Reset',
+        'title.avsync': 'Fix audio that is ahead of or behind the picture. Playback only; the file is not changed.',
+        'msg.avsyncSuggestion': 'Suggested: {ms} ms (estimate — verify by ear)',
+        'label.in': 'In',
+        'label.out': 'Out',
+        'label.rangeOffset': 'Offset',
+        'btn.setIn': 'Set In',
+        'btn.setOut': 'Set Out',
+        'btn.addRange': 'Add Range',
+        'btn.removeRange': 'Remove range',
+        'msg.rangeNeedInOut': 'Set In and Out from the playhead first.',
+        'msg.rangeInvalid': 'Invalid range or offset.',
+        'msg.rangeOverlap': 'This range overlaps an existing one.',
+        'note.boundaryLatency': 'Range switching happens on seek and on the playhead poll, so a boundary can take up to ~0.5 s to apply.',
         'label.encoder': 'Encoder',
         'label.preset': 'Preset',
         'label.destination': 'Destination',
@@ -2007,6 +2143,9 @@
         'tab.ranges': 'فترات',
         'tab.export': 'تصدير',
         'tab.split': 'تقسيم',
+        'tab.sync': 'المزامنة',
+        'btn.exportWithSync': 'تصدير مع مزامنة الصوت والصورة',
+        'msg.exportWithSyncSoon': 'التصدير مع المزامنة غير متاح بعد.',
         'tab.sections': 'أقسام المشروع',
         'label.project': 'المشروع',
         'skip.content': 'تخطي إلى المحتوى الرئيسي',
@@ -2051,6 +2190,27 @@
         'label.time': 'الوقت',
         'label.speed': 'السرعة',
         'label.volume': 'الصوت',
+        'label.avsync': 'مزامنة الصوت',
+        'label.ranges': 'النطاقات',
+        'label.avsyncMs': 'تأخير الصوت بالمللي ثانية (موجب = الصوت آخّر)',
+        'label.ms': 'مللي ثانية',
+        'note.avsyncPlaybackOnly': 'أثناء التشغيل فقط — لا يؤثر على التصدير.',
+        'btn.audioEarlier': 'الصوت أبكر',
+        'btn.audioLater': 'الصوت آخّر',
+        'btn.avsyncReset': 'إعادة ضبط',
+        'title.avsync': 'إصلاح الصوت إذا كان سابقًا أو متأخرًا عن الصورة. أثناء التشغيل فقط؛ لا يُعدَّل الملف.',
+        'msg.avsyncSuggestion': 'مقترح: {ms} مللي ثانية (تقديري — تحقّق بالأذن)',
+        'label.in': 'بداية',
+        'label.out': 'نهاية',
+        'label.rangeOffset': 'الإزاحة',
+        'btn.setIn': 'تعيين البداية',
+        'btn.setOut': 'تعيين النهاية',
+        'btn.addRange': 'إضافة نطاق',
+        'btn.removeRange': 'إزالة النطاق',
+        'msg.rangeNeedInOut': 'عيّن البداية والنهاية من مؤشر التشغيل أولًا.',
+        'msg.rangeInvalid': 'نطاق أو إزاحة غير صالحة.',
+        'msg.rangeOverlap': 'هذا النطاق يتداخل مع نطاق موجود.',
+        'note.boundaryLatency': 'يحدث التبديل عند الـseek وعلى قراءة مؤشر التشغيل، لذا قد يستغرق الحد حتى ~0.5 ثانية ليُطبَّق.',
         'label.encoder': 'المُرمِّز',
         'label.preset': 'الإعداد المسبق',
         'label.destination': 'الملف المخرج',
@@ -2379,6 +2539,160 @@
     let exportInProgress = false;
     let exportProgressTimer = null;
 
+    // ---- A/V sync (mpv audio-delay, playback only) ----
+    // audioDelaySeconds is the file's GLOBAL audio-delay. syncRanges are per-range
+    // ADDITIONAL offsets (no overlaps) applied only while the playhead is inside
+    // [start,end). Effective = global + active_range.offset. Positive = audio is
+    // heard later (use when audio leads the picture). The source file is never
+    // modified. Per-file persistence (path+size+mtime) lives in Rust.
+    let audioDelaySeconds = 0;
+    let syncRanges = [];            // [{ start, end, offset }] seconds
+    let lastAppliedDelay = null;    // last value sent to mpv (avoid redundant calls)
+    const AVSYNC_STEP = 0.010;        // 10 ms per click
+    const AVSYNC_STEP_LARGE = 0.100;  // 100 ms with Shift
+    const AVSYNC_LIMIT = 5.0;         // clamp to ±5 s
+
+    const clampDelay = (s) => Math.max(-AVSYNC_LIMIT, Math.min(AVSYNC_LIMIT, s));
+
+    function updateAvsyncLabel() {
+      const input = document.getElementById('avsync-input');
+      if (!input) return;
+      const ms = Math.round(audioDelaySeconds * 1000);
+      // Don't clobber the field while the user is typing in it.
+      if (document.activeElement !== input) input.value = String(ms);
+    }
+
+    // Effective delay for a raw playhead time: global + active range offset.
+    function effectiveAudioDelay(t) {
+      let extra = 0;
+      for (const r of syncRanges) {
+        if (t >= r.start && t < r.end) { extra = r.offset; break; }
+      }
+      return clampDelay(audioDelaySeconds + extra);
+    }
+
+    // Apply the effective delay for time t, only when it changed (or forced).
+    async function applyEffectiveDelay(t, force = false) {
+      const target = effectiveAudioDelay(t);
+      if (!force && target === lastAppliedDelay) return;
+      lastAppliedDelay = target;
+      try { await invoke('player_set_audio_delay', { seconds: target }); }
+      catch (e) { console.error('player_set_audio_delay failed', e); }
+    }
+
+    async function persistSync() {
+      if (!currentFile) return;
+      try {
+        await invoke('audio_sync_set', {
+          path: currentFile,
+          global: audioDelaySeconds,
+          ranges: syncRanges,
+        });
+      } catch (e) { console.error('audio_sync_set failed', e); }
+    }
+
+    // Change the GLOBAL offset (manual control). Persists and re-applies.
+    async function applyGlobal(seconds, { persist = true } = {}) {
+      audioDelaySeconds = clampDelay(seconds);
+      updateAvsyncLabel();
+      if (persist) await persistSync();
+      await applyEffectiveDelay(mpvTime, true);
+    }
+
+    async function loadAudioDelayForFile() {
+      audioDelaySeconds = 0;
+      syncRanges = [];
+      lastAppliedDelay = null;
+      updateAvsyncLabel();
+      renderSyncRanges();
+      const fromEl = document.getElementById('sync-from');
+      const toEl = document.getElementById('sync-to');
+      if (fromEl) fromEl.value = '';
+      if (toEl) toEl.value = '';
+      if (!currentFile) return;
+      try {
+        const saved = await invoke('audio_sync_get', { path: currentFile });
+        if (saved && typeof saved === 'object') {
+          audioDelaySeconds = Number.isFinite(saved.global) ? saved.global : 0;
+          syncRanges = Array.isArray(saved.ranges) ? saved.ranges : [];
+        }
+        updateAvsyncLabel();
+        renderSyncRanges();
+        await applyEffectiveDelay(mpvTime, true);
+        // Offer a suggestion only (never auto-applied): mpv already applies
+        // container start offsets, so this can double-correct an in-sync file.
+        try {
+          const suggestion = await invoke('media_detect_av_offset', { path: currentFile });
+          const row = document.getElementById('avsync-row');
+          if (row && typeof suggestion === 'number' && isFinite(suggestion)
+              && Math.abs(suggestion) >= 0.001) {
+            row.title = t('msg.avsyncSuggestion', { ms: Math.round(suggestion * 1000) });
+          }
+        } catch (_) { /* suggestion is best-effort */ }
+      } catch (e) {
+        console.error('audio_sync_get failed', e);
+      }
+    }
+
+    function nudgeAudioDelay(dir, large) {
+      const step = (large ? AVSYNC_STEP_LARGE : AVSYNC_STEP) * dir;
+      // "Audio later" (+dir) increases the delay; "Audio earlier" (-dir) lowers it.
+      applyGlobal(audioDelaySeconds + step);
+    }
+
+    // ---- Per-range additional offsets (no overlaps) ----
+    function rangesOverlap(s1, e1, s2, e2) {
+      return s1 < e2 && s2 < e1;
+    }
+
+    function addSyncRange() {
+      const start = parseTimeInput(document.getElementById('sync-from').value);
+      const end = parseTimeInput(document.getElementById('sync-to').value);
+      const offsetMs = parseFloat(document.getElementById('sync-range-offset').value);
+      if (start == null || end == null) { toast(t('msg.rangeInvalid')); return; }
+      if (!(end > start)) { toast(t('msg.rangeInvalid')); return; }
+      if (start < 0 || (duration && end > duration)) { toast(t('msg.rangeInvalid')); return; }
+      if (!Number.isFinite(offsetMs)) { toast(t('msg.rangeInvalid')); return; }
+      for (const r of syncRanges) {
+        if (rangesOverlap(start, end, r.start, r.end)) { toast(t('msg.rangeOverlap')); return; }
+      }
+      syncRanges.push({ start, end, offset: clampDelay(offsetMs / 1000) });
+      syncRanges.sort((a, b) => a.start - b.start);
+      document.getElementById('sync-from').value = '';
+      document.getElementById('sync-to').value = '';
+      renderSyncRanges();
+      persistSync();
+      applyEffectiveDelay(mpvTime, true);
+    }
+
+    function removeSyncRange(i) {
+      syncRanges.splice(i, 1);
+      renderSyncRanges();
+      persistSync();
+      applyEffectiveDelay(mpvTime, true);
+    }
+
+    function renderSyncRanges() {
+      const ul = document.getElementById('sync-ranges-list');
+      if (!ul) return;
+      ul.innerHTML = '';
+      syncRanges.forEach((r, i) => {
+        const li = document.createElement('li');
+        const span = document.createElement('span');
+        const ms = Math.round(r.offset * 1000);
+        span.textContent = `${fmtTime(r.start)} → ${fmtTime(r.end)}  (${ms > 0 ? '+' : ''}${ms} ms)`;
+        const del = document.createElement('button');
+        del.className = 'icon';
+        del.textContent = '✕';
+        del.setAttribute('aria-label', t('btn.removeRange'));
+        del.title = t('btn.removeRange');
+        del.addEventListener('click', () => removeSyncRange(i));
+        li.appendChild(span);
+        li.appendChild(del);
+        ul.appendChild(li);
+      });
+    }
+
     async function seekPlayer(seconds) {
       seekInvokeResolved = false;
       preSeekTime = mpvTime;
@@ -2387,6 +2701,8 @@
           await invoke('player_seek', { seconds });
           seekInvokeResolved = true;
         }));
+        // Evaluate range switching at the seek destination immediately.
+        applyEffectiveDelay(seconds, true);
       } catch (e) {
         console.error('player_seek failed', e);
         seekInvokeResolved = true;
@@ -2525,6 +2841,9 @@
         if (elsPlay) elsPlay.textContent = isPlaying ? t('btn.pause') : t('btn.play');
         // All displays from getDisplayTime()
         updateTimeDisplays();
+        // A/V sync: evaluate per-range offsets on raw mpvTime polling.
+        // Boundary switching is therefore up to one poll (~500 ms) late; see note.
+        applyEffectiveDelay(mpvTime);
         const elsPlayOverlay = document.getElementById('play-overlay');
         if (elsPlayOverlay) {
           elsPlayOverlay.classList.toggle('hidden', isPlaying);
@@ -3257,6 +3576,70 @@
       await runExport(dest);
     }
 
+    // Export with the audio-sync plan baked into the file (global + ranges).
+    async function runExportWithSync(dest) {
+      if (exportInProgress) return;
+      if (!currentFile) { toast(t('msg.no-video')); return; }
+      const encoder = document.getElementById('export-encoder').value || 'x264';
+      const preset = document.getElementById('export-preset').value || 'fast';
+
+      setExportBusy(true);
+      startExportPoll();
+
+      try {
+        const edl = {
+          version: 1,
+          clips: projectClips.map((c, i) => ({
+            id: i,
+            path: c.path,
+            segments: [{ start: c.start, end: c.end }],
+          })),
+          tracks: [
+            { kind: 'video', enabled: true, index: 0 },
+            { kind: 'audio', enabled: true, index: 1 },
+          ],
+          export: {
+            mode: 'reencode',
+            preset: preset,
+            container: 'mp4',
+            destination: dest,
+          },
+        };
+        const edlJson = JSON.stringify(edl);
+
+        await invoke('project_export_with_sync', {
+          edlJson: edlJson,
+          outputPath: dest,
+          encoderPref: encoder,
+          qualityPreset: preset,
+          syncGlobal: audioDelaySeconds,
+          syncRanges: syncRanges.map(r => ({ start: r.start, end: r.end, offset: r.offset })),
+        });
+
+        stopExportPoll();
+        const prog = document.getElementById('export-progress');
+        if (prog) { prog.value = 100; prog.setAttribute('aria-valuenow', 100); }
+        const name = document.getElementById('export-dest').value || dest;
+        const enc = await exportEncoderLabel();
+        toast(t('msg.export-complete', { name }) + (enc ? ' \u2022 ' + enc : ''));
+      } catch (e) {
+        stopExportPoll();
+        toast(t('msg.export-failed', { error: e }));
+      } finally {
+        setExportBusy(false);
+      }
+    }
+
+    async function doExportWithSync() {
+      if (exportInProgress) return;
+      if (!currentFile) { toast(t('msg.no-video')); return; }
+      const dest = await invoke('save_file_dialog');
+      if (!dest) return;
+      const destInput = document.getElementById('export-dest');
+      if (destInput) destInput.value = dest;
+      await runExportWithSync(dest);
+    }
+
     async function init() {
       // Locale
       const localeInfo = await invoke('locale_get');
@@ -3428,6 +3811,16 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (elsScrubPrevBtn) elsScrubPrevBtn.disabled = false;
             if (elsScrubNextBtn) elsScrubNextBtn.disabled = false;
             if (elsFullscreen) elsFullscreen.disabled = false;
+            const elsAvEarlier = document.getElementById('btn-audio-earlier');
+            const elsAvLater = document.getElementById('btn-audio-later');
+            const elsAvReset = document.getElementById('btn-avsync-reset');
+            const elsAvInput = document.getElementById('avsync-input');
+            if (elsAvEarlier) elsAvEarlier.disabled = false;
+            if (elsAvLater) elsAvLater.disabled = false;
+            if (elsAvReset) elsAvReset.disabled = false;
+            if (elsAvInput) elsAvInput.disabled = false;
+            const elsExportWithSync = document.getElementById('btn-export-with-sync');
+            if (elsExportWithSync) elsExportWithSync.disabled = false;
 
             const error = await invoke('player_get_last_error');
             if (error) {
@@ -3447,8 +3840,9 @@ const elsPlaceholder = document.getElementById('placeholder');
                deleteRanges.length = 0;
                renderDeleteRanges();
                renderClipList();
-              await updateCompatibility();
-            }
+               await updateCompatibility();
+               await loadAudioDelayForFile();
+             }
           } catch (err) {
             setStatus(t('msg.load-failed', { error: err }));
             toast(t('msg.load-failed', { error: err }));
@@ -3529,6 +3923,27 @@ const elsPlaceholder = document.getElementById('placeholder');
         await invoke('player_set_volume', { volume: parseFloat(e.target.value) });
         syncVolumeFill();
       });
+
+      // A/V sync (audio-delay, playback only). Effect-labelled: "earlier" and
+      // "later" describe what the user hears, not the sign of the value.
+      const elsAvEarlier = document.getElementById('btn-audio-earlier');
+      const elsAvLater = document.getElementById('btn-audio-later');
+      const elsAvReset = document.getElementById('btn-avsync-reset');
+      const elsAvInput = document.getElementById('avsync-input');
+      if (elsAvEarlier) elsAvEarlier.addEventListener('click', (e) => nudgeAudioDelay(-1, e.shiftKey));
+      if (elsAvLater) elsAvLater.addEventListener('click', (e) => nudgeAudioDelay(1, e.shiftKey));
+      if (elsAvReset) elsAvReset.addEventListener('click', () => applyGlobal(0));
+      if (elsAvInput) elsAvInput.addEventListener('change', () => {
+        const ms = parseFloat(elsAvInput.value);
+        if (Number.isFinite(ms)) applyGlobal(ms / 1000);
+        else updateAvsyncLabel();
+      });
+      const elsExportWithSync = document.getElementById('btn-export-with-sync');
+      if (elsExportWithSync) elsExportWithSync.addEventListener('click', () => {
+        doExportWithSync();
+      });
+      const elsSyncAdd = document.getElementById('btn-sync-add-range');
+      if (elsSyncAdd) elsSyncAdd.addEventListener('click', () => addSyncRange());
 
       // Mute toggle
       const elsMute = document.getElementById('btn-mute');

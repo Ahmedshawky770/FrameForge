@@ -465,6 +465,127 @@ pub async fn project_export(
     Ok(())
 }
 
+/// A per-range additional audio-delay (seconds) sent from the frontend.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SyncRangeDto {
+    pub start: f64,
+    pub end: f64,
+    pub offset: f64,
+}
+
+/// Export with the audio-sync plan baked into the output file (global + per-range
+/// offsets). Forces a full re-encode (audio must be re-encoded to apply the
+/// delay) via the smart renderer. Playback is unaffected; only the file changes.
+#[command]
+#[allow(clippy::too_many_arguments)]
+pub async fn project_export_with_sync(
+    export_state: State<'_, Arc<Mutex<ExportState>>>,
+    edl_json: String,
+    output_path: String,
+    encoder_pref: String,
+    quality_preset: String,
+    sync_global: f64,
+    sync_ranges: Vec<SyncRangeDto>,
+) -> Result<(), String> {
+    let import_edl: ImportEdl =
+        from_str(&edl_json).map_err(|e| format!("edl parse failed: {e}"))?;
+    let edl = import_edl.into_edl()?;
+    validate_edl(&edl).map_err(|e| e.to_string())?;
+
+    let mut dest = PathBuf::from(&output_path);
+    if output_format_from_extension(&dest).is_none() {
+        dest = dest.with_extension("mp4");
+    }
+
+    let estimated_bytes: u64 = edl
+        .clips
+        .iter()
+        .filter_map(|c| std::fs::metadata(&c.path).ok())
+        .map(|m| m.len())
+        .sum();
+    let required_bytes = estimated_bytes.max(MIN_FREE_BYTES);
+    let free_bytes = disk_space_free(&dest).map_err(|e| format!("disk space check failed: {e}"))?;
+    if free_bytes < required_bytes {
+        return Err(format!(
+            "insufficient disk space: {} bytes free (need at least {})",
+            free_bytes, required_bytes
+        ));
+    }
+
+    let plan = plan_export(&edl).map_err(|e| e.to_string())?;
+
+    let sync_plan = frameforge_export_engine::SyncPlan {
+        global: sync_global,
+        ranges: sync_ranges
+            .into_iter()
+            .map(|r| frameforge_export_engine::SyncRange {
+                start: r.start,
+                end: r.end,
+                offset: r.offset,
+            })
+            .collect(),
+    };
+
+    clear_last_encoder_report();
+    {
+        let mut s = export_state.lock().map_err(|e| e.to_string())?;
+        s.reset();
+    }
+    let cancel_token = {
+        let s = export_state.lock().map_err(|e| e.to_string())?;
+        s.cancel.clone()
+    };
+    let state_arc = Arc::clone(&*export_state);
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let (target_width, target_height, target_fps_num, target_fps_den, target_audio_rate, target_audio_channels) = (
+            edl.export.width,
+            edl.export.height,
+            edl.export.fps_num,
+            edl.export.fps_den,
+            edl.export.audio_sample_rate,
+            edl.export.audio_channels,
+        );
+        let clips = edl.clips.clone();
+        let progress = move |p: f32| {
+            if let Ok(mut s) = state_arc.lock() {
+                s.progress = p;
+            }
+        };
+        let mut executor = SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+            .with_normalization(
+                target_width,
+                target_height,
+                target_fps_num,
+                target_fps_den,
+                None,
+                target_audio_rate,
+                target_audio_channels,
+            )
+            .with_force_reencode(true)
+            .with_audio_sync(Some(sync_plan));
+        executor
+            .run(&plan, &progress, &cancel_token)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("export task failed: {e}"))??;
+
+    let encoder_label = match last_encoder_report() {
+        Some(report) => match report.fallback_reason {
+            Some(reason) => format!("{} ({reason})", report.encoder),
+            None => report.encoder,
+        },
+        None => "re-encode (audio sync)".to_string(),
+    };
+    {
+        let mut s = export_state.lock().map_err(|e| e.to_string())?;
+        s.last_encoder = Some(encoder_label);
+    }
+
+    Ok(())
+}
+
 /// Abort the currently running export (if any).
 #[command]
 pub async fn project_export_cancel(
@@ -474,8 +595,6 @@ pub async fn project_export_cancel(
     s.cancel.cancel();
     Ok(())
 }
-
-/// Return the current export progress (0.0 ..= 1.0).
 #[command]
 pub async fn project_export_progress(
     export_state: State<'_, Arc<Mutex<ExportState>>>,

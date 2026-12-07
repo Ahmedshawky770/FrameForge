@@ -43,6 +43,39 @@ pub struct EncoderReport {
 
 static LAST_ENCODER_REPORT: OnceLock<Mutex<Option<EncoderReport>>> = OnceLock::new();
 
+/// A per-range additional audio-delay for export (seconds). Applied only while
+/// the output playhead is within `[start, end)`; the offset adds on top of the
+/// plan's global value. Ranges must not overlap.
+#[derive(Debug, Clone)]
+pub struct SyncRange {
+    pub start: f64,
+    pub end: f64,
+    pub offset: f64,
+}
+
+/// Audio-sync plan baked into an export. The effective audio-delay at output
+/// time `t` is `global + active_range.offset` (0 when no range is active).
+/// Positive values delay the audio (heard later) — the fix for audio that leads
+/// the picture. Playback is unaffected; this only changes the exported file.
+#[derive(Debug, Clone, Default)]
+pub struct SyncPlan {
+    /// Global audio-delay applied to the whole file (seconds; + = audio later).
+    pub global: f64,
+    /// Non-overlapping per-range additional offsets.
+    pub ranges: Vec<SyncRange>,
+}
+
+impl SyncPlan {
+    /// True when the plan would actually change the audio (any non-zero offset).
+    pub fn is_active(&self) -> bool {
+        self.global.abs() > 1e-6
+            || self
+                .ranges
+                .iter()
+                .any(|r| r.offset.abs() > 1e-6 && r.end > r.start)
+    }
+}
+
 /// Encoder resolved by the most recent re-encode export, if any.
 pub fn last_encoder_report() -> Option<EncoderReport> {
     LAST_ENCODER_REPORT

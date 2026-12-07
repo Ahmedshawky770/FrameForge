@@ -8,7 +8,7 @@ Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + 
 - You want a playback-only web component for your site (no cut/merge in browser).
 
 ## Scope (v1)
-**In:** playback, precision scrubbing, multi-segment cut (keep/remove), split at playhead, delete-ranges, ordered merge, preview edited/original + around-cut, undo/redo, lossless stream-copy or re-encode export, encoder selection (Copy/x264/x265/SVT-AV1/VAAPI/NVENC) + quality presets, EDL JSON projects, keyboard shortcuts, theme toggle, diagnostics, Arabic/RTL UI, `<media-player>` web component (playback only), MPRIS D-Bus integration, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass.
+**In:** playback, precision scrubbing, multi-segment cut (keep/remove), split at playhead, delete-ranges, ordered merge, preview edited/original + around-cut, undo/redo, lossless stream-copy or re-encode export, encoder selection (Copy/x264/x265/SVT-AV1/VAAPI/NVENC) + quality presets, EDL JSON projects, keyboard shortcuts, theme toggle, diagnostics, Arabic/RTL UI, `<media-player>` web component (playback only), MPRIS D-Bus integration, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass, A/V sync (audio-lead correction: global + per-range offsets, playback and export).
 **Out:** effects/transitions/color grading, DRM, streaming service, library management, Windows/macOS in v1, zero-copy across WebView boundary.
 
 ## Honest limitations
@@ -17,6 +17,7 @@ Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + 
 - Lossless merge requires all inputs to share codec/profile/res/fps/timebase/pixfmt/audio.
 - Behavior is not guaranteed identical across desktop environments; see platform matrix.
 - VAAPI/NVENC availability depends on host drivers; software fallback provided.
+- A/V sync correction is non-destructive: playback never modifies the source; "Export with sync" writes a corrected copy (forced re-encode). Auto-detection is a hint only and is never applied silently. Playback range switching is evaluated on the playhead poll (~0.5 s boundary latency). See `specs/13-av-sync.md`.
 
 ## Platform matrix (v1)
 | Session | Display | GPU | Decode | Encode | Status |

@@ -28,7 +28,7 @@
 use crate::{
     atomic_write, normalize_video_frame, open_video_encoder, output_format_from_extension,
     parse_pixel_format, resolve_video_encoder, select_audio_encoder, set_last_encoder_report,
-    software_h264, CancelToken, EncoderReport, ExportExecutor, ProgressCallback,
+    software_h264, CancelToken, EncoderReport, ExportExecutor, ProgressCallback, SyncPlan,
     VideoEncoderParams, VideoEncoderSpec,
 };
 use ffmpeg_next::{codec, encoder, ffi, format, media, packet, Dictionary};
@@ -81,6 +81,14 @@ struct AudioTranscoder {
     /// AAC expects 1024; passing those frames straight to `send_frame` fails
     /// with EINVAL at the very end of an otherwise successful export.
     fifo: Option<AudioFifo>,
+    /// Audio-sync events as (at_output_sample, delta_samples), sorted by
+    /// position. Positive delta inserts silence (audio later); negative delta
+    /// drops samples (audio earlier). Empty when no sync plan is active.
+    sync_events: Vec<(i64, i64)>,
+    /// Index of the next sync event to apply.
+    sync_idx: usize,
+    /// Samples still to drop from the incoming audio (negative sync deltas).
+    skip_pending: i64,
 }
 
 struct AudioFifo {
@@ -417,6 +425,8 @@ pub struct SmartRenderExecutor {
     /// Allow avc3 (in-band SPS/PPS) sample entry for MP4 when the encoder's
     /// parameter sets differ from the source's.
     allow_avc3: bool,
+    /// Optional audio-sync plan baked into the export (global + range offsets).
+    sync: Option<SyncPlan>,
 }
 
 impl SmartRenderExecutor {
@@ -440,6 +450,7 @@ impl SmartRenderExecutor {
             audio_channels: None,
             force_reencode: false,
             allow_avc3: true,
+            sync: None,
         }
     }
 
@@ -471,6 +482,12 @@ impl SmartRenderExecutor {
 
     pub fn with_avc3(mut self, allow: bool) -> Self {
         self.allow_avc3 = allow;
+        self
+    }
+
+    /// Bake an audio-sync plan (global + per-range offsets) into the export.
+    pub fn with_audio_sync(mut self, sync: Option<SyncPlan>) -> Self {
+        self.sync = sync;
         self
     }
 
@@ -508,6 +525,7 @@ impl ExportExecutor for SmartRenderExecutor {
         let pix_fmt = self.target_pix_fmt.clone();
         let audio_sample_rate = self.audio_sample_rate;
         let audio_channels = self.audio_channels;
+        let sync = self.sync.clone();
 
         atomic_write(&destination, |temp_path, fmt| {
             smart_render_multiple_files(
@@ -526,6 +544,7 @@ impl ExportExecutor for SmartRenderExecutor {
                 pix_fmt.as_deref(),
                 audio_sample_rate,
                 audio_channels,
+                sync.as_ref(),
                 self.force_reencode,
                 self.allow_avc3,
             )
@@ -550,6 +569,7 @@ fn smart_render_multiple_files(
     target_pix_fmt: Option<&str>,
     audio_sample_rate: Option<u32>,
     audio_channels: Option<u32>,
+    sync: Option<&SyncPlan>,
     mut force_reencode: bool,
     allow_avc3: bool,
 ) -> Result<()> {
@@ -1015,6 +1035,28 @@ fn smart_render_multiple_files(
         ost.set_time_base(ffmpeg_next::Rational(1, rate as i32));
         let ost_index = ost.index();
 
+        // Build audio-sync events (output-sample position -> delta samples).
+        let mut sync_events: Vec<(i64, i64)> = Vec::new();
+        if let Some(sync) = sync {
+            if sync.is_active() {
+                let r = rate as f64;
+                if sync.global.abs() > 1e-6 {
+                    sync_events.push((0, (sync.global * r).round() as i64));
+                }
+                for rg in &sync.ranges {
+                    if rg.offset.abs() <= 1e-6 || rg.end <= rg.start {
+                        continue;
+                    }
+                    let s = (rg.start * r).round() as i64;
+                    let e = (rg.end * r).round() as i64;
+                    let d = (rg.offset * r).round() as i64;
+                    sync_events.push((s, d));
+                    sync_events.push((e, -d));
+                }
+                sync_events.sort_by_key(|ev| ev.0);
+            }
+        }
+
         audio_transcoders[ist_index] = Some(AudioTranscoder {
             decoder: dec_audio,
             encoder: opened_audio,
@@ -1026,6 +1068,9 @@ fn smart_render_multiple_files(
             fifo_format: encoder_format,
             fifo_layout: layout,
             fifo,
+            sync_events,
+            sync_idx: 0,
+            skip_pending: 0,
         });
     }
 
@@ -1995,12 +2040,24 @@ fn process_audio(
 }
 
 /// Queue one decoded/resampled audio frame and emit as many complete encoder
-/// frames as the FIFO now contains.
+/// frames as the FIFO now contains. Applies any audio-sync events (global +
+/// per-range offsets) positioned at or before the current output sample.
 fn enqueue_audio_frame(
     t: &mut AudioTranscoder,
     octx: &mut format::context::Output,
     frame: &mut ffmpeg_next::util::frame::Audio,
 ) -> Result<()> {
+    // 1. Apply sync events up to the current output position.
+    while t.sync_idx < t.sync_events.len() && t.sync_events[t.sync_idx].0 <= t.next_pts {
+        let delta = t.sync_events[t.sync_idx].1;
+        if delta > 0 {
+            write_audio_silence(t, octx, delta as usize)?;
+        } else if delta < 0 {
+            t.skip_pending += -delta;
+        }
+        t.sync_idx += 1;
+    }
+
     if t.fifo.is_none() {
         frame.set_pts(Some(t.next_pts));
         t.next_pts += frame.samples() as i64;
@@ -2017,7 +2074,56 @@ fn enqueue_audio_frame(
         let fifo = t.fifo.as_mut().expect("fifo checked above");
         fifo.write_frame(frame)?;
     }
+
+    // 2. Drop any pending skip samples (negative sync delta) from the FIFO.
+    if t.skip_pending > 0 {
+        let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
+        let drop = avail.min(t.skip_pending as usize);
+        if drop > 0 {
+            let mut tmp =
+                ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
+            let read = t
+                .fifo
+                .as_mut()
+                .expect("fifo checked above")
+                .read_into(&mut tmp, drop)?;
+            if read != drop {
+                return Err(FrameForgeError::Export(format!(
+                    "audio FIFO returned {read} of {drop} samples at skip"
+                )));
+            }
+            t.skip_pending -= drop as i64;
+        }
+    }
+
     drain_audio_fifo(t, octx)
+}
+
+/// Insert `samples` of silence into the audio timeline (positive sync delta).
+fn write_audio_silence(
+    t: &mut AudioTranscoder,
+    octx: &mut format::context::Output,
+    samples: usize,
+) -> Result<()> {
+    if samples == 0 {
+        return Ok(());
+    }
+    let mut frame =
+        ffmpeg_next::util::frame::Audio::new(t.fifo_format, samples, t.fifo_layout);
+    for plane in 0..frame.planes() {
+        frame.data_mut(plane).fill(0);
+    }
+    if t.fifo.is_some() {
+        t.fifo.as_mut().expect("fifo checked").write_frame(&frame)?;
+        drain_audio_fifo(t, octx)
+    } else {
+        frame.set_pts(Some(t.next_pts));
+        t.next_pts += samples as i64;
+        t.encoder.send_frame(&frame).map_err(|e| {
+            FrameForgeError::Export(format!("audio silence send_frame failed: {e}"))
+        })?;
+        write_audio_packets(t, octx)
+    }
 }
 
 fn drain_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output) -> Result<()> {
