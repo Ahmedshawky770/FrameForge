@@ -60,6 +60,7 @@ fn make_edl(path: &Path, start: f64, end: f64) -> Edl {
     }
 }
 
+#[allow(dead_code)]
 fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
     plan_export(&make_edl(path, start, end)).expect("plan_export")
 }
@@ -95,8 +96,7 @@ fn count_decode_errors(path: &Path) -> usize {
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)
         .expect("video stream")
         .parameters();
-    let mut dec_ctx =
-        ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
     let mut dec = dec_ctx.decoder().video().expect("decoder video");
     dec.set_parameters(stream).ok();
     let mut errors = 0usize;
@@ -110,10 +110,10 @@ fn count_decode_errors(path: &Path) -> usize {
                 errors += 1;
             }
         }
-        while let Ok(_) = dec.receive_frame(&mut frame) {}
+        while dec.receive_frame(&mut frame).is_ok() {}
     }
     let _ = dec.send_eof();
-    while let Ok(_) = dec.receive_frame(&mut frame) {}
+    while dec.receive_frame(&mut frame).is_ok() {}
     errors
 }
 
@@ -123,9 +123,8 @@ fn export_profile_source(dir: &Path) -> (PathBuf, PathBuf) {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 2.0);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     (src, out)
 }

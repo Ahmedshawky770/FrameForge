@@ -109,8 +109,7 @@ fn phase2_reencode_multi_segment_duration_is_exact() {
     let out = dir.join("out.mp4");
     let (edl, plan) = make_multi_plan(&src, &[(0.0, 1.0), (2.0, 3.0)], ExportMode::Reencode);
     clear_last_encoder_report();
-    let mut exec =
-        ReencodeExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = ReencodeExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let (v, a) = video_audio_durations(&out);
     eprintln!("P2 reencode multi: video={:?} audio={:?}", v, a);
@@ -133,9 +132,8 @@ fn phase2_smart_reencode_multi_segment_duration_is_exact() {
     fixtures::gen_av(&src, 120, 50, 0.0).unwrap();
     let out = dir.join("out.mp4");
     let (edl, plan) = make_multi_plan(&src, &[(0.0, 1.0), (2.0, 3.0)], ExportMode::Reencode);
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let (v, a) = video_audio_durations(&out);
     eprintln!("P2 smart reencode multi: video={:?} audio={:?}", v, a);
@@ -153,9 +151,8 @@ fn phase2_audio_video_sync_multi_segment() {
     fixtures::gen_av(&src, 120, 50, 0.0).unwrap();
     let out = dir.join("out.mp4");
     let (edl, plan) = make_multi_plan(&src, &[(0.0, 1.0), (2.0, 3.0)], ExportMode::Reencode);
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let (v, a) = video_audio_durations(&out);
     eprintln!("P2 sync: video={:?} audio={:?}", v, a);
@@ -175,8 +172,7 @@ fn phase2_hardware_auto_encoder_report() {
     let edl = make_multi_edl(&src, &[(0.0, 1.0)], ExportMode::Reencode);
     let plan = plan_export(&edl).expect("plan_export");
     clear_last_encoder_report();
-    let mut exec =
-        ReencodeExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = ReencodeExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let report = last_encoder_report().expect("encoder report");
     eprintln!(

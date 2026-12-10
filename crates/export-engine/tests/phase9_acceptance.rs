@@ -121,8 +121,7 @@ fn decode_errors(path: &Path) -> usize {
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)
         .expect("video stream")
         .parameters();
-    let mut dec_ctx =
-        ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
     let mut dec = dec_ctx.decoder().video().expect("decoder video");
     dec.set_parameters(stream).ok();
     let mut errors = 0;
@@ -162,9 +161,8 @@ fn phase9_mp4_reencode_end_to_end() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 4.0, ExportMode::Reencode);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let (v, a) = video_audio_durations(&out);
     eprintln!("P9 MP4: video={:?} audio={:?}", v, a);
@@ -185,8 +183,7 @@ fn phase9_mkv_smart_copy_end_to_end() {
     let out = dir.join("out.mkv");
     let edl = make_edl(&src, 0.0, 2.5, ExportMode::StreamCopy);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let sizes = video_sizes(&out);
     eprintln!(
@@ -244,9 +241,8 @@ fn phase9_playback_mpv() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 1.0, ExportMode::Reencode);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     match std::process::Command::new("mpv")
         .args(["--no-config", "--really-quiet", "--frames=1"])

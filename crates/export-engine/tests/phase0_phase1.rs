@@ -152,7 +152,7 @@ fn phase0_cancel_cleans_temp() {
             path: src.clone(),
             segments: vec![],
         }],
-        out.clone().into(),
+        out.clone(),
     );
     let result = exec.run(&plan, &progress, &cancel);
     let _ = handle.join();
@@ -205,7 +205,7 @@ fn phase1_diagnostic_a_reencode_only() {
             path: src.clone(),
             segments: vec![],
         }],
-        out.clone().into(),
+        out.clone(),
         "auto".into(),
         "fast".into(),
     );
@@ -235,7 +235,7 @@ fn phase1_diagnostic_b_copy_only() {
             path: src.clone(),
             segments: vec![],
         }],
-        out.clone().into(),
+        out.clone(),
     );
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let sizes = read_video_packet_sizes(&out);
@@ -265,7 +265,7 @@ fn phase1_diagnostic_c_mixed() {
             path: src.clone(),
             segments: vec![],
         }],
-        reenc.clone().into(),
+        reenc.clone(),
         "auto".into(),
         "fast".into(),
     );

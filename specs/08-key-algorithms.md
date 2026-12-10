@@ -1,6 +1,6 @@
 # Key Algorithms (Rust skeleton / pseudocode)
 
-All times use rational timebases internally; no float PTS. No microsecond-precision claims — accuracy bounded by frame duration.
+Core timestamps are rational `Timestamp { value, tb }` values. Planning and segment-filtering code converts through `to_seconds()` (f64) at segment boundaries, so end-to-end float-free math is NOT guaranteed; accuracy is bounded by frame duration. No microsecond-precision claims.
 
 ## 8.1 Keyframe indexing (progressive background)
 Pseudocode:
@@ -20,6 +20,7 @@ build_keyframe_index(path):
 - MPEG-TS has no index; partial-index fallback: index what's read, fall back to av_seek_frame + decode-forward for unindexed regions.
 - Store index in memory (LRU-capped); persist optional sidecar `.ffindex`.
 - Implemented in `frameforge_media_probe::build_keyframe_index` using ffmpeg-next packet iteration.
+- Implementation note (as shipped): the scan is synchronous (no background thread), the cache is an in-memory `HashMap` keyed by path + file fingerprint with no eviction cap, and no `.ffindex` sidecar is written. The background/LRU/sidecar design above remains a future optimization.
 
 ## 8.2 Seek-and-decode (frame-accurate preview)
 ```
@@ -59,6 +60,7 @@ on_drag_end(target_pts):
 - Input throttled to rAF/vsync, not "microsecond ticks".
 - Low-res preview while dragging (decode at reduced scale or cached low-res); exact full-res on release.
 - GOP/frame LRU cache: keep recently decoded keyframe neighborhoods to avoid re-decoding on small drags.
+- Implementation note (as shipped): preview decodes full-res only (`out_w = frame.width()`); the only cache is a single-entry scaler cache. Low-res drag preview and a GOP LRU are not implemented.
 
 Latency budget (targets, to be validated): p50 < 50 ms, p95 < 100 ms for 1080p; 4K may exceed.
 
@@ -90,7 +92,7 @@ plan_export(edl):
 
 Implemented in `frameforge_edit_engine::plan_export`:
 - Iterates enabled tracks and items
-- Converts frontend segments (f64 seconds) to microsecond `Timestamp` via `IMPORT_TIMEBASE = Timebase(1, 1_000_000)`
+- Receives `Timestamp`s already converted from frontend f64 seconds by the Tauri command layer via `IMPORT_TIMEBASE = Timebase(1, 1_000_000)` (`commands/project.rs`); edit-engine itself performs no such conversion
 - `snap_cut_points()` uses `build_keyframe_index()` for Keyframe mode, exact timestamps for Exact mode
 - `analyze_compatibility()` probes each clip's first video stream and compares codec/profile/res/fps/timebase/pixfmt/audio
 
@@ -183,6 +185,15 @@ Implemented in `frameforge_export_engine::reencode_multiple_files`:
 - Encoder flush at end with base_offset applied
 - Atomic write via `atomic_write()` (temp file + rename)
 
+## 8.7b Smart render (third export path, implemented)
+`SmartRenderExecutor` (`crates/export-engine/src/smart.rs`) supersedes the
+copy/re-encode dichotomy for MP4/MOV/MKV output: interior GOPs are
+stream-copied bit-exactly, boundary GOPs are re-encoded, and audio is
+always decoded → (optional A/V-sync sample shift, spec 13) → re-encoded
+through a FIFO so codec frame-size mismatches (e.g. MP2 1152 vs AAC 1024)
+cannot fail the export. Unsupported inputs fall back to full re-encode
+(`SmartRenderUnsupported`).
+
 ## 8.8 Locale / RTL switching
 ```
 set_locale(locale):   // 'en' | 'ar'
@@ -198,9 +209,8 @@ set_locale(locale):   // 'en' | 'ar'
 ```
 - Runtime switchable without reload.
 - Persist choice to settings; detect system locale on first launch.
-- Implemented in `tauri-plugin-player` → `locale_theme` commands + frontend CSS `dir` attribute.
+- Implemented in `tauri-plugin-player` → `locale_theme` commands + frontend CSS `dir` attribute. Locale/theme persist to `ui_prefs.json` in the app data dir (`commands/locale_theme.rs`).
 
 ## Assumptions
-- ffmpeg-next API matches system FFmpeg 4.4.2 (unverified — build test needed). (Assumption)
-- libmpv 0.34.x API stable (unverified — installed version TBD). (Assumption)
+- Workspace pins ffmpeg-next 9 and libmpv 2 (`Cargo.toml`); the integration suite exercises libav directly, so API compatibility is verified by tests rather than assumed.
 - Pseudocode uses Rust-like syntax; not a complete implementation.

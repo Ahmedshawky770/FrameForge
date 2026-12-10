@@ -58,6 +58,7 @@ fn make_edl(path: &Path, start: f64, end: f64) -> Edl {
     }
 }
 
+#[allow(dead_code)]
 fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
     plan_export(&make_edl(path, start, end)).expect("plan_export")
 }
@@ -91,8 +92,7 @@ fn decode_errors(path: &Path) -> usize {
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)
         .expect("video stream")
         .parameters();
-    let mut dec_ctx =
-        ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("decoder");
     let mut dec = dec_ctx.decoder().video().expect("decoder video");
     dec.set_parameters(stream).ok();
     let mut errors = 0;
@@ -133,8 +133,7 @@ fn phase4_smart_cut_duration_and_frames() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let sizes = video_sizes(&out);
     eprintln!(
@@ -160,8 +159,7 @@ fn phase4_smart_cut_copied_gops_bit_identical() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let src_packets = video_packets(&src);
     let out_packets = video_packets(&out);
@@ -189,8 +187,7 @@ fn phase4_open_gop_falls_back_to_reencode() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let errors = decode_errors(&out);
     eprintln!("P4 open-GOP decode errors: {}", errors);

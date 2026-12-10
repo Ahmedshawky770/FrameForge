@@ -25,7 +25,7 @@ Acceptance:
 - `cargo test --workspace` passes (headless).
 - CLI probes a file and decodes a frame.
 - Diagnostics reports hwdec status accurately on test hardware.
-- clippy/fmt clean.
+- clippy/fmt gates: run `cargo fmt --all` and `cargo clippy --workspace --all-targets` before merge; residual warnings are tracked in the issue tracker, not hidden.
 **Status: COMPLETE** (all crates implemented with tests)
 
 ## P2 — App shell + playback via libmpv + i18n/RTL foundation
@@ -98,7 +98,7 @@ Acceptance:
 **Status: IN PROGRESS** (web component implemented, packaging/docs pending)
 
 ## Long-term (post-v1, out of scope)
-- Smart cut (boundary-GOP re-encode).
+- ~~Smart cut (boundary-GOP re-encode)~~ — implemented in v1 as `SmartRenderExecutor` (GOP stream-copy + boundary re-encode); see `crates/export-engine/src/smart.rs` and spec 13 §13.6.
 - Multi-track timeline, effects, color grading.
 - Windows/macOS.
 - DRM, streaming, library management.

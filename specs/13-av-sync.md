@@ -95,8 +95,21 @@ Export with sync forces a full re-encode (audio must be re-encoded to apply a
 delay) through `SmartRenderExecutor` with `force_reencode(true)` and
 `with_audio_sync(Some(plan))`.
 
-The audio transcoder converts the plan into **events** keyed on the output sample
-position:
+Sync ranges are authored on the **source** timeline (the playhead seconds
+shown while watching the file), but the export timeline is the planned
+segments concatenated and rebased to zero. The engine therefore maps each
+range through the segments before building events
+(`map_sync_ranges_to_output`): a range applies only where it intersects an
+exported segment, at that intersection's output position. Example: range
+`[60, 90]` with a trimmed export of segment `[60, 90]` maps to output
+`[0, 30]`; with segments `[0, 60], [60, 90]` it maps to `[60, 90]`.
+Intersections that are output-adjacent *and* source-contiguous merge into
+one interval (the offset is not restored/re-applied at the join); a range
+intersecting no exported segment applies nowhere. There is deliberately
+no validation of range times against the output duration.
+
+The audio transcoder converts the (mapped) plan into **events** keyed on
+the output sample position:
 
 ```
 event = (at_output_sample, delta_samples)
@@ -106,11 +119,45 @@ range  : (start * rate,   +offset * rate)
 ```
 
 Events are sorted by position. In `enqueue_audio_frame`, before writing each
-decoded frame, all events with `at_output_sample <= next_pts` are applied:
+decoded frame, all events with `at_output_sample <= next_pts` are applied
+exactly once:
 
 - `delta > 0` → insert that many **silence** samples (audio later),
-- `delta < 0` → add to `skip_pending`; after the frame is written, drop that many
-  samples from the FIFO (audio earlier).
+- `delta < 0` → register that many samples as a pending **drop** (audio earlier);
+  pending samples are removed from the FIFO as audio arrives.
+
+Key invariants that make this segment-safe:
+
+1. **Monotonic event cursor.** Sync events live on the `AudioTranscoder`, which
+   outlives individual export segments. The cursor advances only forward, so an
+   event is never re-applied at a new segment — a negative offset cannot be
+   re-accumulated at segment boundaries (previously this produced the
+   "audio from minute 50 playing at minute 20" corruption).
+2. **Drops expire at their range end.** A negative range offset carries its
+   range end as the drop deadline. At the start of every segment, drops whose
+   range already ended are expired (`remaining = 0`), so a stale drop can never
+   remove audio from a later segment. If a range spans a segment boundary, the
+   pending drop legitimately continues into the next segment.
+3. **Exact restoration.** When a range ends, the silence inserted equals the
+   samples *actually* dropped inside the range (not the nominal offset), so the
+   timeline returns to its nominal delay precisely even if the drop could not
+   be fully satisfied inside the range.
+
+4. **No silent bypass.** MP2 audio is normally stream-copied into `.ts`
+   outputs, but a packet copy cannot carry a sample shift. When a sync plan
+   is active, MP2 goes through the transcoder like every other codec
+   (`mp2_stream_copied`); without a plan the copy fast path is preserved.
+5. **Common clock origin.** Audio and video timestamps share one container
+   clock, so audio is measured from the *video* stream's start time — the
+   origin segment times use — never from the audio stream's own start
+   time. Subtracting the audio stream's own start would force its first
+   packet to t=0 and erase the genuine inter-stream start offset. For a
+   segment starting at the source head, the first kept audio frame's
+   presentation gap is inserted as silence so a late audio start stays
+   late; packet timestamps (transcoder path) and frame timestamps (copy
+   path) both use this origin. Decoded frame timestamps are in stream
+   timebase units (verified against MPEG-TS: MP2 frames step by 2160
+   ticks at 1/90000, not by 1152 at the decoder's 1/48000 context tb).
 
 This yields a piecewise-constant delay that is exact to within one audio frame
 (~1024 samples). Only the SmartRender path (MP4/MOV/MKV/TS) is used for sync
@@ -211,6 +258,19 @@ project_export_with_sync(edl_json, output_path, encoder_pref, quality_preset,
   re-encode; the lossless stream-copy path is not used for sync export.
 - If a range's `end` exceeds the media duration, the `+offset` remains in effect
   to the end of the file (the `-offset` event is never reached).
+- Sync ranges belong to one source file. The Tauri sync-export command
+  rejects an EDL whose clips come from several different files when ranges
+  are present (a global-only plan is fine); the engine maps ranges through
+  segments regardless of source, so engine callers must honour the same
+  single-source contract.
+- Mid-source segment joins keep the pre-existing sub-frame packetization
+  approximation (first frame placed at the segment start); only
+  source-head segments get the presentation-gap silence.
+- The `ReencodeExecutor` path (`lib.rs`, non-smart re-encode) shares the
+  `AudioFifo`/resampler plumbing with the smart path, so MP2 sources
+  (1152-sample frames into 1024-sample AAC) re-encode correctly there
+  (`reencode_executor_handles_mp2_ts_source`). It does not apply sync
+  plans, however: sync events live only on the smart path's transcoder.
 - A non-zero **global** value applies to the whole file by design; ranges are
   additional on top of it. Set the global to 0 to apply only a range.
 - Auto-detection is a hint and may be wrong (edit lists / encoder priming); it is

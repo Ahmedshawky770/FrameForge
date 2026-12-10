@@ -122,13 +122,9 @@ pub async fn audio_sync_set(
 ) -> Result<(), String> {
     let sig = signature(&path).ok_or_else(|| format!("cannot stat file: {path}"))?;
     let mut store = load_store(&app);
-    store.entries.insert(
-        key(&path, &sig),
-        FileSync {
-            global,
-            ranges,
-        },
-    );
+    store
+        .entries
+        .insert(key(&path, &sig), FileSync { global, ranges });
     save_store(&app, &store);
     Ok(())
 }

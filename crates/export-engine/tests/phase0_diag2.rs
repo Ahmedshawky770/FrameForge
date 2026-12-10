@@ -8,7 +8,7 @@ use frameforge_core_types::{
     Timestamp, Track, TrackKind,
 };
 use frameforge_edit_engine::plan_export;
-use frameforge_export_engine::{CancelToken, ExportExecutor, ReencodeExecutor, StreamCopyExecutor};
+use frameforge_export_engine::{CancelToken, ExportExecutor, ReencodeExecutor};
 use std::path::{Path, PathBuf};
 
 fn tb() -> Timebase {
@@ -66,8 +66,9 @@ fn make_plan(
     plan_export(&make_edl(path, start, end, mode)).expect("plan_export")
 }
 
+#[allow(dead_code)]
 fn full_extradata(path: &Path) -> Vec<u8> {
-    let mut ictx = ffmpeg_next::format::input(path).expect("open");
+    let ictx = ffmpeg_next::format::input(path).expect("open");
     let stream = ictx
         .streams()
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)
@@ -113,7 +114,7 @@ fn count_decode_errors(path: &Path) -> usize {
         .expect("video stream")
         .parameters()
         .clone();
-    let mut dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("dec");
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("dec");
     let mut dec = dec_ctx.decoder().video().expect("dec video");
     dec.set_parameters(stream).ok();
     let mut errors = 0usize;
@@ -169,7 +170,7 @@ fn phase0d_mp4_copy_one() {
     octx.write_header().unwrap();
     let mut first_size_before = 0usize;
     let mut written_size = 0usize;
-    for (stream, mut pkt) in ictx.packets() {
+    for (stream, pkt) in ictx.packets() {
         if stream.parameters().medium() != ffmpeg_next::media::Type::Video {
             continue;
         }
@@ -403,7 +404,7 @@ fn phase0d_mp4_mixed_100() {
             path: src.clone(),
             segments: vec![],
         }],
-        reenc.clone().into(),
+        reenc.clone(),
         "auto".into(),
         "fast".into(),
     );
@@ -532,7 +533,7 @@ fn phase0d_ts_extradata_and_write_header() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.ts");
     fixtures::gen_ts_video(&src, 120, 50, 1.0).unwrap();
-    let mut ictx = ffmpeg_next::format::input(&src).unwrap();
+    let ictx = ffmpeg_next::format::input(&src).unwrap();
     let src_stream = ictx
         .streams()
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)

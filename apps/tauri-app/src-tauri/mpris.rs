@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn mpris_struct_exists() {
-        assert!(true);
+        let _iface = TestInterface;
     }
 
     #[test]

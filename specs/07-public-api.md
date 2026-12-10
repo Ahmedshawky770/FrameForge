@@ -127,10 +127,11 @@ pub enum FrameForgeError {
 }
 pub type Result<T> = std::result::Result<T, FrameForgeError>;
 
-// FFmpeg initialization guard
-pub mod ffmpeg_init {
-    pub fn init() { /* Once guard for ffmpeg_next::init() */ }
-}
+// FFmpeg initialization: there is no shared guard module. Each public
+// entry point (probe, scrub session, exporters) calls
+// `ffmpeg_next::init()` itself, which is idempotent, and lowers the log
+// level to Fatal. (The `ffmpeg_init` Once-guard sketched here in earlier
+// drafts was never built; call sites are the source of truth.)
 ```
 
 ### media-probe

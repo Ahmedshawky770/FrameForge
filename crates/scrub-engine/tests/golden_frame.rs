@@ -89,7 +89,7 @@ fn keyframe_index_test() {
 
         // For all-intra.mp4, every frame should be a keyframe
         if file.contains("all-intra") {
-            assert!(idx.entries.len() > 0, "all-intra should have keyframes");
+            assert!(!idx.entries.is_empty(), "all-intra should have keyframes");
         }
     }
 }
@@ -118,19 +118,16 @@ fn seek_consistency_test() {
     let mut session2 = ScrubSession::new();
     let result2 = session2.seek_to_file(&path, ts);
 
-    match (result1, result2) {
-        (Ok(r1), Ok(r2)) => {
-            match (r1.frame, r2.frame) {
-                (Some(f1), Some(f2)) => {
-                    assert_eq!(f1.data, f2.data, "Same PTS should produce identical frames");
-                    assert_eq!(f1.width, f2.width);
-                    assert_eq!(f1.height, f2.height);
-                }
-                (None, None) => {} // Both failed, acceptable
-                _ => panic!("One seek succeeded, the other failed"),
+    if let (Ok(r1), Ok(r2)) = (result1, result2) {
+        match (r1.frame, r2.frame) {
+            (Some(f1), Some(f2)) => {
+                assert_eq!(f1.data, f2.data, "Same PTS should produce identical frames");
+                assert_eq!(f1.width, f2.width);
+                assert_eq!(f1.height, f2.height);
             }
+            (None, None) => {} // Both failed, acceptable
+            _ => panic!("One seek succeeded, the other failed"),
         }
-        _ => {}
     }
 }
 

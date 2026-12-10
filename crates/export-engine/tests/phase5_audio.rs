@@ -59,6 +59,7 @@ fn make_edl(path: &Path, start: f64, end: f64) -> Edl {
     }
 }
 
+#[allow(dead_code)]
 fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
     plan_export(&make_edl(path, start, end)).expect("plan_export")
 }
@@ -66,13 +67,9 @@ fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
 fn export_av(src: &Path, out: &Path) {
     let edl = make_edl(src, 0.0, 4.0);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec = SmartRenderExecutor::new(
-        edl.clips,
-        out.to_path_buf().into(),
-        "auto".into(),
-        "fast".into(),
-    )
-    .with_force_reencode(true);
+    let mut exec =
+        SmartRenderExecutor::new(edl.clips, out.to_path_buf(), "auto".into(), "fast".into())
+            .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
 }
 
@@ -213,9 +210,8 @@ fn phase5_audio_video_sync_multi_segment() {
         },
     };
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let (v, a) = video_audio_durations(&out);
     eprintln!("P5 multi sync: video={:?} audio={:?}", v, a);

@@ -61,8 +61,7 @@ fn mp4_high_compat() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into());
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

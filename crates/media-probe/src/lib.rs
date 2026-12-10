@@ -261,10 +261,10 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
             if ptr.is_null() || (*ptr).extradata.is_null() || (*ptr).extradata_size <= 0 {
                 None
             } else {
-                Some(std::slice::from_raw_parts(
-                    (*ptr).extradata,
-                    (*ptr).extradata_size as usize,
-                ).to_vec())
+                Some(
+                    std::slice::from_raw_parts((*ptr).extradata, (*ptr).extradata_size as usize)
+                        .to_vec(),
+                )
             }
         },
     }

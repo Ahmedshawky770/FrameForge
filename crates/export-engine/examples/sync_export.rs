@@ -77,9 +77,14 @@ fn main() {
         global: 0.0,
         ranges: vec![SyncRange { start, end, offset }],
     };
-    let mut ex = SmartRenderExecutor::new(edl.clips.clone(), output.clone(), "x264".into(), "fast".into())
-        .with_force_reencode(true)
-        .with_audio_sync(Some(sync));
+    let mut ex = SmartRenderExecutor::new(
+        edl.clips.clone(),
+        output.clone(),
+        "x264".into(),
+        "fast".into(),
+    )
+    .with_force_reencode(true)
+    .with_audio_sync(Some(sync));
     let cancel = frameforge_export_engine::CancelToken::new();
     let progress = |_p: f32| {};
     ex.run(&plan, &progress, &cancel).unwrap();

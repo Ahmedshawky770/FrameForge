@@ -9,4 +9,11 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
   },
+  server: {
+    hmr: true,
+    watch: {
+      usePolling: true,
+      interval: 1000,
+    },
+  },
 })

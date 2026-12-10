@@ -143,7 +143,10 @@ impl StreamParams {
                 self.profile, other.profile
             ));
         }
-        if self.extradata.is_some() && other.extradata.is_some() && self.extradata != other.extradata {
+        if self.extradata.is_some()
+            && other.extradata.is_some()
+            && self.extradata != other.extradata
+        {
             reasons.push("extradata (SPS/PPS) mismatch".into());
         }
         if self.width != other.width || self.height != other.height {
@@ -692,8 +695,8 @@ pub fn trim_item(
 mod tests {
     use super::*;
     use frameforge_core_types::{
-        Clip, Container, Edl, ExportMode, ExportSettings, ItemId, Segment, SourceId, TimeRange,
-        Timebase, TimelineItem, Timestamp, Track, TrackKind,
+        Container, Edl, ExportMode, ExportSettings, ItemId, SourceId, TimeRange, Timebase,
+        TimelineItem, Timestamp, Track, TrackKind,
     };
 
     fn tb() -> Timebase {

@@ -9,7 +9,7 @@ use frameforge_core_types::{
     Timestamp, Track, TrackKind,
 };
 use frameforge_edit_engine::plan_export;
-use frameforge_export_engine::{CancelToken, ExportExecutor, ReencodeExecutor, StreamCopyExecutor};
+use frameforge_export_engine::{CancelToken, ExportExecutor, ReencodeExecutor};
 use std::path::{Path, PathBuf};
 
 fn tb() -> Timebase {
@@ -96,7 +96,7 @@ fn count_decode_errors(path: &Path) -> usize {
         .expect("video stream")
         .parameters()
         .clone();
-    let mut dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("dec");
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(stream.clone()).expect("dec");
     let mut dec = dec_ctx.decoder().video().expect("dec video");
     dec.set_parameters(stream).ok();
     let mut errors = 0usize;
@@ -118,7 +118,7 @@ fn count_decode_errors(path: &Path) -> usize {
 }
 
 fn log_src_extradata(path: &Path, label: &str) {
-    let mut ictx = ffmpeg_next::format::input(path).expect("open");
+    let ictx = ffmpeg_next::format::input(path).expect("open");
     let stream = ictx
         .streams()
         .find(|s| s.parameters().medium() == ffmpeg_next::media::Type::Video)
@@ -378,7 +378,7 @@ fn phase0_diag_mp4_mixed_two_packets() {
             path: src.clone(),
             segments: vec![],
         }],
-        reenc.clone().into(),
+        reenc.clone(),
         "auto".into(),
         "fast".into(),
     );
@@ -635,7 +635,7 @@ fn phase0_diag_ts_mixed_two_packets() {
             path: src.clone(),
             segments: vec![],
         }],
-        reenc.clone().into(),
+        reenc.clone(),
         "auto".into(),
         "fast".into(),
     );

@@ -104,7 +104,7 @@ fn phase7_cancel_smart_reencode_no_temp() {
     });
     let mut exec = SmartRenderExecutor::new(
         make_edl(&src, 0.0, 20.0).clips,
-        out.clone().into(),
+        out.clone(),
         "auto".into(),
         "fast".into(),
     )
@@ -132,9 +132,8 @@ fn phase7_success_cleans_temp() {
     let out = dir.join("out.mp4");
     let edl = make_edl(&src, 0.0, 1.0);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "auto".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     assert!(out.exists());
     assert!(leftovers(&dir).is_empty(), "no .tmp may remain");
@@ -152,13 +151,9 @@ fn phase7_failure_cleans_temp() {
     std::fs::create_dir_all(&outdir).unwrap();
     let edl = make_edl(&src, 0.0, 1.0);
     let plan = plan_export(&edl).expect("plan_export");
-    let mut exec = SmartRenderExecutor::new(
-        edl.clips,
-        outdir.clone().into(),
-        "auto".into(),
-        "fast".into(),
-    )
-    .with_force_reencode(true);
+    let mut exec =
+        SmartRenderExecutor::new(edl.clips, outdir.clone(), "auto".into(), "fast".into())
+            .with_force_reencode(true);
     let result = exec.run(&plan, &|_| {}, &CancelToken::new());
     eprintln!(
         "P7 failure: {:?}, leftovers={:?}",

@@ -83,9 +83,8 @@ fn phase8_hardware_fallback_to_x264() {
     let edl = make_edl(&src, 0.0, 1.0, ExportMode::Reencode);
     let plan = plan_export(&edl).expect("plan_export");
     clear_last_encoder_report();
-    let mut exec =
-        SmartRenderExecutor::new(edl.clips, out.clone().into(), "nvenc".into(), "fast".into())
-            .with_force_reencode(true);
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "nvenc".into(), "fast".into())
+        .with_force_reencode(true);
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
     let report = last_encoder_report().expect("encoder report");
     eprintln!(
@@ -116,7 +115,7 @@ fn phase8_benchmark_copy_vs_reencode_vs_smart() {
     let t0 = Instant::now();
     let mut copy_exec = StreamCopyExecutor::new(
         make_edl(&src, 0.0, 2.5, ExportMode::StreamCopy).clips,
-        copy_out.clone().into(),
+        copy_out.clone(),
     );
     copy_exec
         .run(&copy_plan, &|_| {}, &CancelToken::new())
@@ -129,7 +128,7 @@ fn phase8_benchmark_copy_vs_reencode_vs_smart() {
     let t0 = Instant::now();
     let mut re_exec = SmartRenderExecutor::new(
         make_edl(&src, 0.0, 2.5, ExportMode::Reencode).clips,
-        re_out.clone().into(),
+        re_out.clone(),
         "auto".into(),
         "fast".into(),
     )
@@ -143,7 +142,7 @@ fn phase8_benchmark_copy_vs_reencode_vs_smart() {
     let t0 = Instant::now();
     let mut smart_exec = SmartRenderExecutor::new(
         make_edl(&src, 0.0, 2.5, ExportMode::StreamCopy).clips,
-        smart_out.clone().into(),
+        smart_out.clone(),
         "auto".into(),
         "fast".into(),
     );
