@@ -584,7 +584,12 @@ impl Drop for MpvPlayer {
 
 #[cfg(test)]
 mod tests {
+    // Placeholder smoke test: instantiating MpvPlayer here would make the
+    // suite depend on libmpv/display availability (real coverage lives in
+    // the plugin/integration tests), so the assertion stays trivial and
+    // the constant-assertion lint is allowed explicitly.
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn adapter_struct_exists() {
         assert!(true);
     }
