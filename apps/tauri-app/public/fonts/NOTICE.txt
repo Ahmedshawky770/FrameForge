@@ -1,0 +1,6 @@
+NotoSansArabic-Regular.ttf and NotoSansArabic-Bold.ttf are works from the
+Noto Sans Arabic family (https://www.google.com/get/noto/), redistributed
+under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).
+
+They are bundled so the Arabic UI renders with the intended typeface on
+machines that do not have Noto Sans Arabic installed locally.
