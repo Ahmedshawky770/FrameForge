@@ -43,9 +43,13 @@ pub struct EncoderReport {
 
 static LAST_ENCODER_REPORT: OnceLock<Mutex<Option<EncoderReport>>> = OnceLock::new();
 
-/// A per-range additional audio-delay for export (seconds). Applied only while
-/// the output playhead is within `[start, end)`; the offset adds on top of the
-/// plan's global value. Ranges must not overlap.
+/// A per-range additional audio-delay for export (seconds). `start`/`end`
+/// are seconds on the *source* timeline (the playhead position while the
+/// file is watched); the exporter maps them through the planned segments
+/// onto the output timeline, so a trimmed export of `[60, 90]` with range
+/// `[60, 90]` corrects output `[0, 30]`. Ranges that intersect no exported
+/// segment apply nowhere. The offset adds on top of the plan's global
+/// value. Ranges must not overlap.
 #[derive(Debug, Clone)]
 pub struct SyncRange {
     pub start: f64,
@@ -53,10 +57,12 @@ pub struct SyncRange {
     pub offset: f64,
 }
 
-/// Audio-sync plan baked into an export. The effective audio-delay at output
-/// time `t` is `global + active_range.offset` (0 when no range is active).
-/// Positive values delay the audio (heard later) — the fix for audio that leads
-/// the picture. Playback is unaffected; this only changes the exported file.
+/// Audio-sync plan baked into an export. The effective audio-delay at
+/// source time `t` is `global + active_range.offset` (0 when no range is
+/// active); the engine maps ranges onto the output timeline through the
+/// export plan's segments. Positive values delay the audio (heard later) —
+/// the fix for audio that leads the picture. Playback is unaffected; this
+/// only changes the exported file.
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     /// Global audio-delay applied to the whole file (seconds; + = audio later).
@@ -591,6 +597,17 @@ fn reencode_multiple_files(
         time_base: ffmpeg_next::Rational,
         /// Continuous sample counter across the whole output.
         next_pts: i64,
+        /// Present when decoder output must be converted (rate/channels/
+        /// sample format) before encoding — e.g. MP2 decodes to S16P while
+        /// the native AAC encoder accepts only FLTP.
+        resampler: Option<ffmpeg_next::software::resampling::Context>,
+        /// Fixed encoder frame size (0 when the encoder accepts any size).
+        frame_size: usize,
+        fifo_format: ffmpeg_next::format::Sample,
+        fifo_layout: ffmpeg_next::channel_layout::ChannelLayout,
+        /// Buffers decoded frames to exact encoder frame sizes (MP2 emits
+        /// 1152-sample frames, AAC consumes 1024).
+        fifo: Option<AudioFifo>,
     }
 
     let mut video_transcoders: Vec<Option<VideoTranscoder>> =
@@ -736,11 +753,13 @@ fn reencode_multiple_files(
                 hw,
             });
         } else if medium == media::Type::Audio {
-            let mut dec_audio = dec_ctx
+            let dec_audio = dec_ctx
                 .decoder()
                 .audio()
                 .map_err(|e| FrameForgeError::Export(format!("decoder audio failed: {e}")))?;
-            dec_audio.set_parameters(ist.parameters()).ok();
+            // As in smart.rs: never set_parameters() on an opened audio
+            // decoder — it can overwrite the negotiated sample format
+            // (MP2/TS: FLTP container vs S16P decoder) and corrupt frames.
             let enc_ctx = codec::Context::new_with_codec(codec);
             let mut enc_audio = enc_ctx
                 .encoder()
@@ -785,11 +804,62 @@ fn reencode_multiple_files(
             enc_audio.set_channel_layout(layout);
 
             enc_audio.set_time_base(ffmpeg_next::Rational(1, rate as i32));
-            enc_audio.set_format(dec_audio.format());
+            enc_audio.set_format(pick_supported_sample_format(codec, dec_audio.format()));
 
             let opened_encoder = enc_audio
                 .open_with(Dictionary::new())
                 .map_err(|e| FrameForgeError::Export(format!("encoder open failed: {e}")))?;
+
+            let encoder_format = opened_encoder.format();
+            if encoder_format == ffmpeg_next::format::Sample::None {
+                return Err(FrameForgeError::Export(
+                    "audio encoder reported an invalid sample format".into(),
+                ));
+            }
+            let frame_size = opened_encoder.frame_size() as usize;
+            let fifo = if frame_size > 0 {
+                Some(AudioFifo::new(
+                    encoder_format,
+                    opened_encoder.channels() as i32,
+                )?)
+            } else {
+                None
+            };
+            let src_rate_eff = if dec_audio.rate() > 0 {
+                dec_audio.rate()
+            } else {
+                src_rate.max(0) as u32
+            };
+            let src_channels_eff = if dec_audio.channels() > 0 {
+                dec_audio.channels() as u32
+            } else {
+                src_channels.max(0) as u32
+            };
+            let src_layout = if dec_audio.channel_layout().channels() as u32 == src_channels_eff
+                && src_channels_eff > 0
+            {
+                dec_audio.channel_layout()
+            } else {
+                layout
+            };
+            let needs_resample = src_rate_eff != rate
+                || src_channels_eff != channels
+                || dec_audio.format() != encoder_format;
+            let resampler = if needs_resample {
+                Some(
+                    ffmpeg_next::software::resampling::Context::get(
+                        dec_audio.format(),
+                        src_layout,
+                        src_rate_eff,
+                        encoder_format,
+                        layout,
+                        rate,
+                    )
+                    .map_err(|e| FrameForgeError::Export(format!("resampler init failed: {e}")))?,
+                )
+            } else {
+                None
+            };
 
             let mut ost = octx
                 .add_stream(codec)
@@ -807,6 +877,11 @@ fn reencode_multiple_files(
                 ost_index,
                 time_base: ffmpeg_next::Rational(1, rate as i32),
                 next_pts: 0,
+                resampler,
+                frame_size,
+                fifo_format: encoder_format,
+                fifo_layout: layout,
+                fifo,
             });
         }
 
@@ -826,6 +901,36 @@ fn reencode_multiple_files(
     let total_segments = plan.segments.len() as f32;
     let mut base_offsets: Vec<i64> = vec![0; ost_index];
     let mut base_dts_offsets: Vec<i64> = vec![0; ost_index];
+
+    // Write every currently-available encoded audio packet, keeping the
+    // output timeline strictly monotonic (existing re-encode behaviour).
+    macro_rules! write_reencode_audio_packets {
+        ($t:expr, $octx:expr) => {{
+            let mut out_pkt = packet::Packet::empty();
+            while $t.encoder.receive_packet(&mut out_pkt).is_ok() {
+                let oi = $t.ost_index;
+                out_pkt.set_stream(oi);
+                out_pkt.set_position(-1);
+                let out_tb = $octx.stream(oi).unwrap().time_base();
+                out_pkt.rescale_ts($t.time_base, out_tb);
+                let mut new_pts = out_pkt.pts().unwrap_or(0);
+                let mut new_dts = out_pkt.dts().unwrap_or(0);
+                if new_pts <= base_offsets[oi] {
+                    new_pts = base_offsets[oi] + 1;
+                }
+                if new_dts <= base_dts_offsets[oi] {
+                    new_dts = base_dts_offsets[oi] + 1;
+                }
+                out_pkt.set_pts(Some(new_pts));
+                out_pkt.set_dts(Some(new_dts));
+                base_offsets[oi] = new_pts;
+                base_dts_offsets[oi] = new_dts;
+                out_pkt
+                    .write_interleaved(&mut $octx)
+                    .map_err(|e| FrameForgeError::Export(format!("audio write failed: {e}")))?;
+            }
+        }};
+    }
 
     // Process each segment in timeline order
     for (seg_idx, segment) in plan.segments.iter().enumerate() {
@@ -1028,34 +1133,77 @@ fn reencode_multiple_files(
                         {
                             continue;
                         }
-                        // One continuous sample counter for the whole output.
-                        frame.set_pts(Some(t.next_pts));
-                        t.next_pts += frame.samples() as i64;
-                        t.encoder.send_frame(&frame).ok();
-                        let mut out_pkt = packet::Packet::empty();
-                        while t.encoder.receive_packet(&mut out_pkt).is_ok() {
-                            out_pkt.set_stream(t.ost_index);
-                            out_pkt.set_position(-1);
-                            let out_tb = octx.stream(t.ost_index).unwrap().time_base();
-                            out_pkt.rescale_ts(t.time_base, out_tb);
-                            // `next_pts` is a single continuous sample counter
-                            // across the whole output, so no segment base is
-                            // added here.
-                            let mut new_pts = out_pkt.pts().unwrap_or(0);
-                            let mut new_dts = out_pkt.dts().unwrap_or(0);
-                            if new_pts <= base_offsets[t.ost_index] {
-                                new_pts = base_offsets[t.ost_index] + 1;
-                            }
-                            if new_dts <= base_dts_offsets[t.ost_index] {
-                                new_dts = base_dts_offsets[t.ost_index] + 1;
-                            }
-                            out_pkt.set_pts(Some(new_pts));
-                            out_pkt.set_dts(Some(new_dts));
-                            base_offsets[t.ost_index] = new_pts;
-                            base_dts_offsets[t.ost_index] = new_dts;
-                            out_pkt.write_interleaved(&mut octx).map_err(|e| {
-                                FrameForgeError::Export(format!("audio write failed: {e}"))
+                        // Convert to the encoder's sample format/rate when
+                        // needed (e.g. MP2 S16P → AAC FLTP), then enqueue
+                        // through the FIFO so the encoder always receives
+                        // exact-size frames. `next_pts` is one continuous
+                        // sample counter across the whole output.
+                        let mut converted: Vec<ffmpeg_next::util::frame::Audio> = Vec::new();
+                        if let Some(resampler) = t.resampler.as_mut() {
+                            let mut out_frame = ffmpeg_next::util::frame::Audio::empty();
+                            resampler.run(&frame, &mut out_frame).map_err(|e| {
+                                FrameForgeError::Export(format!("audio resample failed: {e}"))
                             })?;
+                            if out_frame.samples() > 0 {
+                                converted.push(out_frame);
+                            }
+                            loop {
+                                // Pre-allocate with the output format/layout:
+                                // flushing into an empty frame fails with
+                                // "Output changed" because its properties do
+                                // not match the resampler's output.
+                                let mut extra = ffmpeg_next::util::frame::Audio::new(
+                                    t.fifo_format,
+                                    8192,
+                                    t.fifo_layout,
+                                );
+                                resampler.flush(&mut extra).map_err(|e| {
+                                    FrameForgeError::Export(format!(
+                                        "audio resampler flush failed: {e}"
+                                    ))
+                                })?;
+                                if extra.samples() == 0 {
+                                    break;
+                                }
+                                converted.push(extra);
+                            }
+                        } else {
+                            converted.push(frame.clone());
+                        }
+                        for mut cframe in converted {
+                            if let Some(fifo) = t.fifo.as_mut() {
+                                fifo.write_frame(&cframe)?;
+                                while t.frame_size > 0 && fifo.size() >= t.frame_size {
+                                    let mut out = ffmpeg_next::util::frame::Audio::new(
+                                        t.fifo_format,
+                                        t.frame_size,
+                                        t.fifo_layout,
+                                    );
+                                    let read = fifo.read_into(&mut out, t.frame_size)?;
+                                    if read != t.frame_size {
+                                        return Err(FrameForgeError::Export(format!(
+                                            "audio FIFO returned {read} of {} samples",
+                                            t.frame_size
+                                        )));
+                                    }
+                                    out.set_samples(t.frame_size);
+                                    out.set_pts(Some(t.next_pts));
+                                    t.next_pts += t.frame_size as i64;
+                                    t.encoder.send_frame(&out).map_err(|e| {
+                                        FrameForgeError::Export(format!(
+                                            "audio send_frame failed (fifo): {e}"
+                                        ))
+                                    })?;
+                                    write_reencode_audio_packets!(t, octx);
+                                }
+                            } else {
+                                cframe.set_pts(Some(t.next_pts));
+                                t.next_pts += cframe.samples() as i64;
+                                t.encoder.send_frame(&cframe).map_err(|e| {
+                                    FrameForgeError::Export(format!("audio send_frame failed: {e}"))
+                                })?;
+                                write_reencode_audio_packets!(t, octx);
+                            }
                         }
                     }
                 }
@@ -1097,6 +1245,79 @@ fn reencode_multiple_files(
     for t in audio_transcoders.iter_mut().flatten() {
         if cancel.is_cancelled() {
             return Err(FrameForgeError::Export("export cancelled".into()));
+        }
+        // Drain any resampler tail into the FIFO, then zero-pad the FIFO
+        // remainder to a full encoder frame so no tail samples are lost.
+        {
+            loop {
+                let extra = {
+                    let Some(resampler) = t.resampler.as_mut() else {
+                        break;
+                    };
+                    let mut extra =
+                        ffmpeg_next::util::frame::Audio::new(t.fifo_format, 8192, t.fifo_layout);
+                    resampler.flush(&mut extra).map_err(|e| {
+                        FrameForgeError::Export(format!("audio resampler flush failed: {e}"))
+                    })?;
+                    if extra.samples() == 0 {
+                        None
+                    } else {
+                        Some(extra)
+                    }
+                };
+                let Some(mut extra) = extra else { break };
+                if let Some(fifo) = t.fifo.as_mut() {
+                    fifo.write_frame(&extra)?;
+                } else {
+                    extra.set_pts(Some(t.next_pts));
+                    t.next_pts += extra.samples() as i64;
+                    t.encoder.send_frame(&extra).map_err(|e| {
+                        FrameForgeError::Export(format!(
+                            "audio send_frame failed (resampler flush): {e}"
+                        ))
+                    })?;
+                    write_reencode_audio_packets!(t, octx);
+                }
+            }
+        }
+        if t.frame_size > 0 {
+            if let Some(fifo) = t.fifo.as_mut() {
+                let queued = fifo.size();
+                if queued > 0 {
+                    let pad = (t.frame_size - queued % t.frame_size) % t.frame_size;
+                    if pad > 0 {
+                        let mut silence =
+                            ffmpeg_next::util::frame::Audio::new(t.fifo_format, pad, t.fifo_layout);
+                        for plane in 0..silence.planes() {
+                            silence.data_mut(plane).fill(0);
+                        }
+                        fifo.write_frame(&silence)?;
+                    }
+                    while fifo.size() >= t.frame_size {
+                        let mut out = ffmpeg_next::util::frame::Audio::new(
+                            t.fifo_format,
+                            t.frame_size,
+                            t.fifo_layout,
+                        );
+                        let read = fifo.read_into(&mut out, t.frame_size)?;
+                        if read != t.frame_size {
+                            return Err(FrameForgeError::Export(format!(
+                                "audio FIFO returned {read} of {} samples at flush",
+                                t.frame_size
+                            )));
+                        }
+                        out.set_samples(t.frame_size);
+                        out.set_pts(Some(t.next_pts));
+                        t.next_pts += t.frame_size as i64;
+                        t.encoder.send_frame(&out).map_err(|e| {
+                            FrameForgeError::Export(format!(
+                                "audio send_frame failed (fifo flush): {e}"
+                            ))
+                        })?;
+                        write_reencode_audio_packets!(t, octx);
+                    }
+                }
+            }
         }
         t.encoder.send_eof().ok();
         let mut out_pkt = packet::Packet::empty();
@@ -1452,6 +1673,119 @@ pub(crate) fn select_audio_encoder(pref: &str) -> std::result::Result<Codec, Fra
     encoder::find(codec::Id::AAC)
         .filter(|c| c.is_encoder())
         .ok_or_else(|| FrameForgeError::Export("no AAC audio encoder available".into()))
+}
+
+/// Choose a sample format an audio encoder actually supports, preferring
+/// `preferred` (usually the decoder's output format, which avoids a
+/// resample) and falling back to planar float/int formats. Encoders are
+/// restrictive — the native AAC encoder accepts only FLTP, while an MP2
+/// decoder outputs S16P — so forcing the decoder format can make
+/// `avcodec_open2` fail outright. Callers resample when the chosen format
+/// differs from the decoder's.
+pub(crate) fn pick_supported_sample_format(
+    codec: Codec,
+    preferred: ffmpeg_next::format::Sample,
+) -> ffmpeg_next::format::Sample {
+    use ffmpeg_next::format::Sample;
+    let supported: Vec<Sample> = match codec.audio() {
+        Ok(audio) => audio.formats().map(|it| it.collect()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    if supported.is_empty() {
+        return preferred;
+    }
+    if supported.contains(&preferred) {
+        return preferred;
+    }
+    for candidate in [
+        Sample::F32(ffmpeg_next::format::sample::Type::Planar),
+        Sample::I16(ffmpeg_next::format::sample::Type::Planar),
+        Sample::F32(ffmpeg_next::format::sample::Type::Packed),
+        Sample::I16(ffmpeg_next::format::sample::Type::Packed),
+    ] {
+        if supported.contains(&candidate) {
+            return candidate;
+        }
+    }
+    supported[0]
+}
+
+/// Sample-accurate FIFO between audio decoder/resampler output and the
+/// encoder. Source codecs such as MP2 emit 1152-sample frames while AAC
+/// expects 1024; passing those frames straight to `send_frame` fails with
+/// EINVAL. Shared by the smart-render and plain re-encode pipelines.
+pub(crate) struct AudioFifo {
+    ptr: *mut ffmpeg_next::ffi::AVAudioFifo,
+}
+
+impl AudioFifo {
+    pub(crate) fn new(format: ffmpeg_next::format::Sample, channels: i32) -> Result<Self> {
+        if format == ffmpeg_next::format::Sample::None || channels <= 0 {
+            return Err(FrameForgeError::Export(
+                "invalid audio FIFO configuration".into(),
+            ));
+        }
+        let ptr = unsafe { ffmpeg_next::ffi::av_audio_fifo_alloc(format.into(), channels, 1) };
+        if ptr.is_null() {
+            Err(FrameForgeError::Export(
+                "failed to allocate the audio FIFO".into(),
+            ))
+        } else {
+            Ok(Self { ptr })
+        }
+    }
+
+    pub(crate) fn write_frame(&mut self, frame: &ffmpeg_next::util::frame::Audio) -> Result<()> {
+        let samples = frame.samples();
+        if samples == 0 {
+            return Ok(());
+        }
+        let data = unsafe { (*frame.as_ptr()).extended_data as *mut *mut libc::c_void };
+        let written = unsafe {
+            ffmpeg_next::ffi::av_audio_fifo_write(self.ptr, data, samples as libc::c_int)
+        };
+        if written < 0 {
+            return Err(FrameForgeError::Export(format!(
+                "audio FIFO write failed: {}",
+                ffmpeg_next::Error::from(written)
+            )));
+        }
+        if written as usize != samples {
+            return Err(FrameForgeError::Export(format!(
+                "audio FIFO wrote {written} of {samples} samples"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        let size = unsafe { ffmpeg_next::ffi::av_audio_fifo_size(self.ptr) };
+        size.max(0) as usize
+    }
+
+    pub(crate) fn read_into(
+        &mut self,
+        frame: &mut ffmpeg_next::util::frame::Audio,
+        samples: usize,
+    ) -> Result<usize> {
+        let data = unsafe { (*frame.as_mut_ptr()).extended_data as *mut *mut libc::c_void };
+        let read =
+            unsafe { ffmpeg_next::ffi::av_audio_fifo_read(self.ptr, data, samples as libc::c_int) };
+        if read < 0 {
+            Err(FrameForgeError::Export(format!(
+                "audio FIFO read failed: {}",
+                ffmpeg_next::Error::from(read)
+            )))
+        } else {
+            Ok(read as usize)
+        }
+    }
+}
+
+impl Drop for AudioFifo {
+    fn drop(&mut self) {
+        unsafe { ffmpeg_next::ffi::av_audio_fifo_free(self.ptr) };
+    }
 }
 
 /// Normalize video frame: scale/pix_fmt via swscale.

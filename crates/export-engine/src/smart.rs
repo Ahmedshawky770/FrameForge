@@ -27,11 +27,11 @@
 
 use crate::{
     atomic_write, normalize_video_frame, open_video_encoder, output_format_from_extension,
-    parse_pixel_format, resolve_video_encoder, select_audio_encoder, set_last_encoder_report,
-    software_h264, CancelToken, EncoderReport, ExportExecutor, ProgressCallback, SyncPlan,
-    VideoEncoderParams, VideoEncoderSpec,
+    parse_pixel_format, pick_supported_sample_format, resolve_video_encoder, select_audio_encoder,
+    set_last_encoder_report, software_h264, AudioFifo, CancelToken, EncoderReport, ExportExecutor,
+    ProgressCallback, SyncPlan, VideoEncoderParams, VideoEncoderSpec,
 };
-use ffmpeg_next::{codec, encoder, ffi, format, media, packet, Dictionary};
+use ffmpeg_next::{codec, encoder, format, media, packet, Dictionary};
 use frameforge_core_types::{Clip, FrameForgeError, PathBuf, Result, SourceId};
 use frameforge_edit_engine::ExportPlan;
 use frameforge_media_probe::{build_keyframe_index_cached, KeyframeIndex};
@@ -65,6 +65,324 @@ impl Part {
     }
 }
 
+/// One audio-sync event on the output timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncEvent {
+    /// Output sample position (inclusive) at which the event takes effect.
+    at: i64,
+    /// Signed delta in output samples. Positive inserts silence (audio later);
+    /// negative drops samples (audio earlier).
+    delta: i64,
+    /// For a negative delta produced by a negative range offset: the output
+    /// position of the range end. The drop must never outlive this position,
+    /// otherwise samples outside the range would be removed. `None` for the
+    /// global offset and for the drop that ends a positive range offset.
+    restore_at: Option<i64>,
+}
+
+/// A sample-drop request created by a negative sync delta.
+#[derive(Debug)]
+struct DropRequest {
+    /// Samples that still have to be removed from the FIFO.
+    remaining: i64,
+    /// Samples already removed. This is exactly the amount of silence needed
+    /// at `restore_at` to put the timeline back where it was before the range.
+    applied: i64,
+    /// Output position at which the owning range ends. The request must stop
+    /// dropping there even if it could not be satisfied inside the range, so a
+    /// correction can never leak into later audio (for example the next
+    /// export segment). `None` means the drop must run to completion (global
+    /// offset, or the restoring drop of a positive range offset).
+    restore_at: Option<i64>,
+}
+
+/// Tracks sync events and pending drops for one audio stream across every
+/// segment of an export.
+///
+/// The event cursor is monotonic: each event is applied exactly once, no matter
+/// how many export segments are processed. This is the key invariant that keeps
+/// a negative offset from being re-applied (and re-accumulated) at every
+/// segment boundary.
+#[derive(Debug, Default)]
+struct SyncState {
+    events: Vec<SyncEvent>,
+    next_event: usize,
+    drops: Vec<DropRequest>,
+    /// Net shift (in presented samples) that sync corrections have applied
+    /// to the audio stream so far: silence inserted counts positive,
+    /// samples actually dropped count negative. A range's drop and its
+    /// restoring silence cancel out, so after a range completes the shift
+    /// returns to whatever the global/other ranges have accumulated. The
+    /// segment-boundary timestamp alignment uses this to avoid undoing a
+    /// still-active correction (e.g. a negative global offset) at joins.
+    shift: i64,
+}
+
+impl SyncState {
+    fn new(events: Vec<SyncEvent>) -> Self {
+        Self {
+            events,
+            next_event: 0,
+            drops: Vec::new(),
+            shift: 0,
+        }
+    }
+
+    /// Net presented-sample shift applied by sync corrections so far.
+    fn shift(&self) -> i64 {
+        self.shift
+    }
+
+    /// Record silence inserted by a positive sync delta (or a restore).
+    fn record_silence(&mut self, samples: i64) {
+        if samples > 0 {
+            self.shift += samples;
+        }
+    }
+
+    /// Called once at the start of every export segment.
+    ///
+    /// A drop whose range already ended before this segment must not remove
+    /// audio from the new segment. The request is kept with `remaining = 0`
+    /// (instead of being deleted) so the range-end event can still learn how
+    /// much was actually dropped and restore the timeline exactly.
+    fn begin_segment(&mut self, position: i64) {
+        for drop in &mut self.drops {
+            if drop.restore_at.is_some_and(|end| end <= position) {
+                drop.remaining = 0;
+            }
+        }
+    }
+
+    /// Take all events due at `position`; each event is returned once.
+    fn take_due(&mut self, position: i64) -> Vec<SyncEvent> {
+        let mut due = Vec::new();
+        while self.next_event < self.events.len() && self.events[self.next_event].at <= position {
+            due.push(self.events[self.next_event]);
+            self.next_event += 1;
+        }
+        due
+    }
+
+    /// Register a negative delta. `restore_at` is the range end for negative
+    /// range offsets and `None` otherwise.
+    fn request_drop(&mut self, samples: i64, restore_at: Option<i64>) {
+        if samples <= 0 {
+            return;
+        }
+        self.drops.push(DropRequest {
+            remaining: samples,
+            applied: 0,
+            restore_at,
+        });
+    }
+
+    /// Samples still waiting to be dropped.
+    fn pending_drop(&self) -> i64 {
+        self.drops.iter().map(|d| d.remaining).sum()
+    }
+
+    /// Remove up to `available` samples from the pending drop queue.
+    /// Returns how many samples the caller must discard.
+    fn take_drop(&mut self, available: usize) -> usize {
+        let mut left = available;
+        for drop in &mut self.drops {
+            if left == 0 {
+                break;
+            }
+            let take = drop.remaining.min(left as i64);
+            drop.remaining -= take;
+            drop.applied += take;
+            self.shift -= take;
+            left -= take as usize;
+        }
+        available - left
+    }
+
+    /// Finish the negative range whose end is `position` and return the number
+    /// of samples actually dropped inside it. That exact amount of silence is
+    /// what restores the nominal timeline after the range; the remaining
+    /// unfilled part of the drop is discarded so it cannot affect audio that
+    /// follows the range.
+    fn settle_restore(&mut self, position: i64) -> i64 {
+        let Some(index) = self
+            .drops
+            .iter()
+            .position(|d| d.restore_at == Some(position))
+        else {
+            return 0;
+        };
+        self.drops.remove(index).applied
+    }
+}
+
+/// One sync range after mapping from source seconds onto the output
+/// timeline (seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OutputSyncRange {
+    start: f64,
+    end: f64,
+    offset: f64,
+}
+
+/// Map source-timeline sync ranges onto the output timeline of an export.
+///
+/// Sync ranges are authored against the *source* playhead (the seconds the
+/// user sees while watching the file), but the export timeline is a
+/// concatenation of the planned segments rebased to zero: a segment
+/// `[seg_start, seg_end]` of the source occupies
+/// `[output_base, output_base + seg_end - seg_start]` of the output, where
+/// `output_base` is the summed duration of the previous segments. A range
+/// therefore applies only where it intersects an exported segment, at the
+/// output position of that intersection:
+///
+/// ```text
+/// range [60, 90] + segment [60, 90] at output base 0  -> output [0, 30]
+/// range [60, 90] + segments [0, 60], [60, 90]         -> output [60, 90]
+/// range [30, 75] + segment [60, 90]                   -> output [0, 15]
+/// range [0, 30]  + segment [60, 90]                   -> (not exported: none)
+/// ```
+///
+/// Intersections that are adjacent in the output *and* contiguous in the
+/// source (a range spanning a segment boundary of the same continuous
+/// source) are merged into one interval, so the offset is applied once
+/// across the join instead of being restored and re-applied there. A range
+/// intersecting the same source moment exported twice produces one output
+/// interval per occurrence. `segments` are `(source_start, source_end)`
+/// pairs in output order.
+fn map_sync_ranges_to_output(
+    ranges: &[crate::SyncRange],
+    segments: &[(f64, f64)],
+) -> Vec<OutputSyncRange> {
+    let mut out: Vec<OutputSyncRange> = Vec::new();
+    for range in ranges {
+        if range.offset.abs() <= 1e-6 || range.end <= range.start {
+            continue;
+        }
+        // (output_start, output_end, source_start, source_end) of the
+        // interval currently being accumulated for this range.
+        let mut current: Option<(f64, f64, f64, f64)> = None;
+        let mut output_base = 0.0f64;
+        for &(seg_start, seg_end) in segments {
+            let seg_start = seg_start.max(0.0);
+            let seg_end = seg_end.max(seg_start);
+            let src_start = range.start.max(seg_start);
+            let src_end = range.end.min(seg_end);
+            if src_end > src_start {
+                let out_start = output_base + (src_start - seg_start);
+                let out_end = output_base + (src_end - seg_start);
+                match current {
+                    // Output-adjacent and source-contiguous: the range
+                    // simply continues across this segment join.
+                    Some((_, cur_out_end, _, cur_src_end))
+                        if (cur_out_end - out_start).abs() < 1e-9
+                            && (cur_src_end - src_start).abs() < 1e-9 =>
+                    {
+                        current = Some((current.unwrap().0, out_end, current.unwrap().2, src_end));
+                    }
+                    _ => {
+                        if let Some((s, e, _, _)) = current.take() {
+                            out.push(OutputSyncRange {
+                                start: s,
+                                end: e,
+                                offset: range.offset,
+                            });
+                        }
+                        current = Some((out_start, out_end, src_start, src_end));
+                    }
+                }
+            }
+            output_base += seg_end - seg_start;
+        }
+        if let Some((s, e, _, _)) = current.take() {
+            out.push(OutputSyncRange {
+                start: s,
+                end: e,
+                offset: range.offset,
+            });
+        }
+    }
+    out
+}
+
+/// Whether an MP2 audio stream may be stream-copied into an MPEG-TS output.
+///
+/// Copying preserves the packets bit-exactly, which is exactly why it cannot
+/// carry an audio-sync correction: applying an offset requires decoding,
+/// shifting samples, and re-encoding. When a sync plan is active the stream
+/// must go through the transcoder like every other codec.
+fn mp2_stream_copied(is_ts: bool, is_mp2: bool, sync_active: bool) -> bool {
+    is_ts && is_mp2 && !sync_active
+}
+
+/// Silence (in output samples) to insert before the first kept audio frame
+/// of a segment so the frame lands at its presentation position within the
+/// segment. `frame_seconds` is the frame's start on the timeline shared
+/// with the video track (both streams measured from the video stream's
+/// start time — subtracting the audio stream's own start time would erase
+/// the genuine inter-stream start offset). Zero when the frame starts at
+/// or before the segment start.
+fn segment_alignment_gap_samples(frame_seconds: f64, seg_start: f64, out_rate: f64) -> i64 {
+    if out_rate <= 0.0 {
+        return 0;
+    }
+    ((frame_seconds - seg_start).max(0.0) * out_rate).round() as i64
+}
+
+/// Convert an audio-sync plan into events on the output sample timeline.
+///
+/// Each mapped range produces two events: one at `start` that applies the
+/// offset and one at `end` that undoes it. A negative range offset is a
+/// sample drop at the range start plus an equal silence insertion at the
+/// range end, so the drop carries a `restore_at` deadline and can never
+/// remove audio outside the range.
+///
+/// `segments` are the planned segments as `(source_start, source_end)`
+/// seconds in output order; ranges are mapped through them (see
+/// [`map_sync_ranges_to_output`]). The global offset needs no mapping: it
+/// applies to the whole output by definition.
+fn build_sync_events(
+    sync: Option<&SyncPlan>,
+    rate: u32,
+    segments: &[(f64, f64)],
+) -> Vec<SyncEvent> {
+    let mut events = Vec::new();
+    let Some(sync) = sync else {
+        return events;
+    };
+    if !sync.is_active() || rate == 0 {
+        return events;
+    }
+    let r = rate as f64;
+    if sync.global.abs() > 1e-6 {
+        events.push(SyncEvent {
+            at: 0,
+            delta: (sync.global * r).round() as i64,
+            restore_at: None,
+        });
+    }
+    for range in map_sync_ranges_to_output(&sync.ranges, segments) {
+        let start = (range.start * r).round() as i64;
+        let end = (range.end * r).round() as i64;
+        let delta = (range.offset * r).round() as i64;
+        if end <= start || delta == 0 {
+            continue;
+        }
+        events.push(SyncEvent {
+            at: start,
+            delta,
+            restore_at: if delta < 0 { Some(end) } else { None },
+        });
+        events.push(SyncEvent {
+            at: end,
+            delta: -delta,
+            restore_at: None,
+        });
+    }
+    events.sort_by_key(|ev| ev.at);
+    events
+}
+
 struct AudioTranscoder {
     decoder: codec::decoder::Audio,
     encoder: encoder::Audio,
@@ -81,86 +399,8 @@ struct AudioTranscoder {
     /// AAC expects 1024; passing those frames straight to `send_frame` fails
     /// with EINVAL at the very end of an otherwise successful export.
     fifo: Option<AudioFifo>,
-    /// Audio-sync events as (at_output_sample, delta_samples), sorted by
-    /// position. Positive delta inserts silence (audio later); negative delta
-    /// drops samples (audio earlier). Empty when no sync plan is active.
-    sync_events: Vec<(i64, i64)>,
-    /// Index of the next sync event to apply.
-    sync_idx: usize,
-    /// Samples still to drop from the incoming audio (negative sync deltas).
-    skip_pending: i64,
-}
-
-struct AudioFifo {
-    ptr: *mut ffi::AVAudioFifo,
-}
-
-impl AudioFifo {
-    fn new(format: ffmpeg_next::format::Sample, channels: i32) -> Result<Self> {
-        if format == ffmpeg_next::format::Sample::None || channels <= 0 {
-            return Err(FrameForgeError::Export(
-                "invalid audio FIFO configuration".into(),
-            ));
-        }
-        let ptr = unsafe { ffi::av_audio_fifo_alloc(format.into(), channels, 1) };
-        if ptr.is_null() {
-            Err(FrameForgeError::Export(
-                "failed to allocate the audio FIFO".into(),
-            ))
-        } else {
-            Ok(Self { ptr })
-        }
-    }
-
-    fn write_frame(&mut self, frame: &ffmpeg_next::util::frame::Audio) -> Result<()> {
-        let samples = frame.samples();
-        if samples == 0 {
-            return Ok(());
-        }
-
-        let data = unsafe { (*frame.as_ptr()).extended_data as *mut *mut libc::c_void };
-        let written = unsafe { ffi::av_audio_fifo_write(self.ptr, data, samples as libc::c_int) };
-        if written < 0 {
-            return Err(FrameForgeError::Export(format!(
-                "audio FIFO write failed: {}",
-                ffmpeg_next::Error::from(written)
-            )));
-        }
-        if written as usize != samples {
-            return Err(FrameForgeError::Export(format!(
-                "audio FIFO wrote {written} of {samples} samples"
-            )));
-        }
-        Ok(())
-    }
-
-    fn size(&self) -> usize {
-        let size = unsafe { ffi::av_audio_fifo_size(self.ptr) };
-        size.max(0) as usize
-    }
-
-    fn read_into(
-        &mut self,
-        frame: &mut ffmpeg_next::util::frame::Audio,
-        samples: usize,
-    ) -> Result<usize> {
-        let data = unsafe { (*frame.as_mut_ptr()).extended_data as *mut *mut libc::c_void };
-        let read = unsafe { ffi::av_audio_fifo_read(self.ptr, data, samples as libc::c_int) };
-        if read < 0 {
-            Err(FrameForgeError::Export(format!(
-                "audio FIFO read failed: {}",
-                ffmpeg_next::Error::from(read)
-            )))
-        } else {
-            Ok(read as usize)
-        }
-    }
-}
-
-impl Drop for AudioFifo {
-    fn drop(&mut self) {
-        unsafe { ffi::av_audio_fifo_free(self.ptr) };
-    }
+    /// Audio-sync event cursor and pending negative-delta drops.
+    sync: SyncState,
 }
 
 /// Check whether the first video packet at or after `start` is a real IDR
@@ -886,7 +1126,17 @@ fn smart_render_multiple_files(
     // counter.  This is cheap next to video and avoids AAC priming gaps.
     let mut audio_transcoders: Vec<Option<AudioTranscoder>> =
         (0..input_streams.len()).map(|_| None).collect();
-    // MP2 audio in .ts is stream-copied instead of re-encoded.
+    // Planned segments as (source_start, source_end) seconds, in output
+    // order. Sync ranges are authored on the source timeline and must be
+    // mapped through these segments onto the output timeline.
+    let segment_ranges: Vec<(f64, f64)> = plan
+        .segments
+        .iter()
+        .map(|s| (s.range.start.to_seconds(), s.range.end.to_seconds()))
+        .collect();
+    let sync_active = sync.is_some_and(|s| s.is_active());
+    // MP2 audio in .ts is stream-copied instead of re-encoded — unless a
+    // sync plan is active, which a packet copy cannot apply.
     let mut audio_copy_streams: Vec<(usize, usize)> = Vec::new();
     let mut audio_copy_base_pts: Vec<i64> = Vec::new();
     let mut audio_copy_base_dts: Vec<i64> = Vec::new();
@@ -898,8 +1148,10 @@ fn smart_render_multiple_files(
             continue;
         }
 
-        // Stream-copy MP2 audio when targeting .ts.
-        if is_ts && ist.parameters().id() == codec::Id::MP2 {
+        // Stream-copy MP2 audio when targeting .ts. With an active sync
+        // plan the copy path would silently drop the correction, so the
+        // stream goes through the transcoder instead.
+        if mp2_stream_copied(is_ts, ist.parameters().id() == codec::Id::MP2, sync_active) {
             let mut ost = octx
                 .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
                 .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
@@ -916,11 +1168,17 @@ fn smart_render_multiple_files(
 
         let dec_ctx = codec::Context::from_parameters(ist.parameters())
             .map_err(|e| FrameForgeError::Export(format!("audio decoder context failed: {e}")))?;
-        let mut dec_audio = dec_ctx
+        let dec_audio = dec_ctx
             .decoder()
             .audio()
             .map_err(|e| FrameForgeError::Export(format!("audio decoder failed: {e}")))?;
-        dec_audio.set_parameters(ist.parameters()).ok();
+        // NOTE: do not call set_parameters() on the opened decoder with the
+        // container parameters. For MP2 in TS the container sample format
+        // (FLTP) differs from the selected decoder's output format
+        // (S16P for mp2fixed); overwriting a live codec context corrupts
+        // that negotiation — frames come out labelled FLTP but containing
+        // s16 data, which then poisons the FIFO/encoder. The context was
+        // already built from these parameters by from_parameters above.
 
         let audio_codec = select_audio_encoder(encoder_pref)?;
         let enc_ctx = codec::Context::new_with_codec(audio_codec);
@@ -964,7 +1222,13 @@ fn smart_render_multiple_files(
         enc_audio.set_channels(channels as i32);
         enc_audio.set_channel_layout(layout);
         enc_audio.set_time_base(ffmpeg_next::Rational(1, rate as i32));
-        enc_audio.set_format(dec_audio.format());
+        // Open with a format the encoder supports (native AAC: FLTP only),
+        // which may differ from the decoder's (MP2: S16P); the resampler
+        // below converts when they differ.
+        enc_audio.set_format(pick_supported_sample_format(
+            audio_codec,
+            dec_audio.format(),
+        ));
 
         // Build a resampler when the requested output sample rate or channel
         // count differs from the source, so audio is actually converted.
@@ -1035,28 +1299,61 @@ fn smart_render_multiple_files(
         ost.set_time_base(ffmpeg_next::Rational(1, rate as i32));
         let ost_index = ost.index();
 
-        // Build audio-sync events (output-sample position -> delta samples).
-        let mut sync_events: Vec<(i64, i64)> = Vec::new();
+        // Validate sync ranges: start < end, start >= 0, no overlaps.
+        // Ranges live on the *source* timeline and are mapped onto the
+        // output through the planned segments, so there is deliberately no
+        // check against the output duration: a range may start at 60s of
+        // the source while the exported output is only 30s long. A range
+        // that intersects no exported segment simply applies nowhere.
+        // This is a defense-in-depth check; the Tauri command also validates.
         if let Some(sync) = sync {
             if sync.is_active() {
-                let r = rate as f64;
-                if sync.global.abs() > 1e-6 {
-                    sync_events.push((0, (sync.global * r).round() as i64));
-                }
-                for rg in &sync.ranges {
-                    if rg.offset.abs() <= 1e-6 || rg.end <= rg.start {
-                        continue;
+                let mut sorted_ranges: Vec<(f64, f64, f64)> = sync
+                    .ranges
+                    .iter()
+                    .map(|r| (r.start, r.end, r.offset))
+                    .collect();
+                sorted_ranges
+                    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                for (i, (start, end, _offset)) in sorted_ranges.iter().enumerate() {
+                    if start.is_nan() || end.is_nan() || !start.is_finite() || !end.is_finite() {
+                        return Err(FrameForgeError::Export(format!(
+                            "sync range #{}: start/end must be finite numbers",
+                            i + 1
+                        )));
                     }
-                    let s = (rg.start * r).round() as i64;
-                    let e = (rg.end * r).round() as i64;
-                    let d = (rg.offset * r).round() as i64;
-                    sync_events.push((s, d));
-                    sync_events.push((e, -d));
+                    if *start < 0.0 {
+                        return Err(FrameForgeError::Export(format!(
+                            "sync range #{}: start ({}) must be >= 0",
+                            i + 1,
+                            start
+                        )));
+                    }
+                    if *end <= *start {
+                        return Err(FrameForgeError::Export(format!(
+                            "sync range #{}: end ({}) must be > start ({})",
+                            i + 1,
+                            end,
+                            start
+                        )));
+                    }
+                    if i > 0 {
+                        let (prev_start, prev_end, _) = sorted_ranges[i - 1];
+                        if *start < prev_end - 1e-6 {
+                            return Err(FrameForgeError::Export(format!(
+                                "sync range #{} [{:.3}, {:.3}] overlaps previous range [{:.3}, {:.3}]",
+                                i + 1, start, end, prev_start, prev_end
+                            )));
+                        }
+                    }
                 }
-                sync_events.sort_by_key(|ev| ev.0);
             }
         }
 
+        // The transcoder must exist with or without a sync plan: it is the
+        // only path that writes this stream's packets. Without a plan the
+        // event list is simply empty.
+        let events = build_sync_events(sync, rate, &segment_ranges);
         audio_transcoders[ist_index] = Some(AudioTranscoder {
             decoder: dec_audio,
             encoder: opened_audio,
@@ -1068,9 +1365,7 @@ fn smart_render_multiple_files(
             fifo_format: encoder_format,
             fifo_layout: layout,
             fifo,
-            sync_events,
-            sync_idx: 0,
-            skip_pending: 0,
+            sync: SyncState::new(events),
         });
     }
 
@@ -1108,6 +1403,15 @@ fn smart_render_multiple_files(
                 segment.source_id.0
             ))
         })?;
+
+        // Per-segment sync hygiene: a negative drop whose range already ended
+        // before this segment must never remove audio from the new segment.
+        // Sync events themselves stay monotonic across segments (each applied
+        // exactly once), so nothing is re-applied here — only stale drops are
+        // expired.
+        for t in audio_transcoders.iter_mut().flatten() {
+            t.sync.begin_segment(t.next_pts);
+        }
 
         let seg_start = segment.range.start.to_seconds();
         let seg_end = segment.range.end.to_seconds();
@@ -1274,7 +1578,18 @@ fn smart_render_multiple_files(
         for t in audio_transcoders.iter_mut().flatten() {
             let rate = t.time_base.1 as f64;
             if rate > 0.0 {
-                let target = (audio_cumulative_seconds * rate).round() as i64;
+                // Align the segment-boundary presentation position with
+                // the nominal cumulative timeline plus the net sync shift.
+                // Samples still queued in the FIFO have not been assigned
+                // PTS yet, so the next drained frame must start at
+                // (presented end - queued samples); jumping straight to
+                // the cumulative position (the old behaviour) shifted
+                // every following segment's audio later by the queued
+                // remainder — up to a frame per join — and undid
+                // still-active sync shifts at boundaries.
+                let queued = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0) as i64;
+                let target =
+                    (audio_cumulative_seconds * rate).round() as i64 + t.sync.shift() - queued;
                 if target > t.next_pts {
                     t.next_pts = target;
                 }
@@ -1529,7 +1844,7 @@ fn copy_audio_stream(
     octx: &mut format::context::Output,
     audio_ist_index: usize,
     audio_ost_index: usize,
-    _video_start_offset_seconds: f64,
+    video_start_offset_seconds: f64,
     seg_start: f64,
     seg_end: f64,
     base_pts: &mut i64,
@@ -1548,24 +1863,24 @@ fn copy_audio_stream(
         .time_base();
     let tb_sec = ist_tb.0 as f64 / ist_tb.1 as f64;
 
-    let stream_start_offset = ictx
-        .stream(audio_ist_index)
-        .map(|s| {
-            let st = s.start_time();
-            if st == i64::MIN {
-                0.0
-            } else {
-                st as f64 * tb_sec
-            }
-        })
-        .unwrap_or(0.0);
-
-    let seek_target_seconds = stream_start_offset + seg_start;
+    // Measure audio on the video stream's clock origin (see process_audio):
+    // segment times are video-relative, and the audio/video start offset is
+    // presentation information that must survive into the output.
+    let seek_target_seconds = video_start_offset_seconds + seg_start;
     let seek_pts = (seek_target_seconds * 1_000_000.0) as i64;
     ictx.seek(seek_pts, i64::MIN..seek_pts).ok();
 
-    let mut stream_start_pts: Option<i64> = None;
-    let mut stream_start_dts: Option<i64> = None;
+    // Input-tick origin of the segment start on this stream. Rebasing
+    // against it (rather than against the first packet) keeps a late
+    // audio start as a real gap at the head of the segment instead of
+    // pulling the audio onto the video start.
+    let origin_ticks: Option<i64> = if tb_sec > 0.0 {
+        Some(((video_start_offset_seconds + seg_start) / tb_sec).round() as i64)
+    } else {
+        None
+    };
+
+    let mut fallback_origin: Option<i64> = None;
     let mut wrote = false;
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
@@ -1579,7 +1894,7 @@ fn copy_audio_stream(
         }
 
         let pkt_pts = pkt.pts().unwrap_or(0);
-        let pkt_seconds = pkt_pts as f64 * tb_sec - stream_start_offset;
+        let pkt_seconds = pkt_pts as f64 * tb_sec - video_start_offset_seconds;
         if pkt_seconds < seg_start - EPS {
             continue;
         }
@@ -1587,14 +1902,13 @@ fn copy_audio_stream(
             break;
         }
 
-        let origin = pkt.dts().unwrap_or(pkt_pts);
-        if stream_start_pts.is_none() {
-            stream_start_pts = Some(origin);
-            stream_start_dts = Some(origin);
-        }
-        let stream_origin = stream_start_dts.unwrap_or(origin);
-        let relative_pts = pkt_pts - stream_origin;
-        let relative_dts = pkt.dts().unwrap_or(pkt_pts) - stream_origin;
+        let pkt_dts = pkt.dts().unwrap_or(pkt_pts);
+        let stream_origin = match origin_ticks {
+            Some(origin) => origin,
+            None => *fallback_origin.get_or_insert(pkt_dts),
+        };
+        let relative_pts = (pkt_pts - stream_origin).max(0);
+        let relative_dts = (pkt_dts - stream_origin).max(0);
 
         pkt.set_pts(Some(relative_pts));
         pkt.set_dts(Some(relative_dts));
@@ -1946,6 +2260,10 @@ fn process_audio(
         return Ok(());
     }
 
+    // Whether the first kept frame of this segment has been placed at its
+    // presentation position for each stream (see the alignment below).
+    let mut segment_aligned = vec![false; audio_transcoders.len()];
+
     for (stream, pkt) in ictx.packets() {
         if cancel.is_cancelled() {
             return Err(FrameForgeError::Export("export cancelled".into()));
@@ -1959,13 +2277,13 @@ fn process_audio(
         };
         let tb = stream.time_base();
         let tb_sec = tb.0 as f64 / tb.1 as f64;
-        let start_time = stream.start_time();
-        let stream_start_offset = if start_time == i64::MIN {
-            0.0
-        } else {
-            start_time as f64 * tb_sec
-        };
-        let pkt_seconds = pkt.pts().unwrap_or(0) as f64 * tb_sec - stream_start_offset;
+        // Audio and video timestamps share one container clock, so both
+        // must be measured from the same origin: the video stream's start
+        // time (the origin segment times use for the video track).
+        // Subtracting the audio stream's *own* start time would force its
+        // first packet to t=0 and erase the genuine inter-stream start
+        // offset, shifting the audio relative to the picture.
+        let pkt_seconds = pkt.pts().unwrap_or(0) as f64 * tb_sec - video_start_offset_seconds;
         if pkt_seconds + EPS >= seg_end {
             continue;
         }
@@ -1973,7 +2291,14 @@ fn process_audio(
         t.decoder.send_packet(&pkt).ok();
         let mut frame = ffmpeg_next::util::frame::Audio::empty();
         while t.decoder.receive_frame(&mut frame).is_ok() {
-            let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - stream_start_offset;
+            // Decoded frame timestamps carry the *stream* timebase (the
+            // demuxer/decoder stamps them from packet timestamps), e.g.
+            // 1/90000 in MPEG-TS — verified empirically: successive MP2
+            // frame pts step by 2160 ticks = 1152 samples at 1/90000,
+            // while the decoder context tb is 1/48000. Using the decoder
+            // tb here would inflate every frame time by the tb ratio.
+            let frame_seconds =
+                frame.pts().unwrap_or(0) as f64 * tb_sec - video_start_offset_seconds;
             if frame_seconds < seg_start - EPS || frame_seconds + EPS >= seg_end {
                 continue;
             }
@@ -1993,6 +2318,29 @@ fn process_audio(
                     if allowed < frame_samples {
                         frame.set_samples(allowed);
                     }
+                }
+            }
+
+            // Place the first kept frame at its presentation position
+            // when the segment starts at the head of the source. There,
+            // a gap before the first audio frame is the genuine
+            // inter-stream start offset (audio stream starts after the
+            // video stream): it must become silence on the output
+            // timeline instead of being erased by the sample counter.
+            // Mid-source segments are excluded on purpose — their
+            // first-frame remainder is sub-frame packetization (< 1
+            // frame), not presentation offset, and inserting it would
+            // fight the segment-join timestamp forcing after each
+            // segment, drifting the audio end by up to a frame per join.
+            // The inserted silence goes through the same FIFO as sync
+            // corrections, so negative sync deltas compose with it in
+            // sample order.
+            if seg_start < 1e-6 && !segment_aligned[ist_index] {
+                segment_aligned[ist_index] = true;
+                let out_rate = t.time_base.1 as f64;
+                let gap = segment_alignment_gap_samples(frame_seconds, seg_start, out_rate);
+                if gap > 0 {
+                    write_audio_silence(t, octx, gap as usize)?;
                 }
             }
 
@@ -2047,15 +2395,20 @@ fn enqueue_audio_frame(
     octx: &mut format::context::Output,
     frame: &mut ffmpeg_next::util::frame::Audio,
 ) -> Result<()> {
-    // 1. Apply sync events up to the current output position.
-    while t.sync_idx < t.sync_events.len() && t.sync_events[t.sync_idx].0 <= t.next_pts {
-        let delta = t.sync_events[t.sync_idx].1;
-        if delta > 0 {
-            write_audio_silence(t, octx, delta as usize)?;
-        } else if delta < 0 {
-            t.skip_pending += -delta;
+    // 1. Apply sync events up to the current output position. The event cursor
+    //    is monotonic across export segments, so each event is applied exactly
+    //    once — a negative drop never re-accumulates at a segment boundary.
+    for ev in t.sync.take_due(t.next_pts) {
+        if ev.delta > 0 {
+            // Closing a negative range restores exactly the samples that were
+            // actually dropped; other positive deltas insert silence as-is.
+            let applied = t.sync.settle_restore(ev.at);
+            let inserted = if applied > 0 { applied } else { ev.delta };
+            write_audio_silence(t, octx, inserted as usize)?;
+            t.sync.record_silence(inserted);
+        } else if ev.delta < 0 {
+            t.sync.request_drop(-ev.delta, ev.restore_at);
         }
-        t.sync_idx += 1;
     }
 
     if t.fifo.is_none() {
@@ -2075,13 +2428,12 @@ fn enqueue_audio_frame(
         fifo.write_frame(frame)?;
     }
 
-    // 2. Drop any pending skip samples (negative sync delta) from the FIFO.
-    if t.skip_pending > 0 {
+    // 2. Drop any pending negative-delta samples from the FIFO.
+    if t.sync.pending_drop() > 0 {
         let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
-        let drop = avail.min(t.skip_pending as usize);
+        let drop = t.sync.take_drop(avail);
         if drop > 0 {
-            let mut tmp =
-                ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
+            let mut tmp = ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
             let read = t
                 .fifo
                 .as_mut()
@@ -2092,7 +2444,6 @@ fn enqueue_audio_frame(
                     "audio FIFO returned {read} of {drop} samples at skip"
                 )));
             }
-            t.skip_pending -= drop as i64;
         }
     }
 
@@ -2108,8 +2459,7 @@ fn write_audio_silence(
     if samples == 0 {
         return Ok(());
     }
-    let mut frame =
-        ffmpeg_next::util::frame::Audio::new(t.fifo_format, samples, t.fifo_layout);
+    let mut frame = ffmpeg_next::util::frame::Audio::new(t.fifo_format, samples, t.fifo_layout);
     for plane in 0..frame.planes() {
         frame.data_mut(plane).fill(0);
     }
@@ -2172,6 +2522,26 @@ fn flush_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output)
     let frame_size = t.frame_size;
     if frame_size == 0 {
         return Ok(());
+    }
+
+    // Honor any remaining negative-delta drop before the tail is flushed,
+    // so a correction that reaches the end of the output is still applied.
+    if t.sync.pending_drop() > 0 {
+        let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
+        let drop = t.sync.take_drop(avail);
+        if drop > 0 {
+            let mut tmp = ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
+            let read = t
+                .fifo
+                .as_mut()
+                .expect("fifo checked by caller")
+                .read_into(&mut tmp, drop)?;
+            if read != drop {
+                return Err(FrameForgeError::Export(format!(
+                    "audio FIFO returned {read} of {drop} samples at flush-skip"
+                )));
+            }
+        }
     }
 
     loop {
@@ -2728,6 +3098,7 @@ fn pixel_format_name(p: ffmpeg_next::format::Pixel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SyncRange;
     use frameforge_core_types::{Timebase, Timestamp};
 
     fn idx(seconds: &[f64]) -> KeyframeIndex {
@@ -2740,6 +3111,14 @@ mod tests {
                     file_offset: 0,
                 })
                 .collect(),
+        }
+    }
+
+    fn ev(at: i64, delta: i64, restore_at: Option<i64>) -> SyncEvent {
+        SyncEvent {
+            at,
+            delta,
+            restore_at,
         }
     }
 
@@ -2789,5 +3168,253 @@ mod tests {
         assert_eq!(parts[1].kind, PartKind::Reencode);
         assert!((parts[1].start - 10.0).abs() < 1e-9);
         assert!((parts[1].end - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sync_events_are_applied_exactly_once_across_segments() {
+        let mut state = SyncState::new(vec![ev(100, 50, None), ev(200, -50, None)]);
+
+        assert!(state.take_due(50).is_empty());
+        assert_eq!(state.take_due(100), vec![ev(100, 50, None)]);
+        // Same position again: nothing is replayed.
+        assert!(state.take_due(100).is_empty());
+        assert_eq!(state.take_due(300), vec![ev(200, -50, None)]);
+        assert!(state.take_due(1000).is_empty());
+    }
+
+    #[test]
+    fn negative_drop_expires_at_segment_start_past_range_end() {
+        let mut state = SyncState::default();
+        state.request_drop(1000, Some(5000));
+        assert_eq!(state.pending_drop(), 1000);
+
+        // Part of the drop is applied inside the range.
+        assert_eq!(state.take_drop(300), 300);
+        assert_eq!(state.pending_drop(), 700);
+
+        // New segment begins at the range end: the remainder must not leak
+        // into this segment's audio.
+        state.begin_segment(5000);
+        assert_eq!(state.pending_drop(), 0);
+
+        // Restoration silence is exactly what was actually dropped.
+        assert_eq!(state.settle_restore(5000), 300);
+    }
+
+    #[test]
+    fn negative_drop_continues_while_range_is_active_across_segment_boundary() {
+        let mut state = SyncState::default();
+        state.request_drop(1000, Some(9000));
+
+        assert_eq!(state.take_drop(200), 200);
+
+        // Segment boundary inside the active range: pending drop survives.
+        state.begin_segment(4000);
+        assert_eq!(state.pending_drop(), 800);
+
+        // Boundary at the range end: drop expires.
+        state.begin_segment(9000);
+        assert_eq!(state.pending_drop(), 0);
+    }
+
+    #[test]
+    fn shift_tracks_net_sync_correction() {
+        let mut state = SyncState::default();
+        assert_eq!(state.shift(), 0);
+
+        // Negative global-style drop: shift goes negative as samples drop.
+        state.request_drop(1000, None);
+        assert_eq!(state.take_drop(400), 400);
+        assert_eq!(state.shift(), -400);
+        assert_eq!(state.take_drop(600), 600);
+        assert_eq!(state.shift(), -1000);
+
+        // Positive insertion cancels part of it.
+        state.record_silence(250);
+        assert_eq!(state.shift(), -750);
+
+        // Zero/negative records are ignored.
+        state.record_silence(0);
+        state.record_silence(-10);
+        assert_eq!(state.shift(), -750);
+    }
+
+    #[test]
+    fn shift_returns_to_zero_after_range_restore() {
+        let mut state = SyncState::default();
+        // Negative range: drop 500 inside the range.
+        state.request_drop(500, Some(200));
+        assert_eq!(state.take_drop(500), 500);
+        assert_eq!(state.shift(), -500);
+        // Restore silence of exactly the dropped amount cancels the shift.
+        let restored = state.settle_restore(200);
+        state.record_silence(restored);
+        assert_eq!(state.shift(), 0);
+    }
+
+    #[test]
+    fn settle_restore_uses_actually_dropped_samples() {
+        let mut state = SyncState::default();
+
+        // Opening event requests a drop of 500 samples.
+        state.request_drop(500, Some(200));
+        assert_eq!(state.pending_drop(), 500);
+
+        // Only part of the drop is satisfied before the range ends.
+        assert_eq!(state.take_drop(300), 300);
+        assert_eq!(state.pending_drop(), 200);
+
+        // Closing event restores exactly what was dropped; the rest is gone.
+        assert_eq!(state.settle_restore(200), 300);
+        assert_eq!(state.pending_drop(), 0);
+    }
+
+    #[test]
+    fn build_sync_events_encodes_global_and_ranges() {
+        let sync = SyncPlan {
+            global: -0.5,
+            ranges: vec![
+                SyncRange {
+                    start: 0.0,
+                    end: 5.0,
+                    offset: -1.0,
+                },
+                SyncRange {
+                    start: 10.0,
+                    end: 15.0,
+                    offset: 2.0,
+                },
+            ],
+        };
+        let rate: u32 = 48000;
+        // One exported segment covering the whole source: source and
+        // output timelines coincide.
+        let events = build_sync_events(Some(&sync), rate, &[(0.0, 20.0)]);
+        assert_eq!(
+            events,
+            vec![
+                // Global negative offset: drop 24000 samples at output start.
+                ev(0, -24000, None),
+                // Range [0, 5] offset -1s: drop 48000 at start, restore at end.
+                ev(0, -48000, Some(240000)),
+                ev(240000, 48000, None),
+                // Range [10, 15] offset +2s: silence at start, drop at end.
+                ev(480000, 96000, None),
+                ev(720000, -96000, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_sync_events_empty_when_plan_inactive() {
+        assert!(build_sync_events(None, 48000, &[(0.0, 20.0)]).is_empty());
+        let inactive = SyncPlan {
+            global: 0.0,
+            ranges: vec![],
+        };
+        assert!(build_sync_events(Some(&inactive), 48000, &[(0.0, 20.0)]).is_empty());
+    }
+
+    fn rng(start: f64, end: f64, offset: f64) -> SyncRange {
+        SyncRange { start, end, offset }
+    }
+
+    fn out(start: f64, end: f64, offset: f64) -> OutputSyncRange {
+        OutputSyncRange { start, end, offset }
+    }
+
+    #[test]
+    fn map_ranges_trimmed_export_rebases_to_output_zero() {
+        // Exporting [60, 90] of the source: range [60, 90] sits at the
+        // very start of the 30s output, not beyond its end.
+        let mapped = map_sync_ranges_to_output(&[rng(60.0, 90.0, 1.0)], &[(60.0, 90.0)]);
+        assert_eq!(mapped, vec![out(0.0, 30.0, 1.0)]);
+    }
+
+    #[test]
+    fn map_ranges_intersects_segment_edges() {
+        // Range starts before the exported segment.
+        let mapped = map_sync_ranges_to_output(&[rng(30.0, 75.0, -0.5)], &[(60.0, 90.0)]);
+        assert_eq!(mapped, vec![out(0.0, 15.0, -0.5)]);
+        // Range ends after the exported segment.
+        let mapped = map_sync_ranges_to_output(&[rng(75.0, 120.0, -0.5)], &[(60.0, 90.0)]);
+        assert_eq!(mapped, vec![out(15.0, 30.0, -0.5)]);
+        // Range entirely outside the exported segment applies nowhere.
+        let mapped = map_sync_ranges_to_output(&[rng(0.0, 30.0, -0.5)], &[(60.0, 90.0)]);
+        assert!(mapped.is_empty());
+    }
+
+    #[test]
+    fn map_ranges_merges_across_contiguous_segment_join() {
+        // Two exported pieces of one continuous source stretch: the range
+        // is one output interval, not two.
+        let segments = [(60.0, 75.0), (75.0, 90.0)];
+        let mapped = map_sync_ranges_to_output(&[rng(60.0, 90.0, 1.0)], &segments);
+        assert_eq!(mapped, vec![out(0.0, 30.0, 1.0)]);
+    }
+
+    #[test]
+    fn map_ranges_do_not_merge_across_source_gap() {
+        // The middle [30, 60] is not exported, so the range applies in two
+        // separate output intervals.
+        let segments = [(0.0, 30.0), (60.0, 90.0)];
+        let mapped = map_sync_ranges_to_output(&[rng(0.0, 90.0, 1.0)], &segments);
+        assert_eq!(mapped, vec![out(0.0, 30.0, 1.0), out(30.0, 60.0, 1.0)]);
+    }
+
+    #[test]
+    fn map_ranges_apply_per_occurrence_of_repeated_segment() {
+        let segments = [(60.0, 90.0), (60.0, 90.0)];
+        let mapped = map_sync_ranges_to_output(&[rng(60.0, 90.0, 1.0)], &segments);
+        assert_eq!(mapped, vec![out(0.0, 30.0, 1.0), out(30.0, 60.0, 1.0)]);
+    }
+
+    #[test]
+    fn build_sync_events_maps_ranges_through_trimmed_segment() {
+        let sync = SyncPlan {
+            global: 0.0,
+            ranges: vec![rng(60.0, 90.0, 1.0), rng(0.0, 30.0, 2.0)],
+        };
+        // Only [60, 90] is exported; the [0, 30] range must not appear,
+        // and [60, 90] must fire at output sample 0.
+        let events = build_sync_events(Some(&sync), 48000, &[(60.0, 90.0)]);
+        assert_eq!(
+            events,
+            vec![ev(0, 48000, None), ev(30 * 48000, -48000, None)]
+        );
+    }
+
+    #[test]
+    fn build_sync_events_negative_range_carries_mapped_restore_deadline() {
+        let sync = SyncPlan {
+            global: 0.0,
+            ranges: vec![rng(60.0, 90.0, -1.0)],
+        };
+        let events = build_sync_events(Some(&sync), 48000, &[(60.0, 90.0)]);
+        assert_eq!(
+            events,
+            vec![ev(0, -48000, Some(30 * 48000)), ev(30 * 48000, 48000, None),]
+        );
+    }
+
+    #[test]
+    fn mp2_copy_only_without_active_sync() {
+        assert!(mp2_stream_copied(true, true, false));
+        // The regression: an active sync plan must force re-encoding.
+        assert!(!mp2_stream_copied(true, true, true));
+        assert!(!mp2_stream_copied(false, true, false));
+        assert!(!mp2_stream_copied(true, false, false));
+    }
+
+    #[test]
+    fn segment_alignment_gap_preserves_inter_stream_start_offset() {
+        // Audio stream starts 0.3s after the video stream (common origin):
+        // 14400 samples of silence must precede its first frame.
+        assert_eq!(segment_alignment_gap_samples(0.3, 0.0, 48000.0), 14400);
+        // Frame exactly at the segment start: no gap.
+        assert_eq!(segment_alignment_gap_samples(60.0, 60.0, 48000.0), 0);
+        // Frame starting before the segment (straddling frame already
+        // dropped by segment filtering): never a negative gap.
+        assert_eq!(segment_alignment_gap_samples(59.9, 60.0, 48000.0), 0);
     }
 }
