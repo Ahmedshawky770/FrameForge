@@ -31,6 +31,9 @@ url = "2"
 [build-dependencies]
 tauri-build = { workspace = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+
 [lib]
 name = "frameforge_tauri_app"
 path = "src-tauri/lib.rs"

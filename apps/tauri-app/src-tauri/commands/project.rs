@@ -486,6 +486,7 @@ pub async fn project_export_with_sync(
     quality_preset: String,
     sync_global: f64,
     sync_ranges: Vec<SyncRangeDto>,
+    _apply_global_to_export: Option<bool>,
 ) -> Result<(), String> {
     let import_edl: ImportEdl =
         from_str(&edl_json).map_err(|e| format!("edl parse failed: {e}"))?;
@@ -514,8 +515,83 @@ pub async fn project_export_with_sync(
 
     let plan = plan_export(&edl).map_err(|e| e.to_string())?;
 
+    // Sync ranges are authored on the source timeline of the file being
+    // corrected; the engine maps them through the planned segments onto
+    // the output timeline. They therefore cannot describe several source
+    // files at once — the same source second in a different file is a
+    // different moment. (A global-only plan has no ranges and is fine.)
+    if sync_ranges.iter().any(|r| r.offset.abs() > 1e-6) {
+        let mut source_paths: Vec<&std::path::PathBuf> = Vec::new();
+        for clip in &edl.clips {
+            if !source_paths.contains(&&clip.path) {
+                source_paths.push(&clip.path);
+            }
+        }
+        if source_paths.len() > 1 {
+            return Err(
+                "sync ranges apply to a single source file; remove clips from other files \
+                 before exporting with sync"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Validate sync ranges: start < end, start >= 0, no overlaps. There is
+    // deliberately no check against the total *output* duration: with a
+    // trimmed export the source and output timelines differ (segment
+    // [60, 90] -> output [0, 30]), and the engine intersects each range
+    // with the exported segments. A range outside every exported segment
+    // applies nowhere.
+    let mut sorted_ranges: Vec<(f64, f64, f64)> = sync_ranges
+        .iter()
+        .map(|r| (r.start, r.end, r.offset))
+        .collect();
+    sorted_ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (i, (start, end, _offset)) in sorted_ranges.iter().enumerate() {
+        if start.is_nan() || end.is_nan() || !start.is_finite() || !end.is_finite() {
+            return Err(format!(
+                "sync range #{}: start/end must be finite numbers",
+                i + 1
+            ));
+        }
+        if *start < 0.0 {
+            return Err(format!(
+                "sync range #{}: start ({}) must be >= 0",
+                i + 1,
+                start
+            ));
+        }
+        if *end <= *start {
+            return Err(format!(
+                "sync range #{}: end ({}) must be > start ({})",
+                i + 1,
+                end,
+                start
+            ));
+        }
+        if i > 0 {
+            let (prev_start, prev_end, _) = sorted_ranges[i - 1];
+            if *start < prev_end - 1e-6 {
+                return Err(format!(
+                    "sync range #{} [{:.3}, {:.3}] overlaps previous range [{:.3}, {:.3}]",
+                    i + 1,
+                    start,
+                    end,
+                    prev_start,
+                    prev_end
+                ));
+            }
+        }
+    }
+
+    // Apply the global audio sync offset to the exported file only when the
+    // "apply global to export" option is enabled; otherwise only per-range
+    // offsets are baked in (syncGlobal is set to 0).
+    let apply_global = _apply_global_to_export.unwrap_or(false);
+    let sync_global_val = if apply_global { sync_global } else { 0.0 };
+
     let sync_plan = frameforge_export_engine::SyncPlan {
-        global: sync_global,
+        global: sync_global_val,
         ranges: sync_ranges
             .into_iter()
             .map(|r| frameforge_export_engine::SyncRange {
@@ -538,7 +614,14 @@ pub async fn project_export_with_sync(
     let state_arc = Arc::clone(&*export_state);
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let (target_width, target_height, target_fps_num, target_fps_den, target_audio_rate, target_audio_channels) = (
+        let (
+            target_width,
+            target_height,
+            target_fps_num,
+            target_fps_den,
+            target_audio_rate,
+            target_audio_channels,
+        ) = (
             edl.export.width,
             edl.export.height,
             edl.export.fps_num,
@@ -552,18 +635,19 @@ pub async fn project_export_with_sync(
                 s.progress = p;
             }
         };
-        let mut executor = SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-            .with_normalization(
-                target_width,
-                target_height,
-                target_fps_num,
-                target_fps_den,
-                None,
-                target_audio_rate,
-                target_audio_channels,
-            )
-            .with_force_reencode(true)
-            .with_audio_sync(Some(sync_plan));
+        let mut executor =
+            SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                .with_normalization(
+                    target_width,
+                    target_height,
+                    target_fps_num,
+                    target_fps_den,
+                    None,
+                    target_audio_rate,
+                    target_audio_channels,
+                )
+                .with_force_reencode(false)
+                .with_audio_sync(Some(sync_plan));
         executor
             .run(&plan, &progress, &cancel_token)
             .map_err(|e| e.to_string())
@@ -793,17 +877,24 @@ pub async fn project_delete_ranges(
     serde_json::to_string(&edl).map_err(|e| format!("serialize edl: {e}"))
 }
 
-/// Export a video with deleted ranges removed using ffmpeg's concat demuxer.
+/// Export a video with deleted ranges removed.
 ///
-/// This bypasses the custom packet-by-packet remuxer (which is prone to
-/// timestamp/container quirks on B-frame sources) and delegates timestamp
-/// rebasing to ffmpeg, which is robust and fast (stream copy).
+/// Builds an EDL whose single clip carries the keep-intervals as segments
+/// and runs the same engine path as `project_export`, so the encoder
+/// preference, quality preset, progress reporting and cancellation all
+/// apply. (The previous implementation shelled out to `ffmpeg -f concat
+/// -c copy`, silently ignoring encoder/preset selection, reporting no
+/// progress and offering no cancellation.)
 #[command]
+#[allow(clippy::too_many_arguments)]
 pub async fn project_export_delete_ranges(
+    export_state: State<'_, Arc<Mutex<ExportState>>>,
     source_path: String,
     duration: f64,
     delete_ranges: Vec<(f64, f64)>,
     output_path: String,
+    encoder_pref: String,
+    quality_preset: String,
 ) -> Result<(), String> {
     if source_path.is_empty() {
         return Err("source_path is empty — load a video first".into());
@@ -846,53 +937,149 @@ pub async fn project_export_delete_ranges(
         return Err("Export failed: all ranges deleted — nothing remains to export".into());
     }
 
-    // Write concat demuxer list.
-    let list_path =
-        std::env::temp_dir().join(format!("frameforge_concat_{}.txt", std::process::id()));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&list_path)
-            .map_err(|e| format!("create concat list failed: {e}"))?;
-        for (s, e) in &keeps {
-            let escaped = source_path.replace('\'', "'\\''");
-            writeln!(f, "file '{}'", escaped)
-                .map_err(|e| format!("write concat list failed: {e}"))?;
-            writeln!(f, "inpoint {:.6}", s)
-                .map_err(|e| format!("write concat list failed: {e}"))?;
-            writeln!(f, "outpoint {:.6}", e)
-                .map_err(|e| format!("write concat list failed: {e}"))?;
-        }
+    let source_id = SourceId(1);
+    let edl = Edl {
+        version: 1,
+        clips: vec![Clip {
+            id: source_id,
+            path: PathBuf::from(&source_path),
+            segments: keeps
+                .iter()
+                .map(|&(s, e)| Segment {
+                    range: TimeRange::new(
+                        Timestamp::from_seconds(s, IMPORT_TIMEBASE),
+                        Timestamp::from_seconds(e, IMPORT_TIMEBASE),
+                    ),
+                    source_id,
+                })
+                .collect(),
+        }],
+        tracks: vec![
+            Track {
+                kind: TrackKind::Video,
+                enabled: true,
+                index: Some(0),
+                name: "V".into(),
+                height: 80.0,
+                muted: false,
+                solo: false,
+                locked: false,
+                items: vec![],
+            },
+            Track {
+                kind: TrackKind::Audio,
+                enabled: true,
+                index: Some(1),
+                name: "A".into(),
+                height: 60.0,
+                muted: false,
+                solo: false,
+                locked: false,
+                items: vec![],
+            },
+        ],
+        export: ExportSettings {
+            mode: ExportMode::Reencode,
+            preset: quality_preset.clone(),
+            container: Container::Mp4,
+            vcodec: None,
+            acodec: None,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            audio_sample_rate: None,
+            audio_channels: None,
+            destination: PathBuf::from(&output_path),
+        },
+    };
+    validate_edl(&edl).map_err(|e| e.to_string())?;
+
+    let mut dest = PathBuf::from(&output_path);
+    if output_format_from_extension(&dest).is_none() {
+        dest = dest.with_extension("mp4");
     }
 
-    let output = output_path.clone();
-    let list = list_path.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("ffmpeg")
-            .arg("-y")
-            .arg("-v")
-            .arg("error")
-            .arg("-f")
-            .arg("concat")
-            .arg("-safe")
-            .arg("0")
-            .arg("-i")
-            .arg(&list)
-            .arg("-c")
-            .arg("copy")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg(&output)
-            .status()
+    let estimated_bytes = std::fs::metadata(&source_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let required_bytes = estimated_bytes.max(MIN_FREE_BYTES);
+    let free_bytes = disk_space_free(&dest).map_err(|e| format!("disk space check failed: {e}"))?;
+    if free_bytes < required_bytes {
+        return Err(format!(
+            "insufficient disk space: {} bytes free (need at least {})",
+            free_bytes, required_bytes
+        ));
+    }
+
+    let plan = plan_export(&edl).map_err(|e| e.to_string())?;
+
+    clear_last_encoder_report();
+    {
+        let mut s = export_state.lock().map_err(|e| e.to_string())?;
+        s.reset();
+    }
+    let cancel_token = {
+        let s = export_state.lock().map_err(|e| e.to_string())?;
+        s.cancel.clone()
+    };
+    let state_arc = Arc::clone(&*export_state);
+    let is_mp4_or_mov = matches!(
+        output_format_from_extension(&dest),
+        Some("mp4") | Some("mov")
+    );
+    let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let clips = edl.clips.clone();
+        let progress = move |p: f32| {
+            if let Ok(mut s) = state_arc.lock() {
+                s.progress = p;
+            }
+        };
+        if encoder_pref == "copy" && plan.merge_plan.lossless {
+            let mut executor = StreamCopyExecutor::new(clips, dest.clone());
+            return executor
+                .run(&plan, &progress, &cancel_token)
+                .map_err(|e| e.to_string());
+        }
+        if is_mp4_or_mov || is_mkv {
+            let mut executor = SmartRenderExecutor::new(
+                clips,
+                dest.clone(),
+                encoder_pref.clone(),
+                quality_preset.clone(),
+            )
+            .with_force_reencode(encoder_pref != "copy");
+            return executor
+                .run(&plan, &progress, &cancel_token)
+                .map_err(|e| e.to_string());
+        }
+        let mut executor = ReencodeExecutor::new(
+            clips,
+            dest.clone(),
+            encoder_pref.clone(),
+            quality_preset.clone(),
+        );
+        executor
+            .run(&plan, &progress, &cancel_token)
+            .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("export task failed: {e}"))?
-    .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
+    .map_err(|e| format!("export task failed: {e}"))??;
 
-    let _ = std::fs::remove_file(&list_path);
-
-    if !status.success() {
-        return Err(format!("ffmpeg concat export failed with status {status}"));
+    let encoder_label = match last_encoder_report() {
+        Some(report) => match report.fallback_reason {
+            Some(reason) => format!("{} ({reason})", report.encoder),
+            None => report.encoder,
+        },
+        None => "copy (lossless stream copy)".to_string(),
+    };
+    {
+        let mut s = export_state.lock().map_err(|e| e.to_string())?;
+        s.last_encoder = Some(encoder_label);
     }
+
     Ok(())
 }
 
@@ -915,6 +1102,9 @@ pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Re
     let src = source_path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         for (i, seg) in segments.iter().enumerate() {
+            if seg.start < 0.0 {
+                return Err(format!("segment {}: start must be >= 0", i));
+            }
             if seg.end <= seg.start {
                 return Err(format!("segment {}: end must be > start", i));
             }
@@ -930,6 +1120,11 @@ pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Re
             if let Some(parent) = std::path::Path::new(&out_path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // Frame-accurate cut: input seeking decodes from the preceding
+            // keyframe and discards frames before `start`, so the output
+            // begins exactly at the requested time. A packet copy (-c copy)
+            // cannot do this — it would start at the previous keyframe and
+            // silently deliver up to a GOP more than requested.
             let status = std::process::Command::new("ffmpeg")
                 .arg("-y")
                 .arg("-v")
@@ -940,8 +1135,14 @@ pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Re
                 .arg(&src)
                 .arg("-t")
                 .arg(format!("{:.6}", seg.end - seg.start))
-                .arg("-c")
-                .arg("copy")
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("veryfast")
+                .arg("-crf")
+                .arg("18")
+                .arg("-c:a")
+                .arg("aac")
                 .arg("-movflags")
                 .arg("+faststart")
                 .arg(&out_path)
@@ -1236,5 +1437,61 @@ mod tests {
 
         // validate_edl should pass (enabled items exist on video track).
         validate_edl(&converted).expect("validate_edl should pass for valid delete-ranges EDL");
+    }
+
+    #[tokio::test]
+    async fn split_video_cuts_frame_accurately() {
+        // Generate a 6s source whose keyframes are sparse (default GOP), so
+        // a packet-copy cut at 2.5s would start at 0s and run long, while
+        // the frame-accurate re-encode must start at 2.5s and last 1.5s.
+        let dir = std::env::temp_dir().join(format!("ff_split_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=6:size=320x240:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6",
+                "-shortest",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status()
+            .expect("ffmpeg available for test fixture");
+        assert!(gen.success(), "fixture generation failed");
+
+        let out = dir.join("part1.mp4");
+        split_video(
+            src.to_string_lossy().into_owned(),
+            vec![SplitSegment {
+                start: 2.5,
+                end: 4.0,
+                output_path: out.to_string_lossy().into_owned(),
+            }],
+        )
+        .await
+        .expect("split_video must succeed");
+
+        let probed = frameforge_media_probe::probe(&out).expect("probe split output");
+        let duration = probed.format.duration_sec.expect("output duration");
+        assert!(
+            (duration - 1.5).abs() < 0.25,
+            "split must be frame-accurate (1.5s), got {duration:.3}s"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
