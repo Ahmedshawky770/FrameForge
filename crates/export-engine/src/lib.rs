@@ -193,8 +193,6 @@ impl ExportExecutor for StreamCopyExecutor {
     }
 }
 
-impl StreamCopyExecutor {}
-
 /// Remux segments from multiple input files into a single output file.
 fn remux_multiple_files(
     output_path: &Path,
@@ -204,15 +202,6 @@ fn remux_multiple_files(
     output_format: Option<&'static str>,
     clip_map: &HashMap<SourceId, PathBuf>,
 ) -> Result<()> {
-    // Group segments by source_id to minimize file opens/closes
-    let mut segments_by_source: HashMap<SourceId, Vec<&PlannedSegment>> = HashMap::new();
-    for segment in &plan.segments {
-        segments_by_source
-            .entry(segment.source_id)
-            .or_default()
-            .push(segment);
-    }
-
     // Create output context first
     let mut octx = match output_format.or(Some("mp4")) {
         Some(fmt) => ffmpeg_next::format::output_as(output_path, fmt)
@@ -265,8 +254,15 @@ fn remux_multiple_files(
         // 1. The stream was just created by add_stream() and is guaranteed to be valid
         // 2. We only modify the codec_tag field which is a simple integer (u32)
         // 3. The Parameters object outlives this operation as it's owned by the stream
+        // 4. The pointer is checked for null below before dereferencing.
+        let params_ptr = unsafe { ost.parameters().as_mut_ptr() };
+        if params_ptr.is_null() {
+            return Err(FrameForgeError::Export(
+                "output stream parameters are null".into(),
+            ));
+        }
         unsafe {
-            (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+            (*params_ptr).codec_tag = 0;
         }
     }
 
@@ -472,6 +468,122 @@ impl ExportExecutor for ReencodeExecutor {
     }
 }
 
+/// Resolved normalization targets for a full re-encode pass.
+///
+/// Computed once from the first clip so every input is normalized to a
+/// common geometry / frame-rate / sample format instead of being encoded
+/// at its own parameters (which produces corrupt or variable-geometry output).
+struct NormalizationTargets {
+    width: Option<u32>,
+    height: Option<u32>,
+    fps_num: Option<u32>,
+    fps_den: Option<u32>,
+    pix_fmt: Option<String>,
+    audio_sample_rate: Option<u32>,
+    audio_channels: Option<u32>,
+}
+
+/// Resolve normalization targets to the first clip's stream parameters when
+/// the caller did not provide explicit ones.
+#[allow(clippy::too_many_arguments)]
+fn resolve_normalization_targets(
+    input_streams: &[ffmpeg_next::Stream],
+    target_width: Option<u32>,
+    target_height: Option<u32>,
+    target_fps_num: Option<u32>,
+    target_fps_den: Option<u32>,
+    target_pix_fmt: Option<&str>,
+    audio_sample_rate: Option<u32>,
+    audio_channels: Option<u32>,
+) -> NormalizationTargets {
+    let first_video_stream = input_streams
+        .iter()
+        .find(|s| s.parameters().medium() == media::Type::Video);
+    let first_audio_stream = input_streams
+        .iter()
+        .find(|s| s.parameters().medium() == media::Type::Audio);
+
+    let width = target_width.or_else(|| {
+        first_video_stream.and_then(|s| {
+            let ptr = unsafe { s.parameters().as_ptr() };
+            if ptr.is_null() {
+                return None;
+            }
+            let w = unsafe { (*ptr).width };
+            if w > 0 {
+                Some(w as u32)
+            } else {
+                None
+            }
+        })
+    });
+    let height = target_height.or_else(|| {
+        first_video_stream.and_then(|s| {
+            let ptr = unsafe { s.parameters().as_ptr() };
+            if ptr.is_null() {
+                return None;
+            }
+            let h = unsafe { (*ptr).height };
+            if h > 0 {
+                Some(h as u32)
+            } else {
+                None
+            }
+        })
+    });
+    let fps_num = target_fps_num.or_else(|| {
+        first_video_stream
+            .map(|s| s.rate().numerator())
+            .filter(|&n| n > 0)
+            .map(|n| n as u32)
+    });
+    let fps_den = target_fps_den.or_else(|| {
+        first_video_stream
+            .map(|s| s.rate().denominator())
+            .filter(|&d| d > 0)
+            .map(|d| d as u32)
+    });
+    let pix_fmt = target_pix_fmt.map(str::to_string);
+    let audio_sample_rate = audio_sample_rate.or_else(|| {
+        first_audio_stream.and_then(|s| {
+            let ptr = unsafe { s.parameters().as_ptr() };
+            if ptr.is_null() {
+                return None;
+            }
+            let r = unsafe { (*ptr).sample_rate };
+            if r > 0 {
+                Some(r as u32)
+            } else {
+                None
+            }
+        })
+    });
+    let audio_channels = audio_channels.or_else(|| {
+        first_audio_stream.and_then(|s| {
+            let ptr = unsafe { s.parameters().as_ptr() };
+            if ptr.is_null() {
+                return None;
+            }
+            let c = unsafe { (*ptr).channels };
+            if c > 0 {
+                Some(c as u32)
+            } else {
+                None
+            }
+        })
+    });
+
+    NormalizationTargets {
+        width,
+        height,
+        fps_num,
+        fps_den,
+        pix_fmt,
+        audio_sample_rate,
+        audio_channels,
+    }
+}
+
 /// Core re-encode logic: decode → normalize → encode → mux.
 /// Handles multiple input clips by opening each clip's file for its segments.
 #[allow(clippy::too_many_arguments)]
@@ -516,71 +628,25 @@ fn reencode_multiple_files(
     let mut stream_mapping: Vec<i32> = vec![-1; input_streams.len()];
     let mut ist_time_bases: Vec<FfmpegRational> = vec![FfmpegRational(1, 1); input_streams.len()];
 
-    // Resolve normalization targets to the first clip's stream parameters when
-    // the caller did not provide explicit ones. This is what makes a mixed
-    // resolution / mixed frame-rate / mixed pixel-format export actually
-    // normalize every input to one common output format instead of silently
-    // encoding each source at its own parameters (which produces a corrupt
-    // or variable-geometry output).
-    let first_video_stream = input_streams
-        .iter()
-        .find(|s| s.parameters().medium() == media::Type::Video);
-    let first_audio_stream = input_streams
-        .iter()
-        .find(|s| s.parameters().medium() == media::Type::Audio);
+    let targets = resolve_normalization_targets(
+        &input_streams,
+        target_width,
+        target_height,
+        target_fps_num,
+        target_fps_den,
+        target_pix_fmt,
+        audio_sample_rate,
+        audio_channels,
+    );
+    let target_width = targets.width;
+    let target_height = targets.height;
+    let target_fps_num = targets.fps_num;
+    let target_fps_den = targets.fps_den;
+    let mut resolved_pix_fmt = targets.pix_fmt;
+    let audio_sample_rate = targets.audio_sample_rate;
+    let audio_channels = targets.audio_channels;
 
-    let target_width = target_width.or_else(|| {
-        first_video_stream.and_then(|s| {
-            let w = unsafe { (*s.parameters().as_ptr()).width };
-            if w > 0 {
-                Some(w as u32)
-            } else {
-                None
-            }
-        })
-    });
-    let target_height = target_height.or_else(|| {
-        first_video_stream.and_then(|s| {
-            let h = unsafe { (*s.parameters().as_ptr()).height };
-            if h > 0 {
-                Some(h as u32)
-            } else {
-                None
-            }
-        })
-    });
-    let target_fps_num = target_fps_num.or_else(|| {
-        first_video_stream
-            .map(|s| s.rate().numerator() as u32)
-            .filter(|&n| n != 0)
-    });
-    let target_fps_den = target_fps_den.or_else(|| {
-        first_video_stream
-            .map(|s| s.rate().denominator() as u32)
-            .filter(|&d| d != 0)
-    });
-    let mut resolved_pix_fmt: Option<String> = target_pix_fmt.map(str::to_string);
-    let audio_sample_rate = audio_sample_rate.or_else(|| {
-        first_audio_stream.and_then(|s| {
-            let r = unsafe { (*s.parameters().as_ptr()).sample_rate };
-            if r > 0 {
-                Some(r as u32)
-            } else {
-                None
-            }
-        })
-    });
-    let audio_channels = audio_channels.or_else(|| {
-        first_audio_stream.and_then(|s| {
-            let c = unsafe { (*s.parameters().as_ptr()).channels };
-            if c > 0 {
-                Some(c as u32)
-            } else {
-                None
-            }
-        })
-    });
-
+    /// Video transcoder for one input stream in a full re-encode pass.
     struct VideoTranscoder {
         decoder: codec::decoder::Video,
         encoder: encoder::Video,
@@ -589,6 +655,7 @@ fn reencode_multiple_files(
         hw: Option<vaapi::VaapiFrames>,
     }
 
+    /// Audio transcoder for one input stream in a full re-encode pass.
     struct AudioTranscoder {
         decoder: codec::decoder::Audio,
         encoder: encoder::Audio,
@@ -608,6 +675,256 @@ fn reencode_multiple_files(
         /// Buffers decoded frames to exact encoder frame sizes (MP2 emits
         /// 1152-sample frames, AAC consumes 1024).
         fifo: Option<AudioFifo>,
+    }
+
+    /// Result of opening a video encoder for one input stream.
+    ///
+    /// Contains the opened encoder, any VAAPI frame context, and the resolved
+    /// encoder spec (which may differ from the requested one after hardware
+    /// fallback).
+    struct VideoEncoderSetup {
+        opened_encoder: encoder::Video,
+        hw: Option<vaapi::VaapiFrames>,
+        spec: VideoEncoderSpec,
+    }
+
+    /// Open a video encoder for one input stream, including hardware encoder
+    /// fallback to software when the requested hardware encoder is unavailable.
+    /// Does not touch the output muxer — the caller is responsible for
+    /// `octx.add_stream()` and stream parameter setup.
+    fn open_video_transcoder(
+        ist: &ffmpeg_next::Stream,
+        dec_video: codec::decoder::Video,
+        active_video_spec: &mut VideoEncoderSpec,
+        encoder_pref: &str,
+        quality_preset: &str,
+        target_width: Option<u32>,
+        target_height: Option<u32>,
+        target_fps_num: Option<u32>,
+        target_fps_den: Option<u32>,
+        resolved_pix_fmt: &mut Option<String>,
+    ) -> Result<(VideoEncoderSetup, codec::decoder::Video)> {
+        let width = target_width.unwrap_or(dec_video.width());
+        let height = target_height.unwrap_or(dec_video.height());
+
+        // Pixel format of the software frames handed to the encoder after
+        // normalization.
+        if resolved_pix_fmt.is_none() {
+            *resolved_pix_fmt = Some(format!("{:?}", dec_video.format()).to_lowercase());
+        }
+        let sw_format = resolved_pix_fmt
+            .as_deref()
+            .and_then(parse_pixel_format)
+            .unwrap_or(dec_video.format());
+
+        let frame_rate = match (target_fps_num, target_fps_den) {
+            (Some(num), Some(den)) => {
+                ffmpeg_next::Rational(num.try_into().unwrap_or(0), den.try_into().unwrap_or(1))
+            }
+            _ => ist.rate(),
+        };
+
+        let params = VideoEncoderParams {
+            width,
+            height,
+            sw_format,
+            frame_rate,
+            time_base: ist.time_base(),
+            bframes: None,
+            profile: None,
+            level: None,
+            x264_params: None,
+            refs: None,
+            gop_size: None,
+            global_header: true,
+        };
+
+        let (opened_encoder, hw) = match open_video_encoder(
+            codec::Context::new_with_codec(active_video_spec.codec),
+            &params,
+            active_video_spec,
+            quality_preset,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if !active_video_spec.hardware {
+                    return Err(e);
+                }
+                let failed = active_video_spec.name.clone();
+                let sw = software_h264().ok_or_else(|| {
+                    FrameForgeError::Export(format!(
+                        "hardware encoder '{failed}' failed ({e}) and no software H.264 \
+                     encoder is available"
+                    ))
+                })?;
+                let reason = format!("'{failed}' failed at runtime ({e}); using software H.264");
+                *active_video_spec = VideoEncoderSpec {
+                    name: sw.name().to_string(),
+                    codec: sw,
+                    hardware: false,
+                    fallback_reason: Some(reason.clone()),
+                };
+                set_last_encoder_report(EncoderReport {
+                    requested: encoder_pref.to_string(),
+                    encoder: active_video_spec.name.clone(),
+                    hardware: false,
+                    fallback_reason: Some(reason),
+                });
+                open_video_encoder(
+                    codec::Context::new_with_codec(active_video_spec.codec),
+                    &params,
+                    active_video_spec,
+                    quality_preset,
+                )?
+            }
+        };
+
+        Ok((
+            VideoEncoderSetup {
+                opened_encoder,
+                hw,
+                spec: active_video_spec.clone(),
+            },
+            dec_video,
+        ))
+    }
+
+    /// Result of opening an audio encoder for one input stream.
+    struct AudioEncoderSetup {
+        spec: Codec,
+        sample_rate: u32,
+        opened_encoder: encoder::Audio,
+        resampler: Option<ffmpeg_next::software::resampling::Context>,
+        frame_size: usize,
+        fifo_format: ffmpeg_next::format::Sample,
+        fifo_layout: ffmpeg_next::channel_layout::ChannelLayout,
+        fifo: Option<AudioFifo>,
+    }
+
+    /// Open an audio encoder for one input stream, including resampler and FIFO
+    /// setup when the decoder output differs from the encoder input.
+    /// Does not touch the output muxer — the caller is responsible for
+    /// `octx.add_stream()` and stream parameter setup.
+    fn open_audio_transcoder(
+        ist: &ffmpeg_next::Stream,
+        dec_audio: codec::decoder::Audio,
+        codec: Codec,
+        audio_sample_rate: Option<u32>,
+        audio_channels: Option<u32>,
+    ) -> Result<(AudioEncoderSetup, codec::decoder::Audio)> {
+        let src_rate = unsafe { (*ist.parameters().as_ptr()).sample_rate };
+        let src_channels = unsafe { (*ist.parameters().as_ptr()).channels };
+        let src_channel_layout = unsafe { (*ist.parameters().as_ptr()).channel_layout };
+
+        let rate = audio_sample_rate.unwrap_or_else(|| {
+            if src_rate > 0 {
+                src_rate as u32
+            } else if dec_audio.rate() > 0 {
+                dec_audio.rate()
+            } else {
+                44100
+            }
+        });
+        let channels = audio_channels.unwrap_or_else(|| {
+            if src_channels > 0 {
+                src_channels as u32
+            } else if dec_audio.channels() > 0 {
+                dec_audio.channels() as u32
+            } else {
+                2
+            }
+        });
+
+        let enc_ctx = codec::Context::new_with_codec(codec);
+        let mut enc_audio = enc_ctx
+            .encoder()
+            .audio()
+            .map_err(|e| FrameForgeError::Export(format!("encoder audio failed: {e}")))?;
+
+        enc_audio.set_rate(rate as i32);
+        enc_audio.set_channels(channels as i32);
+
+        let layout =
+            if src_channel_layout != 0 && src_channels > 0 && src_channels == channels as i32 {
+                ffmpeg_next::channel_layout::ChannelLayout::from_bits_truncate(src_channel_layout)
+            } else if channels == 1 {
+                ffmpeg_next::channel_layout::ChannelLayout::MONO
+            } else {
+                ffmpeg_next::channel_layout::ChannelLayout::STEREO
+            };
+        enc_audio.set_channel_layout(layout);
+
+        enc_audio.set_time_base(ffmpeg_next::Rational(1, rate as i32));
+        enc_audio.set_format(pick_supported_sample_format(codec, dec_audio.format()));
+
+        let opened_encoder = enc_audio
+            .open_with(Dictionary::new())
+            .map_err(|e| FrameForgeError::Export(format!("encoder open failed: {e}")))?;
+
+        let encoder_format = opened_encoder.format();
+        if encoder_format == ffmpeg_next::format::Sample::None {
+            return Err(FrameForgeError::Export(
+                "audio encoder reported an invalid sample format".into(),
+            ));
+        }
+        let frame_size = opened_encoder.frame_size() as usize;
+        let fifo = if frame_size > 0 {
+            Some(AudioFifo::new(
+                encoder_format,
+                opened_encoder.channels() as i32,
+            )?)
+        } else {
+            None
+        };
+        let src_rate_eff = if dec_audio.rate() > 0 {
+            dec_audio.rate()
+        } else {
+            src_rate.max(0) as u32
+        };
+        let src_channels_eff = if dec_audio.channels() > 0 {
+            dec_audio.channels() as u32
+        } else {
+            src_channels.max(0) as u32
+        };
+        let src_layout = if dec_audio.channel_layout().channels() as u32 == src_channels_eff
+            && src_channels_eff > 0
+        {
+            dec_audio.channel_layout()
+        } else {
+            layout
+        };
+        let needs_resample = src_rate_eff != rate
+            || src_channels_eff != channels
+            || dec_audio.format() != encoder_format;
+        let resampler = if needs_resample {
+            Some(
+                ffmpeg_next::software::resampling::Context::get(
+                    dec_audio.format(),
+                    src_layout,
+                    src_rate_eff,
+                    encoder_format,
+                    layout,
+                    rate,
+                )
+                .map_err(|e| FrameForgeError::Export(format!("resampler init failed: {e}")))?,
+            )
+        } else {
+            None
+        };
+
+        Ok((
+            AudioEncoderSetup {
+                spec: codec,
+                sample_rate: rate,
+                opened_encoder,
+                resampler,
+                frame_size,
+                fifo_format: encoder_format,
+                fifo_layout: layout,
+                fifo,
+            },
+            dec_audio,
+        ))
     }
 
     let mut video_transcoders: Vec<Option<VideoTranscoder>> =
@@ -652,236 +969,88 @@ fn reencode_multiple_files(
                 .decoder()
                 .video()
                 .map_err(|e| FrameForgeError::Export(format!("decoder video failed: {e}")))?;
-            dec_video.set_parameters(ist.parameters()).ok();
+            dec_video.set_parameters(ist.parameters()).map_err(|e| {
+                FrameForgeError::Export(format!("decoder set_parameters failed: {e}"))
+            })?;
 
-            let width = target_width.unwrap_or(dec_video.width());
-            let height = target_height.unwrap_or(dec_video.height());
-
-            // Pixel format of the software frames handed to the encoder after
-            // normalization.
-            if resolved_pix_fmt.is_none() {
-                resolved_pix_fmt = Some(format!("{:?}", dec_video.format()).to_lowercase());
-            }
-            let sw_format = resolved_pix_fmt
-                .as_deref()
-                .and_then(parse_pixel_format)
-                .unwrap_or(dec_video.format());
-
-            let frame_rate = match (target_fps_num, target_fps_den) {
-                (Some(num), Some(den)) => {
-                    ffmpeg_next::Rational(num.try_into().unwrap_or(0), den.try_into().unwrap_or(1))
-                }
-                _ => ist.rate(),
-            };
-
-            // VAAPI needs its frames context attached before the codec is
-            // opened (see `vaapi` module). If the encoder cannot be opened at
-            // all — e.g. the driver has no encode entrypoint — fall back to
-            // software instead of failing the whole export.
-            let params = VideoEncoderParams {
-                width,
-                height,
-                sw_format,
-                frame_rate,
-                time_base: ist.time_base(),
-                bframes: None,
-                profile: None,
-                level: None,
-                x264_params: None,
-                refs: None,
-                gop_size: None,
-                global_header: true,
-            };
-
-            let (opened_encoder, hw) = match open_video_encoder(
-                codec::Context::new_with_codec(active_video_spec.codec),
-                &params,
-                &active_video_spec,
+            let (setup, dec_video) = open_video_transcoder(
+                ist,
+                dec_video,
+                &mut active_video_spec,
+                encoder_pref,
                 quality_preset,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    if !active_video_spec.hardware {
-                        return Err(e);
-                    }
-                    let failed = active_video_spec.name.clone();
-                    let sw = software_h264().ok_or_else(|| {
-                        FrameForgeError::Export(format!(
-                            "hardware encoder '{failed}' failed ({e}) and no software H.264 \
-                             encoder is available"
-                        ))
-                    })?;
-                    let reason =
-                        format!("'{failed}' failed at runtime ({e}); using software H.264");
-                    active_video_spec = VideoEncoderSpec {
-                        name: sw.name().to_string(),
-                        codec: sw,
-                        hardware: false,
-                        fallback_reason: Some(reason.clone()),
-                    };
-                    set_last_encoder_report(EncoderReport {
-                        requested: encoder_pref.to_string(),
-                        encoder: active_video_spec.name.clone(),
-                        hardware: false,
-                        fallback_reason: Some(reason),
-                    });
-                    open_video_encoder(
-                        codec::Context::new_with_codec(active_video_spec.codec),
-                        &params,
-                        &active_video_spec,
-                        quality_preset,
-                    )?
-                }
-            };
-
+                target_width,
+                target_height,
+                target_fps_num,
+                target_fps_den,
+                &mut resolved_pix_fmt,
+            )?;
             // Use the spec that actually opened the encoder: on a hardware
             // fallback `active_video_spec` has been replaced with software.
             let mut ost = octx
-                .add_stream(active_video_spec.codec)
+                .add_stream(setup.spec.codec)
                 .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
-            ost.set_parameters(&opened_encoder);
+            ost.set_parameters(&setup.opened_encoder);
             ost.set_time_base(ist.time_base());
-            // SAFETY: ...
-            unsafe {
-                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+            // SAFETY: ost.parameters() returns a valid Parameters object from the
+            // ffmpeg-next output stream just created by add_stream(); we only
+            // modify the codec_tag field (a simple u32), the Parameters object
+            // outlives this operation as it is owned by the stream, and the
+            // pointer is checked for null below before dereferencing.
+            let params_ptr = unsafe { ost.parameters().as_mut_ptr() };
+            if params_ptr.is_null() {
+                return Err(FrameForgeError::Export(
+                    "output stream parameters are null".into(),
+                ));
             }
-
+            unsafe {
+                (*params_ptr).codec_tag = 0;
+            }
+            let ost_index = ost.index();
             video_transcoders[ist_index] = Some(VideoTranscoder {
                 decoder: dec_video,
-                encoder: opened_encoder,
+                encoder: setup.opened_encoder,
                 ost_index,
-                hw,
+                hw: setup.hw,
             });
         } else if medium == media::Type::Audio {
             let dec_audio = dec_ctx
                 .decoder()
                 .audio()
                 .map_err(|e| FrameForgeError::Export(format!("decoder audio failed: {e}")))?;
-            // As in smart.rs: never set_parameters() on an opened audio
-            // decoder — it can overwrite the negotiated sample format
-            // (MP2/TS: FLTP container vs S16P decoder) and corrupt frames.
-            let enc_ctx = codec::Context::new_with_codec(codec);
-            let mut enc_audio = enc_ctx
-                .encoder()
-                .audio()
-                .map_err(|e| FrameForgeError::Export(format!("encoder audio failed: {e}")))?;
-            let src_rate = unsafe { (*ist.parameters().as_ptr()).sample_rate };
-            let src_channels = unsafe { (*ist.parameters().as_ptr()).channels };
-            let src_channel_layout = unsafe { (*ist.parameters().as_ptr()).channel_layout };
-
-            let rate = audio_sample_rate.unwrap_or_else(|| {
-                if src_rate > 0 {
-                    src_rate as u32
-                } else if dec_audio.rate() > 0 {
-                    dec_audio.rate()
-                } else {
-                    44100
-                }
-            });
-            enc_audio.set_rate(rate as i32);
-
-            let channels = audio_channels.unwrap_or_else(|| {
-                if src_channels > 0 {
-                    src_channels as u32
-                } else if dec_audio.channels() > 0 {
-                    dec_audio.channels() as u32
-                } else {
-                    2
-                }
-            });
-            enc_audio.set_channels(channels as i32);
-
-            let layout = if src_channel_layout != 0
-                && src_channels > 0
-                && src_channels == channels as i32
-            {
-                ffmpeg_next::channel_layout::ChannelLayout::from_bits_truncate(src_channel_layout)
-            } else if channels == 1 {
-                ffmpeg_next::channel_layout::ChannelLayout::MONO
-            } else {
-                ffmpeg_next::channel_layout::ChannelLayout::STEREO
-            };
-            enc_audio.set_channel_layout(layout);
-
-            enc_audio.set_time_base(ffmpeg_next::Rational(1, rate as i32));
-            enc_audio.set_format(pick_supported_sample_format(codec, dec_audio.format()));
-
-            let opened_encoder = enc_audio
-                .open_with(Dictionary::new())
-                .map_err(|e| FrameForgeError::Export(format!("encoder open failed: {e}")))?;
-
-            let encoder_format = opened_encoder.format();
-            if encoder_format == ffmpeg_next::format::Sample::None {
+            let (setup, dec_audio) =
+                open_audio_transcoder(ist, dec_audio, codec, audio_sample_rate, audio_channels)?;
+            let mut ost = octx
+                .add_stream(setup.spec)
+                .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
+            ost.set_parameters(&setup.opened_encoder);
+            ost.set_time_base(ffmpeg_next::Rational(1, setup.sample_rate as i32));
+            // SAFETY: ost.parameters() returns a valid Parameters object from the
+            // ffmpeg-next output stream just created by add_stream(); we only
+            // modify the codec_tag field (a simple u32), the Parameters object
+            // outlives this operation as it is owned by the stream, and the
+            // pointer is checked for null below before dereferencing.
+            let params_ptr = unsafe { ost.parameters().as_mut_ptr() };
+            if params_ptr.is_null() {
                 return Err(FrameForgeError::Export(
-                    "audio encoder reported an invalid sample format".into(),
+                    "output stream parameters are null".into(),
                 ));
             }
-            let frame_size = opened_encoder.frame_size() as usize;
-            let fifo = if frame_size > 0 {
-                Some(AudioFifo::new(
-                    encoder_format,
-                    opened_encoder.channels() as i32,
-                )?)
-            } else {
-                None
-            };
-            let src_rate_eff = if dec_audio.rate() > 0 {
-                dec_audio.rate()
-            } else {
-                src_rate.max(0) as u32
-            };
-            let src_channels_eff = if dec_audio.channels() > 0 {
-                dec_audio.channels() as u32
-            } else {
-                src_channels.max(0) as u32
-            };
-            let src_layout = if dec_audio.channel_layout().channels() as u32 == src_channels_eff
-                && src_channels_eff > 0
-            {
-                dec_audio.channel_layout()
-            } else {
-                layout
-            };
-            let needs_resample = src_rate_eff != rate
-                || src_channels_eff != channels
-                || dec_audio.format() != encoder_format;
-            let resampler = if needs_resample {
-                Some(
-                    ffmpeg_next::software::resampling::Context::get(
-                        dec_audio.format(),
-                        src_layout,
-                        src_rate_eff,
-                        encoder_format,
-                        layout,
-                        rate,
-                    )
-                    .map_err(|e| FrameForgeError::Export(format!("resampler init failed: {e}")))?,
-                )
-            } else {
-                None
-            };
-
-            let mut ost = octx
-                .add_stream(codec)
-                .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
-            ost.set_parameters(&opened_encoder);
-            ost.set_time_base(ffmpeg_next::Rational(1, rate as i32));
-            // SAFETY: ...
             unsafe {
-                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+                (*params_ptr).codec_tag = 0;
             }
-
+            let ost_index = ost.index();
             audio_transcoders[ist_index] = Some(AudioTranscoder {
                 decoder: dec_audio,
-                encoder: opened_encoder,
+                encoder: setup.opened_encoder,
                 ost_index,
-                time_base: ffmpeg_next::Rational(1, rate as i32),
+                time_base: ffmpeg_next::Rational(1, setup.sample_rate as i32),
                 next_pts: 0,
-                resampler,
-                frame_size,
-                fifo_format: encoder_format,
-                fifo_layout: layout,
-                fifo,
+                resampler: setup.resampler,
+                frame_size: setup.frame_size,
+                fifo_format: setup.fifo_format,
+                fifo_layout: setup.fifo_layout,
+                fifo: setup.fifo,
             });
         }
 
@@ -1036,7 +1205,9 @@ fn reencode_multiple_files(
 
             if medium == media::Type::Video {
                 if let Some(t) = video_transcoders[ist_index].as_mut() {
-                    t.decoder.send_packet(&pkt).ok();
+                    t.decoder.send_packet(&pkt).map_err(|e| {
+                        FrameForgeError::Export(format!("video decoder send_packet failed: {e}"))
+                    })?;
                     let frame_time_base = stream.time_base();
                     let mut frame = ffmpeg_next::util::frame::Video::empty();
                     while t.decoder.receive_frame(&mut frame).is_ok() {
@@ -1079,7 +1250,11 @@ fn reencode_multiple_files(
                             unsafe { hw.upload(&mut t.encoder, &norm_frame) }
                                 .map_err(FrameForgeError::Export)?;
                         } else {
-                            t.encoder.send_frame(&norm_frame).ok();
+                            t.encoder.send_frame(&norm_frame).map_err(|e| {
+                                FrameForgeError::Export(format!(
+                                    "video encoder send_frame failed: {e}"
+                                ))
+                            })?;
                         }
                         let mut out_pkt = packet::Packet::empty();
                         while t.encoder.receive_packet(&mut out_pkt).is_ok() {
@@ -1118,7 +1293,9 @@ fn reencode_multiple_files(
                 }
             } else if medium == media::Type::Audio {
                 if let Some(t) = audio_transcoders[ist_index].as_mut() {
-                    t.decoder.send_packet(&pkt).ok();
+                    t.decoder.send_packet(&pkt).map_err(|e| {
+                        FrameForgeError::Export(format!("audio decoder send_packet failed: {e}"))
+                    })?;
                     let frame_time_base = stream.time_base();
                     let mut frame = ffmpeg_next::util::frame::Audio::empty();
                     while t.decoder.receive_frame(&mut frame).is_ok() {
@@ -1221,7 +1398,9 @@ fn reencode_multiple_files(
         if cancel.is_cancelled() {
             return Err(FrameForgeError::Export("export cancelled".into()));
         }
-        t.encoder.send_eof().ok();
+        t.encoder
+            .send_eof()
+            .map_err(|e| FrameForgeError::Export(format!("video encoder send_eof failed: {e}")))?;
         let mut out_pkt = packet::Packet::empty();
         while t.encoder.receive_packet(&mut out_pkt).is_ok() {
             out_pkt.set_stream(t.ost_index);
@@ -1319,7 +1498,9 @@ fn reencode_multiple_files(
                 }
             }
         }
-        t.encoder.send_eof().ok();
+        t.encoder
+            .send_eof()
+            .map_err(|e| FrameForgeError::Export(format!("audio encoder send_eof failed: {e}")))?;
         let mut out_pkt = packet::Packet::empty();
         while t.encoder.receive_packet(&mut out_pkt).is_ok() {
             out_pkt.set_stream(t.ost_index);
