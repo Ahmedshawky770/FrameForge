@@ -1,5 +1,6 @@
 use frameforge_export_engine::CancelToken;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 /// Window XID state for mpv video embedding
 #[derive(Debug, Clone, Default)]
@@ -191,16 +192,97 @@ pub struct ExportState {
     pub progress: f32,
     /// Cancellation token shared with the export executor.
     pub cancel: CancelToken,
+    /// True while an export is running; blocks concurrent export starts
+    /// (P1e: prevent double export).
+    pub in_flight: bool,
     /// Human-readable description of the encoder the last export actually used
     /// (e.g. `h264_nvenc`, `libx264 (software)`, `copy (lossless stream copy)`).
     /// `None` before the first export or when the export was cancelled.
     pub last_encoder: Option<String>,
 }
 
+/// Scope guard that clears `ExportState::in_flight` on drop, ensuring a
+/// cancelled or failed export never leaves the state permanently busy.
+#[derive(Debug)]
+pub struct InFlightGuard {
+    state: Arc<Mutex<ExportState>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.in_flight = false;
+        }
+    }
+}
+
 impl ExportState {
     pub fn reset(&mut self) {
         self.progress = 0.0;
         self.cancel = CancelToken::new();
+        self.in_flight = false;
         self.last_encoder = None;
+    }
+
+    /// Try to start an export: returns an error if one is already in flight,
+    /// otherwise marks the state as busy and returns a guard that clears the
+    /// flag when it drops.
+    pub fn begin_export(state: &Arc<Mutex<ExportState>>) -> Result<InFlightGuard, String> {
+        let mut s = state.lock().map_err(|e| e.to_string())?;
+        if s.in_flight {
+            return Err("export already in progress".into());
+        }
+        s.in_flight = true;
+        Ok(InFlightGuard {
+            state: Arc::clone(state),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_export_first_succeeds() {
+        let state = Arc::new(Mutex::new(ExportState::default()));
+        let guard = ExportState::begin_export(&state).expect("first export should start");
+        assert!(state.lock().unwrap().in_flight);
+        drop(guard);
+        assert!(
+            !state.lock().unwrap().in_flight,
+            "guard clears in_flight on drop"
+        );
+    }
+
+    #[test]
+    fn begin_export_concurrent_rejected() {
+        let state = Arc::new(Mutex::new(ExportState::default()));
+        let _guard1 = ExportState::begin_export(&state).expect("first export should start");
+        let err = ExportState::begin_export(&state)
+            .expect_err("second concurrent export should be rejected");
+        assert_eq!(err, "export already in progress");
+        assert!(state.lock().unwrap().in_flight);
+        drop(_guard1);
+        assert!(
+            !state.lock().unwrap().in_flight,
+            "guard clears in_flight on drop"
+        );
+        // After guard drops, a new export should succeed.
+        let _guard2 =
+            ExportState::begin_export(&state).expect("export after guard drop should succeed");
+        assert!(state.lock().unwrap().in_flight);
+    }
+
+    #[test]
+    fn reset_clears_in_flight() {
+        let mut state = ExportState::default();
+        state.in_flight = true;
+        state.progress = 0.5;
+        state.last_encoder = Some("h264_nvenc".into());
+        state.reset();
+        assert!(!state.in_flight);
+        assert_eq!(state.progress, 0.0);
+        assert!(state.last_encoder.is_none());
     }
 }

@@ -75,12 +75,12 @@ pub async fn player_scrub_next_frame(
 
     let session = s.session.get_or_insert_with(ScrubSession::new);
     // Ensure the session is open on the requested file and positioned.
-    if session.current_path.as_deref() != Some(std::path::Path::new(&path)) {
+    if session.current_path() != Some(std::path::Path::new(&path)) {
         session
             .open_file(std::path::Path::new(&path))
             .map_err(|e| e.to_string())?;
         let _ = session.seek(ts);
-    } else if session.current_pts.is_none() {
+    } else if session.current_pts().is_none() {
         let _ = session.seek(ts);
     }
 
@@ -137,12 +137,12 @@ pub async fn player_scrub_prev_frame(
     let ts = Timestamp::new((seconds * 1_000_000.0) as i64, tb);
 
     let session = s.session.get_or_insert_with(ScrubSession::new);
-    if session.current_path.as_deref() != Some(std::path::Path::new(&path)) {
+    if session.current_path() != Some(std::path::Path::new(&path)) {
         session
             .open_file(std::path::Path::new(&path))
             .map_err(|e| e.to_string())?;
         let _ = session.seek(ts);
-    } else if session.current_pts.is_none() {
+    } else if session.current_pts().is_none() {
         let _ = session.seek(ts);
     }
 

@@ -137,7 +137,7 @@ pub async fn player_set_audio_delay(
     seconds: f64,
 ) -> Result<(), String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_audio_delay_inner(&mut p, seconds);
+    let _ = frameforge_tauri_plugin_player::player_set_audio_delay_inner(&mut p, seconds);
     Ok(())
 }
 
