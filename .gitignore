@@ -1,16 +1,21 @@
 
-
-#Ignore vscode AI rules
+# Ignore vscode AI rules
 .github/instructions/codacy.instructions.md
-test-media/test-video.mp4
+test-media/
 
 # Rust build artifacts
 target/
 # Node modules
 node_modules/
 # Frontend build output
-apps/tauri-app/dist/
-packages/media-player/dist/
+**/dist/
+**/gen/schemas/
 # Temp diagnostics
 semgrep-*.rules
+*.bak
+.env*
+*.log
+.DS_Store
+.kilo/
+.codacy/*.json
 logo1.jpg
