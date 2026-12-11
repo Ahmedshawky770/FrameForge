@@ -2,28 +2,20 @@
 
 use frameforge_mpv_adapter::MpvPlayer;
 use frameforge_tauri_app::commands::{audio_sync, locale_theme, player, project, scrub, subtitle};
-use frameforge_tauri_app::mpris::MprisServer;
 use frameforge_tauri_app::setup;
 use frameforge_tauri_app::state::{
     ExportState, LocaleState, ScrubState, ThemeState, WaylandState, WindowXidState,
 };
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as TokioMutex;
 
 fn main() {
     let player = Arc::new(Mutex::new(
         MpvPlayer::new().expect("failed to create mpv player"),
     ));
-    let mpris_player = player.clone();
 
     // Export progress / cancellation state shared between project_export and
     // the cancel/progress poll commands.
     let export_state = Arc::new(Mutex::new(ExportState::default()));
-
-    // Create MPRIS server before Tauri builder so we can start it after setup
-    let mpris_server = Arc::new(TokioMutex::new(
-        MprisServer::new(mpris_player.clone()).unwrap(),
-    ));
 
     tauri::Builder::default()
         .manage(player)
@@ -33,7 +25,6 @@ fn main() {
         .manage(Mutex::new(WindowXidState::default()))
         .manage(Mutex::new(WaylandState::default()))
         .manage(export_state)
-        .manage(mpris_server)
         .invoke_handler(tauri::generate_handler![
             // i18n
             locale_theme::locale_get,

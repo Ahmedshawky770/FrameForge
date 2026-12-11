@@ -1,11 +1,9 @@
 #![allow(deprecated)]
-use crate::mpris::MprisServer;
 use crate::state::{WaylandState, WindowXidState};
 use frameforge_mpv_adapter::MpvPlayer;
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use tauri::{LogicalSize, Manager, WebviewWindow};
-use tokio::sync::Mutex as TokioMutex;
 
 #[cfg(target_os = "linux")]
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
@@ -241,17 +239,6 @@ pub async fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         width: 3840.0,
         height: 2160.0,
     }));
-
-    // Start MPRIS D-Bus service
-    let mpris_server: Arc<TokioMutex<MprisServer>> =
-        app.state::<Arc<TokioMutex<MprisServer>>>().inner().clone();
-    tauri::async_runtime::spawn(async move {
-        let mut mpris_guard = mpris_server.lock().await;
-        let start_result = mpris_guard.start().await;
-        if let Err(e) = start_result {
-            eprintln!("Failed to start MPRIS: {}", e);
-        }
-    });
 
     // Provide app handle to mpv adapter for event emission
     if let Some(player) = app.try_state::<std::sync::Arc<std::sync::Mutex<MpvPlayer>>>() {
