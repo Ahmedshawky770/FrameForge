@@ -12,7 +12,19 @@ use std::sync::Arc;
 use tauri::Emitter;
 
 /// Handle to a libmpv player instance.
+///
+/// Field order matters for C1: `event_ctx` is declared before `inner`, so
+/// when `Drop` finishes (after joining the event thread) fields drop in
+/// declaration order — the event context (which borrows the `Mpv` handle)
+/// is released before `inner` itself is dropped.
 pub struct MpvPlayer {
+    // Held (never read directly) for drop order: see struct doc. The event
+    // thread owns a clone; this field keeps the context alive until Drop
+    // has joined that thread.
+    #[allow(dead_code)]
+    event_ctx: Arc<std::sync::Mutex<Option<libmpv::events::EventContext<'static>>>>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
+    event_stop: Arc<AtomicBool>,
     inner: Mpv,
     running: Arc<AtomicBool>,
     /// Window ID for X11 embedding (set via set_wid before load)
@@ -40,6 +52,10 @@ pub struct TrackInfo {
 
 impl MpvPlayer {
     pub fn new() -> Result<Self> {
+        // `Mpv::new()` internally calls mpv_create + mpv_initialize; a null /
+        // failed handle surfaces here as Err and MUST abort construction
+        // (C1: never silently discard create failure). The option sets below
+        // are nonessential tunables and stay best-effort (`let _ =`).
         let inner = Mpv::new().map_err(|e| {
             FrameForgeError::HwNotAvailable(format!("libmpv::Mpv::new failed: {e}"))
         })?;
@@ -84,7 +100,14 @@ impl MpvPlayer {
         // Prevent mpv from capturing terminal input
         let _ = inner.set_property("input-terminal", "no");
 
-        // Event context for EndFile events (windowed playback)
+        // Event context for EndFile events (windowed playback).
+        //
+        // The context borrows `inner`, hence the transmute to 'static. This
+        // is sound only because of C1's lifetime discipline: the event
+        // thread is joined in Drop BEFORE any field drops, and `event_ctx`
+        // (declared before `inner`) drops before `inner`. No thread touches
+        // the context after the join, and the context is gone before the
+        // handle it borrows from.
         let event_ctx_inner = inner.create_event_context();
         let _ = event_ctx_inner.enable_event(libmpv::events::mpv_event_id::EndFile);
         let event_ctx_inner = unsafe {
@@ -94,26 +117,30 @@ impl MpvPlayer {
             >(event_ctx_inner)
         };
         let event_ctx = Arc::new(std::sync::Mutex::new(Some(event_ctx_inner)));
+        let event_stop = Arc::new(AtomicBool::new(false));
         let app_handle: Arc<std::sync::Mutex<Option<tauri::AppHandle>>> =
             Arc::new(std::sync::Mutex::new(None));
         let window_active = Arc::new(AtomicBool::new(false));
         let window_generation = Arc::new(std::sync::Mutex::new(0u64));
 
-        // Background thread: emit Tauri event on EndFile (eof) when a window is active
+        // Background thread: emit Tauri event on EndFile (eof) when a window is active.
+        // C1: the loop checks `event_stop` every iteration and the JoinHandle
+        // is stored so Drop can stop + join it. wait_event times out after
+        // 0.5s while holding the ctx lock, so the join completes promptly.
         let ctx_t = event_ctx.clone();
+        let stop_t = event_stop.clone();
         let active_t = window_active.clone();
         let gen_t = window_generation.clone();
         let app_t = app_handle.clone();
-        std::thread::spawn(move || {
+        let event_thread = std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
             loop {
-                let mut guard = match ctx_t.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
-                    }
-                };
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut guard = ctx_t
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let ev = match guard.as_mut() {
                     Some(e) => e,
                     None => {
@@ -122,13 +149,16 @@ impl MpvPlayer {
                         continue;
                     }
                 };
+                let stop_after_wait = stop_t.load(Ordering::SeqCst);
                 match ev.wait_event(0.5) {
                     Some(Ok(libmpv::events::Event::EndFile(reason))) => {
                         drop(guard);
                         if reason == 0 && active_t.load(Ordering::SeqCst) {
                             active_t.store(false, Ordering::SeqCst);
-                            let g = *gen_t.lock().unwrap();
-                            if let Some(app) = app_t.lock().unwrap().clone() {
+                            let g = *gen_t.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(app) =
+                                app_t.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                            {
                                 let _ = app.emit("preview-window-ended", g);
                             }
                         }
@@ -137,10 +167,16 @@ impl MpvPlayer {
                         drop(guard);
                     }
                 }
+                if stop_after_wait || stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
             }
         });
 
         Ok(Self {
+            event_ctx,
+            event_thread: Some(event_thread),
+            event_stop,
             inner,
             running: Arc::new(AtomicBool::new(false)),
             wid: None,
@@ -154,14 +190,23 @@ impl MpvPlayer {
 
     /// Convert a path to a string that mpv can handle, including non-ASCII paths
     /// mpv accepts UTF-8 paths natively, so we just return the path as-is.
-    fn path_to_mpv_string(path: &Path) -> String {
-        path.to_string_lossy().to_string()
+    /// Non-UTF8 paths are an explicit error instead of a lossy mangle that
+    /// silently loads the wrong (or a nonexistent) file (M9).
+    fn path_to_mpv_string(path: &Path) -> Result<String> {
+        path.to_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| FrameForgeError::Probe(format!("non-UTF8 path: {path:?}")))
+    }
+
+    /// Currently loaded media path (as passed to `load`), if any.
+    pub fn current_path(&self) -> Option<&str> {
+        self.current_path.as_deref()
     }
 
     /// Load a media file. If `wid` was set via `set_wid`, mpv will embed
     /// into that X11 window. Otherwise, mpv creates its own window.
     pub fn load(&mut self, path: &Path) -> Result<()> {
-        let path_str = Self::path_to_mpv_string(path);
+        let path_str = Self::path_to_mpv_string(path)?;
 
         // Clear previous error
         if let Ok(mut err) = self.last_error.lock() {
@@ -255,6 +300,9 @@ impl MpvPlayer {
 
     /// Seek relative to current position (in seconds)
     pub fn seek_relative(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         if seconds >= 0.0 {
             let _ = self.inner.seek_forward(seconds);
         } else {
@@ -264,16 +312,27 @@ impl MpvPlayer {
 
     /// Seek to absolute position (in seconds)
     pub fn seek_absolute(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         let _ = self.inner.seek_absolute(seconds);
     }
 
     pub fn set_speed(&mut self, f: f64) {
-        let _ = self.inner.set_property("speed", f);
+        // M9: ignore non-finite, clamp to a sane positive range.
+        if !f.is_finite() {
+            return;
+        }
+        let _ = self.inner.set_property("speed", f.clamp(0.01, 100.0));
     }
 
     pub fn set_volume(&mut self, f: f64) {
-        // mpv volume is 0-100
-        let _ = self.inner.set_property("volume", f * 100.0);
+        // M9: input is 0.0..=1.0; ignore non-finite, clamp to range.
+        // mpv volume is 0-100.
+        if !f.is_finite() {
+            return;
+        }
+        let _ = self.inner.set_property("volume", f.clamp(0.0, 1.0) * 100.0);
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -318,7 +377,7 @@ impl MpvPlayer {
     /// Load an external subtitle file (e.g. .srt, .ass) for the current media.
     /// libass handles Arabic shaping + RTL rendering automatically.
     pub fn load_subtitle(&mut self, path: &Path) -> Result<()> {
-        let path_str = Self::path_to_mpv_string(path);
+        let path_str = Self::path_to_mpv_string(path)?;
         self.inner
             .command("sub-add", &[&path_str])
             .map_err(|e| FrameForgeError::Probe(format!("subtitle load failed: {e}")))?;
@@ -327,10 +386,11 @@ impl MpvPlayer {
 
     /// Get all available tracks (video, audio, subtitle) with selection status.
     pub fn get_tracks(&self) -> Result<Vec<TrackInfo>> {
-        let node: MpvNode = match self.inner.get_property("track-list") {
-            Ok(n) => n,
-            Err(_) => return Ok(Vec::new()),
-        };
+        // M9: propagate instead of masquerading failure as "no tracks".
+        let node: MpvNode = self
+            .inner
+            .get_property("track-list")
+            .map_err(|e| FrameForgeError::Probe(format!("get track-list failed: {e}")))?;
         let mut tracks = Vec::new();
         if let Some(arr) = node.to_array() {
             for entry in arr {
@@ -398,6 +458,11 @@ impl MpvPlayer {
 
     /// Set subtitle delay in seconds (positive = delay, negative = advance).
     pub fn set_subtitle_delay(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() {
+            return Err(FrameForgeError::Probe(format!(
+                "subtitle delay must be finite: {seconds}"
+            )));
+        }
         self.inner
             .set_property("sub-delay", seconds)
             .map_err(|e| FrameForgeError::Probe(format!("subtitle delay failed: {e}")))?;
@@ -413,6 +478,11 @@ impl MpvPlayer {
     ///
     /// Playback-only: this does not modify the source file.
     pub fn set_audio_delay(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() {
+            return Err(FrameForgeError::Probe(format!(
+                "audio delay must be finite: {seconds}"
+            )));
+        }
         self.inner
             .set_property("audio-delay", seconds)
             .map_err(|e| FrameForgeError::Probe(format!("audio delay failed: {e}")))?;
@@ -468,16 +538,6 @@ impl MpvPlayer {
         let _ = self
             .inner
             .set_property("geometry", format!("{}x{}+{}+{}", width, height, x, y));
-    }
-
-    /// Observe a property value (e.g. "time-pos", "duration", "pause").
-    /// Retained for API compatibility; libmpv observers are not wired here.
-    pub fn observe_property(
-        &mut self,
-        _name: &str,
-        _id: u64,
-    ) -> std::result::Result<(), FrameForgeError> {
-        Ok(())
     }
 
     pub fn time_position(&self) -> Option<f64> {
@@ -552,7 +612,10 @@ impl MpvPlayer {
             .current_path
             .clone()
             .ok_or_else(|| FrameForgeError::Probe("no media loaded".to_string()))?;
-        let mut gen = self.window_generation.lock().unwrap();
+        let mut gen = self
+            .window_generation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         *gen += 1;
         let g = *gen;
         drop(gen);
@@ -577,6 +640,15 @@ impl MpvPlayer {
 
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
+        // C1 order is load-bearing: (1) signal the event thread to stop,
+        // (2) join it — the thread borrows `inner` via the event context,
+        // (3) only then may fields drop. Field declaration order drops
+        // `event_ctx` before `inner`, and Drop::drop runs before all field
+        // drops, so the borrowed handle outlives every thread access.
+        self.event_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
         let _ = self.inner.command("stop", &[]);
         self.running.store(false, Ordering::SeqCst);
     }
