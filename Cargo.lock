@@ -1087,6 +1087,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "frameforge-core-types",
+ "frameforge-media-probe",
 ]
 
 [[package]]
@@ -1110,7 +1111,7 @@ dependencies = [
  "num-rational",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -1121,7 +1122,6 @@ dependencies = [
  "frameforge-core-types",
  "frameforge-media-probe",
  "serde",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1133,7 +1133,6 @@ dependencies = [
  "frameforge-edit-engine",
  "frameforge-media-probe",
  "libc",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1141,7 +1140,6 @@ name = "frameforge-hw-diagnostics"
 version = "0.1.0"
 dependencies = [
  "serde",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1151,7 +1149,6 @@ dependencies = [
  "ffmpeg-next",
  "frameforge-core-types",
  "serde",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1162,7 +1159,6 @@ dependencies = [
  "libmpv",
  "serde",
  "tauri",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1173,7 +1169,6 @@ dependencies = [
  "frameforge-core-types",
  "frameforge-media-probe",
  "libc",
- "thiserror 1.0.69",
 ]
 
 [[package]]
