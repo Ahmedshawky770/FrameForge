@@ -1,38 +1,45 @@
-# FrameForge AppImage Build Script
-# Builds a portable AppImage for Linux distributions
+#!/bin/bash
+# FrameForge AppImage build script.
 #
-# Prerequisites:
-#   - appimagetool (https://github.com/AppImage/AppImageKit/releases)
-#   - cargo (Rust toolchain)
-#   - Built frameforge-tauri-app binary in target/release/
+# Prerequisites: cargo/rustc, node+npm (frontend build), appimagetool
+# (set APPIMAGETOOL to its path, put it on PATH, or place it at the repo root).
 #
 # Usage:
-#   ./build-appimage.sh
+#   bash packaging/appimage/build-appimage.sh
+# Environment:
+#   ARCH=x86_64                     architecture for appimagetool (default x86_64)
+#   OUTPUT=<path>                   output AppImage (default <repo>/FrameForge-0.1.0-x86_64.AppImage)
+#   APPDIR=<path>                   staging AppDir (default <repo>/build/AppDir)
+#   APPIMAGETOOL=<path>             path to appimagetool binary
+#   APPIMAGETOOL_ARGS="..."         extra args (e.g. --appimage-extract-and-run in CI without FUSE)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APPDIR="${PROJECT_DIR}/packaging/appimage"
-OUTPUT="${PROJECT_DIR}/packaging/FrameForge-0.1.0-x86_64.AppImage"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+APPDIR="${APPDIR:-${PROJECT_DIR}/build/AppDir}"
+OUTPUT="${OUTPUT:-${PROJECT_DIR}/FrameForge-0.1.0-x86_64.AppImage}"
+export ARCH="${ARCH:-x86_64}"
 
 echo "=== FrameForge AppImage Builder ==="
 echo "Project dir: ${PROJECT_DIR}"
 echo "AppDir: ${APPDIR}"
 echo "Output: ${OUTPUT}"
+echo "ARCH: ${ARCH}"
 echo ""
 
-# Step 1: Build the Rust application in release mode
-echo "[1/4] Building Rust application..."
+echo "[1/4] Building frontend and Rust application..."
 cd "${PROJECT_DIR}"
+npm ci --prefix apps/tauri-app
+npm --prefix apps/tauri-app run build
 cargo build --release --locked --bin frameforge-tauri-app
 
-# Step 2: Copy the binary and assets into AppDir
 echo "[2/4] Populating AppDir..."
+rm -rf "${APPDIR}"
 mkdir -p "${APPDIR}/usr/bin"
-mkdir -p "${APPDIR}/usr/share/applications"
-mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
 mkdir -p "${APPDIR}/usr/lib"
+mkdir -p "${APPDIR}/usr/share/applications"
+mkdir -p "${APPDIR}/usr/share/icons/hicolor/128x128/apps"
 
 cp "${PROJECT_DIR}/target/release/frameforge-tauri-app" "${APPDIR}/usr/bin/frameforge"
 chmod +x "${APPDIR}/usr/bin/frameforge"
@@ -40,39 +47,41 @@ chmod +x "${APPDIR}/usr/bin/frameforge"
 cp "${SCRIPT_DIR}/AppRun" "${APPDIR}/AppRun"
 chmod +x "${APPDIR}/AppRun"
 
-cp "${PROJECT_DIR}/packaging/debian/frameforge.desktop" "${APPDIR}/usr/share/applications/frameforge.desktop"
+# .desktop file at the AppDir root (required by AppImage spec) and in usr/share.
+cp "${PROJECT_DIR}/debian/frameforge.desktop" "${APPDIR}/frameforge.desktop"
+cp "${PROJECT_DIR}/debian/frameforge.desktop" "${APPDIR}/usr/share/applications/frameforge.desktop"
 
-# Copy icon (placeholder - replace with real icon)
-if [ -f "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/icon.png" ]; then
-    cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/icon.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/frameforge.png"
-fi
+# Icon at the AppDir root and in the hicolor theme.
+cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/128x128.png" "${APPDIR}/frameforge.png"
+cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/128x128.png" "${APPDIR}/usr/share/icons/hicolor/128x128/apps/frameforge.png"
 
-# Step 3: Bundle runtime dependencies
-echo "[3/4] Bundling runtime dependencies..."
-# Use ldd to find required libraries and copy them
-# Note: This is a simplified approach. For production, use linuxdeployqt or similar
-# to properly bundle all GTK/WebKitGTK dependencies.
-
-# Step 4: Build the AppImage
-echo "[4/4] Building AppImage..."
-if command -v appimagetool &> /dev/null; then
-    export ARCH=x86_64
-    appimagetool "${APPDIR}" "${OUTPUT}"
-    echo ""
-    echo "=== AppImage built successfully ==="
-    echo "Output: ${OUTPUT}"
-    echo ""
-    echo "IMPORTANT NOTES:"
-    echo "  - This AppImage bundles the application binary but relies on host"
-    echo "    system libraries (GTK, WebKitGTK, libmpv, FFmpeg)."
-    echo "  - Hardware acceleration (VAAPI/NVENC) requires host drivers."
-    echo "  - Test on Pop!_OS 22.04/24.04 before distribution."
+echo "[3/4] Locating appimagetool..."
+APPIMAGETOOL_BIN=""
+if [ -n "${APPIMAGETOOL:-}" ]; then
+    APPIMAGETOOL_BIN="${APPIMAGETOOL}"
+elif command -v appimagetool >/dev/null 2>&1; then
+    APPIMAGETOOL_BIN="$(command -v appimagetool)"
+elif [ -x "${PROJECT_DIR}/appimagetool" ]; then
+    APPIMAGETOOL_BIN="${PROJECT_DIR}/appimagetool"
 else
     echo "ERROR: appimagetool not found."
-    echo "Install it from: https://github.com/AppImage/AppImageKit/releases"
-    echo ""
-    echo "You can manually create the AppImage by running:"
-    echo "  export ARCH=x86_64"
-    echo "  appimagetool ${APPDIR} ${OUTPUT}"
+    echo "Download it from https://github.com/AppImage/AppImageKit/releases"
+    echo "and either put it on PATH, place it at ${PROJECT_DIR}/appimagetool,"
+    echo "or set APPIMAGETOOL=<path>."
     exit 1
 fi
+chmod +x "${APPIMAGETOOL_BIN}" || true
+
+echo "[4/4] Building AppImage..."
+# APPIMAGETOOL_ARGS is intentionally unquoted (word-splitting for flags).
+# shellcheck disable=SC2086
+"${APPIMAGETOOL_BIN}" ${APPIMAGETOOL_ARGS:-} "${APPDIR}" "${OUTPUT}"
+chmod +x "${OUTPUT}"
+
+echo ""
+echo "=== AppImage built successfully ==="
+echo "Output: ${OUTPUT}"
+echo ""
+echo "Notes:"
+echo "  - This AppImage relies on host system libraries (GTK, WebKitGTK,"
+echo "    libmpv, FFmpeg) and host GPU drivers for VAAPI/NVENC."
