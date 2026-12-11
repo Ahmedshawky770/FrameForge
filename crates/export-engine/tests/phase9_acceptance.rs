@@ -4,63 +4,15 @@
 //! operational safety.  libav only; mpv playback is optional.
 
 mod fixtures;
+use fixtures::make_edl;
 
-use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
-};
+use frameforge_core_types::ExportMode;
 use frameforge_edit_engine::plan_export;
 use frameforge_export_engine::{
     disk_space_free, ensure_disk_space, estimate_export_seconds, export_reason,
     lossless_badge_visible, CancelToken, ExportExecutor, ExportPath, SmartRenderExecutor,
 };
-use std::path::{Path, PathBuf};
-
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
-}
-
-fn make_edl(path: &Path, start: f64, end: f64, mode: ExportMode) -> Edl {
-    Edl {
-        version: 1,
-        clips: vec![Clip {
-            id: SourceId(1),
-            path: path.to_path_buf(),
-            segments: vec![Segment {
-                range: TimeRange::new(ts(start), ts(end)),
-                source_id: SourceId(1),
-            }],
-        }],
-        tracks: vec![Track {
-            kind: TrackKind::Video,
-            enabled: true,
-            index: Some(0),
-            name: "V".into(),
-            height: 80.0,
-            muted: false,
-            solo: false,
-            locked: false,
-            items: vec![],
-        }],
-        export: ExportSettings {
-            mode,
-            preset: "fast".into(),
-            container: Container::Mp4,
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps_num: None,
-            fps_den: None,
-            audio_sample_rate: None,
-            audio_channels: None,
-            destination: PathBuf::new(),
-        },
-    }
-}
+use std::path::Path;
 
 fn plan_for(
     path: &Path,

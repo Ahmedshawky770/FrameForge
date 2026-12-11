@@ -13,23 +13,17 @@
 //!    0.3s of silence ahead of the audio in the export.
 
 mod fixtures;
+use fixtures::ts;
 
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
+    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Track,
+    TrackKind,
 };
 use frameforge_edit_engine::plan_export;
 use frameforge_export_engine::{
     CancelToken, ExportExecutor, ReencodeExecutor, SmartRenderExecutor, SyncPlan, SyncRange,
 };
 use std::path::{Path, PathBuf};
-
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
-}
 
 fn make_edl(src: &Path, segments: &[(f64, f64)]) -> Edl {
     let clips: Vec<Clip> = segments

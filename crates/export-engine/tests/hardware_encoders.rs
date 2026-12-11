@@ -4,20 +4,25 @@
 //! degrades to software with an explicit reason. Both outcomes must produce a
 //! playable file — never a failed export.
 
+mod fixtures;
+use fixtures::ts;
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
+    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Track,
+    TrackKind,
 };
 use frameforge_export_engine::{
     last_encoder_report, CancelToken, ExportExecutor, ReencodeExecutor,
 };
 use std::process::Command;
 
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn gen(path: &std::path::Path) {
@@ -141,6 +146,10 @@ fn export_with_encoder(pref: &str) {
 
 #[test]
 fn hardware_preferences_export_or_degrade_with_reason() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
     // Single test so the process-wide encoder report is not shared between
     // concurrently running cases.
     export_with_encoder("vaapi");

@@ -1,15 +1,20 @@
+mod fixtures;
+use fixtures::ts;
 use frameforge_core_types::{
     Clip, Container, Edl, ExportMode, ExportSettings, ItemId, Segment, SourceId, TimeRange,
-    Timebase, TimelineItem, Timestamp, Track, TrackKind,
+    TimelineItem, Track, TrackKind,
 };
 use frameforge_export_engine::{ExportExecutor, StreamCopyExecutor};
 use std::process::Command;
 
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn gen(path: &std::path::Path) {
@@ -42,6 +47,10 @@ fn gen(path: &std::path::Path) {
 
 #[test]
 fn two_clips_export() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
     let dir = std::env::temp_dir();
     let a = dir.join(format!("a_{}.mp4", std::process::id()));
     let b = dir.join(format!("b_{}.mp4", std::process::id()));

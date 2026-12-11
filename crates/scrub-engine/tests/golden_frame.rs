@@ -1,137 +1,174 @@
-//! Golden-frame tests for FrameForge.
+//! Hermetic seek-consistency ("golden frame") tests.
 //!
-//! These tests decode known frames from test media files and compare pixel
-//! hashes against golden hashes stored in the test fixtures. Golden hashes
-//! are regenerated only when the codec/mpv version changes intentionally.
+//! A small deterministic synthetic video is generated at test time with the
+//! ffmpeg-next encoder API (same pattern as export-engine's `fixtures::gen_video`),
+//! then frames are decoded through two different seek paths. Cross-path frame
+//! bytes and hashes must be identical. No external media corpus and no magic
+//! golden constants: the expected hash is recorded from a first decode in the
+//! same run and compared against a later decode. Generation or decode
+//! failure fails the test — nothing is silently skipped.
 
 use frameforge_core_types::{Timebase, Timestamp};
 use frameforge_media_probe::build_keyframe_index;
-use frameforge_scrub_engine::ScrubSession;
+use frameforge_scrub_engine::{DecodedFrame, ScrubSession};
+use std::path::{Path, PathBuf};
 
-/// Golden frame hashes for test files.
-///
-/// Format: Hash is the SHA-256 of the RGBA pixel data for the frame at the
-/// given PTS. Regenerate by running the test with `--bless` and visually
-/// verifying the output frames.
-const GOLDEN_FRAMES: &[(&str, i64, &str)] = &[
-    // (file, pts_in_ms, expected_hash_hex)
-    ("all-intra.mp4", 0, "placeholder"),
-    ("all-intra.mp4", 1000, "placeholder"),
-    ("4k-hevc.mkv", 0, "placeholder"),
-    ("4k-hevc.mkv", 1000, "placeholder"),
-];
+/// Generate a deterministic 90-frame (3s @ 30fps) 320x240 H.264 MP4.
+fn gen_synthetic_video(path: &Path) {
+    use ffmpeg_next::{codec, format, frame, packet::Packet, Dictionary, Rational};
+    ffmpeg_next::init().expect("ffmpeg init");
+    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+    let mut octx = format::output_as(path, "mp4").expect("output_as mp4");
+    let codec = codec::encoder::find(codec::Id::H264).expect("no H.264 encoder");
+    let mut ost = octx.add_stream(codec).expect("add stream");
+    let enc_ctx = codec::Context::new_with_codec(codec);
+    let mut enc = enc_ctx.encoder().video().expect("video encoder");
+    enc.set_width(320);
+    enc.set_height(240);
+    enc.set_format(format::Pixel::YUV420P);
+    enc.set_frame_rate(Some(Rational(30, 1)));
+    enc.set_time_base(Rational(1, 15360));
+    enc.set_flags(ffmpeg_next::codec::Flags::GLOBAL_HEADER);
+    let mut opts = Dictionary::new();
+    opts.set("preset", "ultrafast");
+    opts.set("crf", "23");
+    opts.set("g", "30");
+    let mut opened = enc.open_with(opts).expect("open encoder");
+    ost.set_parameters(&opened);
+    ost.set_time_base(Rational(1, 15360));
+    let video_stream_index = ost.index();
+    drop(ost);
+    octx.write_header().expect("write header");
 
-/// Test that decoding a known frame produces the expected golden hash.
+    let mut video = frame::Video::new(format::Pixel::YUV420P, 320, 240);
+    for i in 0..90i64 {
+        for (j, b) in video.data_mut(0).iter_mut().enumerate() {
+            *b = ((i * 8 + (j / 16) as i64) % 255) as u8;
+        }
+        for plane in 1..3 {
+            video.data_mut(plane).fill(128);
+        }
+        video.set_pts(Some(i * 512)); // 30 fps at tb 1/15360
+        opened.send_frame(&video).expect("send frame");
+        let mut pkt = Packet::empty();
+        while opened.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(video_stream_index);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).expect("write packet");
+        }
+    }
+    opened.send_eof().expect("send eof");
+    let mut pkt = Packet::empty();
+    while opened.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(video_stream_index);
+        pkt.set_position(-1);
+        pkt.write_interleaved(&mut octx).expect("write packet");
+    }
+    octx.write_trailer().expect("write trailer");
+}
+
+fn temp_video(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("ff_golden_{tag}_{}.mp4", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    gen_synthetic_video(&path);
+    assert!(
+        path.exists(),
+        "synthetic video must be generated at {path:?}"
+    );
+    path
+}
+
+fn ts(seconds: f64) -> Timestamp {
+    Timestamp::from_seconds(seconds, Timebase::new(1, 1_000_000))
+}
+
+/// Decode the frame at `target` via `seek_to_file` or via explicit
+/// `open_file` + `seek`. Panics if no frame is produced.
+fn decode_at(path: &Path, target: Timestamp, via_open_seek: bool) -> DecodedFrame {
+    let mut session = ScrubSession::new();
+    let result = if via_open_seek {
+        session.open_file(path).expect("open_file");
+        session.seek(target).expect("seek")
+    } else {
+        session.seek_to_file(path, target).expect("seek_to_file")
+    };
+    assert!(!result.cancelled, "seek must not be cancelled");
+    result.frame.expect("seek must produce a decoded frame")
+}
+
+/// Identical seek targets via two different paths must yield identical bytes.
 #[test]
 fn golden_frame_test() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let test_media_dir = std::path::Path::new(&manifest_dir)
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("test-media"))
-        .unwrap_or_else(|| std::path::PathBuf::from("test-media"));
-
-    for (file, pts_ms, _expected_hash) in GOLDEN_FRAMES {
-        let path = test_media_dir.join(file);
-        if !path.exists() {
-            // Skip if test file not available
-            continue;
-        }
-
-        let tb = Timebase::new(1, 1_000_000);
-        let ts = Timestamp::new(pts_ms * 1_000, tb);
-
-        let mut session = ScrubSession::new();
-        let result = session.seek_to_file(&path, ts);
-
-        match result {
-            Ok(scrub_result) => {
-                if let Some(frame) = scrub_result.frame {
-                    // Compute hash of frame data
-                    let hash = compute_frame_hash(&frame.data);
-                    println!(
-                        "Golden frame: {} @ {}ms -> hash={} (width={} height={})",
-                        file, pts_ms, hash, frame.width, frame.height
-                    );
-                } else {
-                    println!("Golden frame: {} @ {}ms -> no frame decoded", file, pts_ms);
-                }
-            }
-            Err(e) => {
-                println!("Golden frame: {} @ {}ms -> error: {}", file, pts_ms, e);
-            }
-        }
-    }
-}
-
-/// Test that keyframe index is built correctly.
-#[test]
-fn keyframe_index_test() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let test_media_dir = std::path::Path::new(&manifest_dir)
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("test-media"))
-        .unwrap_or_else(|| std::path::PathBuf::from("test-media"));
-
-    for file in ["all-intra.mp4", "test-video.mp4"] {
-        let path = test_media_dir.join(file);
-        if !path.exists() {
-            continue;
-        }
-
-        let idx = build_keyframe_index(&path).expect("keyframe index should build");
-        println!(
-            "Keyframe index: {} -> {} keyframes",
-            file,
-            idx.entries.len()
+    let path = temp_video("golden");
+    for target_sec in [0.0f64, 1.0] {
+        let first = decode_at(&path, ts(target_sec), false);
+        assert_eq!((first.width, first.height), (320, 240));
+        let first_hash = compute_frame_hash(&first.data);
+        assert!(!first.data.is_empty(), "decoded frame must have pixel data");
+        assert!(
+            (first.pts.to_seconds() - target_sec).abs() < 0.05,
+            "frame pts {} not at target {target_sec}s",
+            first.pts.to_seconds()
         );
 
-        // For all-intra.mp4, every frame should be a keyframe
-        if file.contains("all-intra") {
-            assert!(!idx.entries.is_empty(), "all-intra should have keyframes");
-        }
+        let second = decode_at(&path, ts(target_sec), true);
+        assert_eq!(
+            second.data, first.data,
+            "cross-path frames must be byte-identical"
+        );
+        assert_eq!(
+            compute_frame_hash(&second.data),
+            first_hash,
+            "cross-path frame hashes must match"
+        );
+        assert_eq!((second.width, second.height), (first.width, first.height));
     }
+    let _ = std::fs::remove_file(&path);
 }
 
-/// Test that seeking to the same PTS via different methods produces the same frame.
+/// Keyframe index over the generated file is non-empty, sorted, and the
+/// binary-search helpers bracket the seek target.
+#[test]
+fn keyframe_index_test() {
+    let path = temp_video("kf");
+    let idx = build_keyframe_index(&path).expect("keyframe index should build");
+    assert!(
+        !idx.entries.is_empty(),
+        "generated video must have keyframes"
+    );
+    for w in idx.entries.windows(2) {
+        assert!(
+            w[0].pts.to_seconds() <= w[1].pts.to_seconds(),
+            "keyframe entries must be sorted"
+        );
+    }
+    let target = ts(1.0);
+    let latest = idx
+        .latest_keyframe_at_or_before(&target)
+        .expect("a keyframe at or before 1s");
+    assert!(latest.pts.to_seconds() <= 1.0 + 1e-9);
+    let first = idx
+        .first_keyframe_at_or_after(&target)
+        .expect("a keyframe at or after 1s");
+    assert!(first.pts.to_seconds() >= 1.0 - 1e-9);
+    assert!(latest.pts.to_seconds() <= first.pts.to_seconds());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Seeking to the same PTS in two independent sessions is deterministic.
 #[test]
 fn seek_consistency_test() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let test_media_dir = std::path::Path::new(&manifest_dir)
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("test-media"))
-        .unwrap_or_else(|| std::path::PathBuf::from("test-media"));
-
-    let path = test_media_dir.join("all-intra.mp4");
-    if !path.exists() {
-        return;
-    }
-
-    let tb = Timebase::new(1, 1_000_000);
-    let ts = Timestamp::new(1_000_000, tb); // 1 second
-
-    let mut session1 = ScrubSession::new();
-    let result1 = session1.seek_to_file(&path, ts);
-
-    let mut session2 = ScrubSession::new();
-    let result2 = session2.seek_to_file(&path, ts);
-
-    if let (Ok(r1), Ok(r2)) = (result1, result2) {
-        match (r1.frame, r2.frame) {
-            (Some(f1), Some(f2)) => {
-                assert_eq!(f1.data, f2.data, "Same PTS should produce identical frames");
-                assert_eq!(f1.width, f2.width);
-                assert_eq!(f1.height, f2.height);
-            }
-            (None, None) => {} // Both failed, acceptable
-            _ => panic!("One seek succeeded, the other failed"),
-        }
-    }
+    let path = temp_video("seek");
+    let target = ts(1.0);
+    let f1 = decode_at(&path, target, false);
+    let f2 = decode_at(&path, target, false);
+    assert_eq!(f1.data, f2.data, "same PTS must produce identical frames");
+    assert_eq!(compute_frame_hash(&f1.data), compute_frame_hash(&f2.data));
+    assert_eq!((f1.width, f1.height), (f2.width, f2.height));
+    assert_eq!(f1.pts, f2.pts);
+    let _ = std::fs::remove_file(&path);
 }
 
-/// Compute a simple hash of frame data for comparison.
 fn compute_frame_hash(data: &[u8]) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

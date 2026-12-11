@@ -3,64 +3,15 @@
 //! Test-first, libav only.
 
 mod fixtures;
+use fixtures::make_edl_streamcopy;
 
-use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
-};
 use frameforge_edit_engine::{plan_export, ExportPlan};
 use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
-use std::path::{Path, PathBuf};
-
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
-}
-
-fn make_edl(path: &Path, start: f64, end: f64) -> Edl {
-    Edl {
-        version: 1,
-        clips: vec![Clip {
-            id: SourceId(1),
-            path: path.to_path_buf(),
-            segments: vec![Segment {
-                range: TimeRange::new(ts(start), ts(end)),
-                source_id: SourceId(1),
-            }],
-        }],
-        tracks: vec![Track {
-            kind: TrackKind::Video,
-            enabled: true,
-            index: Some(0),
-            name: "V".into(),
-            height: 80.0,
-            muted: false,
-            solo: false,
-            locked: false,
-            items: vec![],
-        }],
-        export: ExportSettings {
-            mode: ExportMode::StreamCopy,
-            preset: "fast".into(),
-            container: Container::Mp4,
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps_num: None,
-            fps_den: None,
-            audio_sample_rate: None,
-            audio_channels: None,
-            destination: PathBuf::new(),
-        },
-    }
-}
+use std::path::Path;
 
 #[allow(dead_code)]
 fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
-    plan_export(&make_edl(path, start, end)).expect("plan_export")
+    plan_export(&make_edl_streamcopy(path, start, end)).expect("plan_export")
 }
 
 fn video_packets(path: &Path) -> Vec<Vec<u8>> {
@@ -131,7 +82,7 @@ fn phase4_smart_cut_duration_and_frames() {
     let src = dir.join("src.mp4");
     fixtures::gen_video_fast(&src, 180, 30).unwrap();
     let out = dir.join("out.mp4");
-    let edl = make_edl(&src, 0.0, 2.5);
+    let edl = make_edl_streamcopy(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
     let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
@@ -157,7 +108,7 @@ fn phase4_smart_cut_copied_gops_bit_identical() {
     let src = dir.join("src.mp4");
     fixtures::gen_video_fast(&src, 180, 30).unwrap();
     let out = dir.join("out.mp4");
-    let edl = make_edl(&src, 0.0, 2.5);
+    let edl = make_edl_streamcopy(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
     let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();
@@ -185,7 +136,7 @@ fn phase4_open_gop_falls_back_to_reencode() {
     // GOP=30 with B-frames and open GOP; later keyframes may be non-IDR.
     fixtures::gen_video_open_gop(&src, 180, 30).unwrap();
     let out = dir.join("out.mp4");
-    let edl = make_edl(&src, 0.0, 2.5);
+    let edl = make_edl_streamcopy(&src, 0.0, 2.5);
     let plan = plan_export(&edl).expect("plan_export");
     let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     exec.run(&plan, &|_| {}, &CancelToken::new()).unwrap();

@@ -8,6 +8,16 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn gen(path: &PathBuf) {
     let st = Command::new("ffmpeg")
         .args([
@@ -33,6 +43,10 @@ fn gen(path: &PathBuf) {
 
 #[test]
 fn cached_index_is_reused_and_sorted() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
     clear_keyframe_index_cache();
 
     let path = std::env::temp_dir().join(format!("frameforge_kf_e2e_{}.mp4", std::process::id()));

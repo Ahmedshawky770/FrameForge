@@ -1,15 +1,20 @@
+mod fixtures;
+use fixtures::ts as seconds_to_timestamp;
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ItemId, Segment, SourceId, TimeRange, Timebase, TimelineItem,
-    Timestamp, Track, TrackKind,
+    Clip, Container, Edl, ExportMode, ItemId, Segment, SourceId, TimeRange, TimelineItem, Track,
+    TrackKind,
 };
 use frameforge_export_engine::{ExportExecutor, StreamCopyExecutor};
 use std::process::Command;
 
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn seconds_to_timestamp(seconds: f64) -> Timestamp {
-    Timestamp::from_seconds(seconds, tb())
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn generate_clip(path: &std::path::Path) {
@@ -46,6 +51,10 @@ fn generate_clip(path: &std::path::Path) {
 
 #[test]
 fn stream_copy_delete_middle_preserves_timing() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
     let dir = std::env::temp_dir();
     let input = dir.join(format!("ff_test_input_{}.mp4", std::process::id()));
     let output = dir.join(format!("ff_test_output_{}.mp4", std::process::id()));
@@ -217,6 +226,10 @@ fn stream_copy_delete_middle_preserves_timing() {
 
 #[test]
 fn freeze_after_deleted_range() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
     let dir = std::env::temp_dir();
     let input = dir.join(format!("ff_freeze_in_{}.mp4", std::process::id()));
     let output = dir.join(format!("ff_freeze_out_{}.mp4", std::process::id()));

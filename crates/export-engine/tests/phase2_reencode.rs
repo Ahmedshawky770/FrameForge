@@ -4,10 +4,11 @@
 //! fixtures and never invoke the `ffmpeg` CLI.
 
 mod fixtures;
+use fixtures::ts;
 
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
+    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Track,
+    TrackKind,
 };
 use frameforge_edit_engine::{plan_export, ExportPlan};
 use frameforge_export_engine::{
@@ -15,13 +16,6 @@ use frameforge_export_engine::{
     SmartRenderExecutor,
 };
 use std::path::{Path, PathBuf};
-
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
-}
 
 fn make_multi_edl(path: &Path, ranges: &[(f64, f64)], mode: ExportMode) -> Edl {
     let clips = ranges

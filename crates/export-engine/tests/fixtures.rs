@@ -447,3 +447,76 @@ pub fn gen_ts_mp2(path: &Path, frames: usize, audio_late: f64) {
     }
     octx.write_trailer().unwrap();
 }
+
+pub fn tb() -> frameforge_core_types::Timebase {
+    frameforge_core_types::Timebase::new(1, 1_000_000)
+}
+
+pub fn ts(s: f64) -> frameforge_core_types::Timestamp {
+    frameforge_core_types::Timestamp::from_seconds(s, tb())
+}
+
+pub fn make_edl(
+    path: &Path,
+    start: f64,
+    end: f64,
+    mode: frameforge_core_types::ExportMode,
+) -> frameforge_core_types::Edl {
+    use frameforge_core_types::{
+        Clip, Container, Edl, ExportSettings, Segment, SourceId, TimeRange, Track, TrackKind,
+    };
+    Edl {
+        version: 1,
+        clips: vec![Clip {
+            id: SourceId(1),
+            path: path.to_path_buf(),
+            segments: vec![Segment {
+                range: TimeRange::new(ts(start), ts(end)),
+                source_id: SourceId(1),
+            }],
+        }],
+        tracks: vec![Track {
+            kind: TrackKind::Video,
+            enabled: true,
+            index: Some(0),
+            name: "V".into(),
+            height: 80.0,
+            muted: false,
+            solo: false,
+            locked: false,
+            items: vec![],
+        }],
+        export: ExportSettings {
+            mode,
+            preset: "fast".into(),
+            container: Container::Mp4,
+            vcodec: None,
+            acodec: None,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            audio_sample_rate: None,
+            audio_channels: None,
+            destination: std::path::PathBuf::new(),
+        },
+    }
+}
+
+pub fn make_edl_streamcopy(path: &Path, start: f64, end: f64) -> frameforge_core_types::Edl {
+    make_edl(
+        path,
+        start,
+        end,
+        frameforge_core_types::ExportMode::StreamCopy,
+    )
+}
+
+pub fn make_edl_reencode(path: &Path, start: f64, end: f64) -> frameforge_core_types::Edl {
+    make_edl(
+        path,
+        start,
+        end,
+        frameforge_core_types::ExportMode::Reencode,
+    )
+}

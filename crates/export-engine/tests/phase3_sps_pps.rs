@@ -5,64 +5,15 @@
 //! verify the output decodes cleanly and, if available, plays in mpv.
 
 mod fixtures;
+use fixtures::make_edl_reencode;
 
-use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
-    Timestamp, Track, TrackKind,
-};
 use frameforge_edit_engine::{plan_export, ExportPlan};
 use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
 use std::path::{Path, PathBuf};
 
-fn tb() -> Timebase {
-    Timebase::new(1, 1_000_000)
-}
-fn ts(s: f64) -> Timestamp {
-    Timestamp::from_seconds(s, tb())
-}
-
-fn make_edl(path: &Path, start: f64, end: f64) -> Edl {
-    Edl {
-        version: 1,
-        clips: vec![Clip {
-            id: SourceId(1),
-            path: path.to_path_buf(),
-            segments: vec![Segment {
-                range: TimeRange::new(ts(start), ts(end)),
-                source_id: SourceId(1),
-            }],
-        }],
-        tracks: vec![Track {
-            kind: TrackKind::Video,
-            enabled: true,
-            index: Some(0),
-            name: "V".into(),
-            height: 80.0,
-            muted: false,
-            solo: false,
-            locked: false,
-            items: vec![],
-        }],
-        export: ExportSettings {
-            mode: ExportMode::Reencode,
-            preset: "fast".into(),
-            container: Container::Mp4,
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps_num: None,
-            fps_den: None,
-            audio_sample_rate: None,
-            audio_channels: None,
-            destination: PathBuf::new(),
-        },
-    }
-}
-
 #[allow(dead_code)]
 fn make_plan(path: &Path, start: f64, end: f64) -> ExportPlan {
-    plan_export(&make_edl(path, start, end)).expect("plan_export")
+    plan_export(&make_edl_reencode(path, start, end)).expect("plan_export")
 }
 
 fn profile_rank(id: i32) -> u32 {
@@ -121,7 +72,7 @@ fn export_profile_source(dir: &Path) -> (PathBuf, PathBuf) {
     let src = dir.join("src.mp4");
     fixtures::gen_video_profile(&src, 60, 50, "baseline", "3.0").unwrap();
     let out = dir.join("out.mp4");
-    let edl = make_edl(&src, 0.0, 2.0);
+    let edl = make_edl_reencode(&src, 0.0, 2.0);
     let plan = plan_export(&edl).expect("plan_export");
     let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into())
         .with_force_reencode(true);
