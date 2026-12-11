@@ -18,10 +18,8 @@ export GTK_EXE_PREFIX="${APPDIR}/usr"
 export GTK_DATA_PREFIX="${APPDIR}/usr"
 export GDK_PIXBUF_MODULE_FILE="${APPDIR}/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 
-# Set up VAAPI/NVENC device access (important for hardware acceleration)
-# These need to be passed through from the host
-export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-i965}"
-export VDPAU_DRIVER="${VDPAU_DRIVER:-}"
+# VAAPI/VDPAU driver selection is left to the host environment
+# (LIBVA_DRIVER_NAME / VDPAU_DRIVER pass through untouched).
 
 # Run the main application
 exec "${APPDIR}/usr/bin/frameforge" "$@"
