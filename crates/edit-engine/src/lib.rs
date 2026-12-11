@@ -360,7 +360,7 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
         ));
     }
 
-    let report = analyze_compatibility_tracks(&edl.tracks)?;
+    let report = analyze_compatibility_tracks_with_clips(&edl.tracks, &edl.clips)?;
     let lossless = edl.export.mode == ExportMode::StreamCopy
         && report.lossless_possible
         && all_keyframe_aligned;
@@ -449,6 +449,18 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
         }
     }
 
+    if unique.is_empty() {
+        // No video items to compare: cannot claim lossless compatibility
+        // without knowing the stream parameters. Return incompatible so the
+        // caller falls back to re-encode instead of silently stream-copying
+        // mismatched streams (H3).
+        return Ok(CompatibilityReport {
+            lossless_possible: false,
+            reasons: vec!["no video items to analyze".into()],
+            alternative: "re-encode with normalization".into(),
+        });
+    }
+
     if unique.len() < 2 {
         return Ok(CompatibilityReport {
             lossless_possible: true,
@@ -499,12 +511,23 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
 
 /// Analyze compatibility across tracks using real probe data.
 fn analyze_compatibility_tracks(tracks: &[Track]) -> Result<CompatibilityReport> {
+    analyze_compatibility_tracks_with_clips(tracks, &[])
+}
+
+/// As [`analyze_compatibility_tracks`], but deriving items from `clips` for
+/// tracks that carry none — exactly the items `plan_export` uses (see
+/// `track_items`). Without this, a clips-only EDL would report vacuously
+/// "compatible" because no track items were ever inspected.
+fn analyze_compatibility_tracks_with_clips(
+    tracks: &[Track],
+    clips: &[Clip],
+) -> Result<CompatibilityReport> {
     // Collect enabled video items' paths from all tracks (de-duplicated inside
     // analyze_compatibility_paths).
     let mut paths: Vec<PathBuf> = Vec::new();
     for track in tracks {
         if matches!(track.kind, TrackKind::Video) {
-            for item in &track.items {
+            for item in track_items(track, clips).iter() {
                 if item.enabled {
                     paths.push(item.path.clone());
                 }
@@ -526,11 +549,10 @@ pub fn validate_edl(edl: &Edl) -> Result<()> {
         sorted_items.sort_by(|a, b| {
             a.timeline_start
                 .to_seconds()
-                .partial_cmp(&b.timeline_start.to_seconds())
-                .unwrap()
+                .total_cmp(&b.timeline_start.to_seconds())
         });
 
-        let mut prev_end: Option<Timestamp> = None;
+        let mut prev_end: Option<(Timestamp, u64)> = None;
         for item in sorted_items {
             if !item.enabled {
                 continue;
@@ -543,17 +565,15 @@ pub fn validate_edl(edl: &Edl) -> Result<()> {
                     track.name, item.id.0
                 )));
             }
-            if let Some(pe) = prev_end {
+            if let Some((pe, prev_id)) = prev_end {
                 if item.timeline_start.to_seconds() < pe.to_seconds() {
                     return Err(FrameForgeError::InvalidEdl(format!(
                         "track {}: overlapping items {} and {}",
-                        track.name,
-                        item.id.0,
-                        prev_end.unwrap().value
+                        track.name, prev_id, item.id.0
                     )));
                 }
             }
-            prev_end = Some(item_end);
+            prev_end = Some((item_end, item.id.0));
         }
     }
     Ok(())
@@ -565,16 +585,23 @@ pub fn ripple_edit(track: &mut Track, after_time: Timestamp, delta_seconds: f64)
         return;
     }
 
-    let delta = if delta_seconds >= 0.0 { 1 } else { -1 };
-    let abs_delta = delta_seconds.abs();
-
-    // Convert delta to timestamp in track's timebase
-    let tb = after_time.tb;
-    let delta_ticks = (abs_delta / tb.as_f64()).round() as i64 * delta;
-
     for item in &mut track.items {
         if item.timeline_start.to_seconds() >= after_time.to_seconds() {
-            item.timeline_start = Timestamp::new(item.timeline_start.value + delta_ticks, tb);
+            // Convert the delta into EACH item's own timebase: items may
+            // carry different timebases, and adding ticks computed in
+            // `after_time`'s timebase (or stamping that timebase onto the
+            // item) would shift them by the wrong amount.
+            let factor = item.timeline_start.tb.as_f64();
+            let delta_ticks = if factor == 0.0 || !factor.is_finite() || !delta_seconds.is_finite()
+            {
+                0
+            } else {
+                (delta_seconds / factor).round() as i64
+            };
+            item.timeline_start = Timestamp::new(
+                item.timeline_start.value + delta_ticks,
+                item.timeline_start.tb,
+            );
         }
     }
 
@@ -582,8 +609,7 @@ pub fn ripple_edit(track: &mut Track, after_time: Timestamp, delta_seconds: f64)
     track.items.sort_by(|a, b| {
         a.timeline_start
             .to_seconds()
-            .partial_cmp(&b.timeline_start.to_seconds())
-            .unwrap()
+            .total_cmp(&b.timeline_start.to_seconds())
     });
 }
 
@@ -608,8 +634,7 @@ pub fn insert_item_ripple(
     track.items.sort_by(|a, b| {
         a.timeline_start
             .to_seconds()
-            .partial_cmp(&b.timeline_start.to_seconds())
-            .unwrap()
+            .total_cmp(&b.timeline_start.to_seconds())
     });
 
     Ok(())
@@ -684,8 +709,7 @@ pub fn trim_item(
     track.items.sort_by(|a, b| {
         a.timeline_start
             .to_seconds()
-            .partial_cmp(&b.timeline_start.to_seconds())
-            .unwrap()
+            .total_cmp(&b.timeline_start.to_seconds())
     });
 
     Ok(())
