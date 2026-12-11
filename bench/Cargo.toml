@@ -2,11 +2,13 @@
 name = "frameforge-bench"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [[bin]]
 name = "frameforge-bench"
 path = "src/main.rs"
 
 [dependencies]
-criterion = "0.5"
+criterion = { workspace = true }
 frameforge-core-types = { path = "../crates/core-types" }
+frameforge-media-probe = { path = "../crates/media-probe" }
