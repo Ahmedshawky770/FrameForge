@@ -10,7 +10,7 @@ use frameforge_export_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{command, State};
 
@@ -227,10 +227,16 @@ pub async fn project_compatibility(clip_paths: Vec<String>) -> Result<Compatibil
     // compares the real video-stream parameters (codec/profile/resolution/fps/
     // timebase/pix_fmt/audio). Missing files or files without a video stream
     // surface as an error naming the offending path.
+    // Runs on the blocking thread pool so ffmpeg probing does not starve the
+    // async runtime (P1d).
     let paths: Vec<PathBuf> = clip_paths.into_iter().map(PathBuf::from).collect();
 
-    let report =
-        frameforge_edit_engine::analyze_compatibility_paths(&paths).map_err(|e| e.to_string())?;
+    let report = tokio::task::spawn_blocking(move || {
+        frameforge_edit_engine::analyze_compatibility_paths(&paths)
+    })
+    .await
+    .map_err(|e| format!("compatibility task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
 
     Ok(CompatibilityInfo {
         lossless_possible: report.lossless_possible,
@@ -297,36 +303,37 @@ pub async fn project_export(
         ));
     }
 
-    // 4. Plan the export (keyframe snapping + compatibility analysis).
-    let plan = plan_export(&edl).map_err(|e| e.to_string())?;
-    println!(
-        "Export plan: lossless={}, segments={}, clips={}",
-        plan.merge_plan.lossless,
-        plan.segments.len(),
-        edl.clips.len()
-    );
-
-    // 5. Reset progress, cancellation token and encoder report for a fresh run.
-    clear_last_encoder_report();
-    {
-        let mut s = export_state.lock().map_err(|e| e.to_string())?;
-        s.reset();
-    }
+    // 4-7. Run plan_export (blocking: probe + keyframe index) plus the ffmpeg
+    // pipeline on the blocking thread pool so probing never starves the async
+    // runtime (P1d). Reject concurrent exports via `begin_export` guard
+    // (P1e); the guard clears `in_flight` on drop.
+    let state_arc = Arc::clone(&*export_state);
+    let _guard = crate::ExportState::begin_export(&state_arc)?;
     let cancel_token = {
-        let s = export_state.lock().map_err(|e| e.to_string())?;
+        let s = state_arc.lock().map_err(|e| e.to_string())?;
         s.cancel.clone()
     };
-    let state_arc = Arc::clone(&*export_state);
-    let is_mp4 = matches!(
-        output_format_from_extension(&dest),
-        Some("mp4") | Some("mov")
-    );
-    let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
-    let use_smart = plan.merge_plan.copy_compatible;
 
-    // 6. Run the blocking ffmpeg pipeline on the blocking thread pool.
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        // Extract normalization targets from the EDL before moving clips.
+    let encoder_label = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        // 4. Plan the export (keyframe snapping + compatibility analysis).
+        let plan = plan_export(&edl).map_err(|e| e.to_string())?;
+        println!(
+            "Export plan: lossless={}, segments={}, clips={}",
+            plan.merge_plan.lossless,
+            plan.segments.len(),
+            edl.clips.len()
+        );
+
+        // 5. Reset progress and encoder report for a fresh run.
+        clear_last_encoder_report();
+        let is_mp4 = matches!(
+            output_format_from_extension(&dest),
+            Some("mp4") | Some("mov")
+        );
+        let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
+        let use_smart = plan.merge_plan.copy_compatible;
+
+        // 6. Run the blocking ffmpeg pipeline.
         let (
             target_width,
             target_height,
@@ -353,14 +360,12 @@ pub async fn project_export(
             }
         };
 
-        if plan.merge_plan.lossless {
+        let result = if plan.merge_plan.lossless {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
-            return executor
+            executor
                 .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string());
-        }
-
-        if is_mp4 && use_smart {
+                .map_err(|e| e.to_string())
+        } else if is_mp4 && use_smart {
             frameforge_export_engine::set_last_encoder_report(
                 frameforge_export_engine::EncoderReport {
                     requested: encoder_pref.clone(),
@@ -384,7 +389,7 @@ pub async fn project_export(
                 target_audio_rate,
                 target_audio_channels,
             );
-            return match executor.run(&plan, &progress, &cancel_token) {
+            match executor.run(&plan, &progress, &cancel_token) {
                 Ok(()) => Ok(()),
                 Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason)) => {
                     eprintln!(
@@ -408,10 +413,8 @@ pub async fn project_export(
                         .map_err(|e| e.to_string())
                 }
                 Err(e) => Err(e.to_string()),
-            };
-        }
-
-        if is_mp4 || is_mkv {
+            }
+        } else if is_mp4 || is_mkv {
             let mut executor =
                 SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
                     .with_normalization(
@@ -424,39 +427,40 @@ pub async fn project_export(
                         target_audio_channels,
                     )
                     .with_force_reencode(true);
-            return executor
+            executor
                 .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+        } else {
+            let mut executor =
+                ReencodeExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                    .with_normalization(
+                        target_width,
+                        target_height,
+                        target_fps_num,
+                        target_fps_den,
+                        None,
+                        target_audio_rate,
+                        target_audio_channels,
+                    );
+            executor
+                .run(&plan, &progress, &cancel_token)
+                .map_err(|e| e.to_string())
+        };
+
+        result?;
+
+        // 7. Record which encoder actually ran so the UI can show it.
+        match last_encoder_report() {
+            Some(report) => match report.fallback_reason {
+                Some(reason) => Ok(format!("{} ({reason})", report.encoder)),
+                None => Ok(report.encoder),
+            },
+            None => Ok("copy (lossless stream copy)".to_string()),
         }
-
-        let mut executor = ReencodeExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-            .with_normalization(
-                target_width,
-                target_height,
-                target_fps_num,
-                target_fps_den,
-                None,
-                target_audio_rate,
-                target_audio_channels,
-            );
-
-        executor
-            .run(&plan, &progress, &cancel_token)
-            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
-    // 7. Record which encoder actually ran so the UI can show it (hardware
-    // preferences can silently degrade to software).
-    let encoder_label = match last_encoder_report() {
-        Some(report) => match report.fallback_reason {
-            Some(reason) => format!("{} ({reason})", report.encoder),
-            None => report.encoder,
-        },
-        // The stream-copy executor never resolves an encoder.
-        None => "copy (lossless stream copy)".to_string(),
-    };
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -512,8 +516,6 @@ pub async fn project_export_with_sync(
             free_bytes, required_bytes
         ));
     }
-
-    let plan = plan_export(&edl).map_err(|e| e.to_string())?;
 
     // Sync ranges are authored on the source timeline of the file being
     // corrected; the engine maps them through the planned segments onto
@@ -602,18 +604,22 @@ pub async fn project_export_with_sync(
             .collect(),
     };
 
-    clear_last_encoder_report();
-    {
-        let mut s = export_state.lock().map_err(|e| e.to_string())?;
-        s.reset();
-    }
+    // Run plan_export (blocking: probe + keyframe index) plus the ffmpeg
+    // pipeline on the blocking thread pool (P1d). Reject concurrent exports
+    // via `begin_export` guard (P1e); the guard clears `in_flight` on drop.
+    let state_arc = Arc::clone(&*export_state);
+    let _guard = crate::ExportState::begin_export(&state_arc)?;
     let cancel_token = {
-        let s = export_state.lock().map_err(|e| e.to_string())?;
+        let s = state_arc.lock().map_err(|e| e.to_string())?;
         s.cancel.clone()
     };
-    let state_arc = Arc::clone(&*export_state);
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let encoder_label = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        // Plan the export (keyframe snapping + compatibility analysis).
+        let plan = plan_export(&edl).map_err(|e| e.to_string())?;
+
+        clear_last_encoder_report();
+
         let (
             target_width,
             target_height,
@@ -650,18 +656,20 @@ pub async fn project_export_with_sync(
                 .with_audio_sync(Some(sync_plan));
         executor
             .run(&plan, &progress, &cancel_token)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+
+        // Record which encoder actually ran.
+        match last_encoder_report() {
+            Some(report) => match report.fallback_reason {
+                Some(reason) => Ok(format!("{} ({reason})", report.encoder)),
+                None => Ok(report.encoder),
+            },
+            None => Ok("re-encode (audio sync)".to_string()),
+        }
     })
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
-    let encoder_label = match last_encoder_report() {
-        Some(report) => match report.fallback_reason {
-            Some(reason) => format!("{} ({reason})", report.encoder),
-            None => report.encoder,
-        },
-        None => "re-encode (audio sync)".to_string(),
-    };
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -772,9 +780,14 @@ pub async fn open_video_files_dialog() -> Result<Option<Vec<String>>, String> {
 /// Probe a media file and return its duration in seconds.
 #[command]
 pub async fn media_probe_duration(path: String) -> Result<Option<f64>, String> {
-    frameforge_media_probe::probe(Path::new(&path))
-        .map(|r| r.format.duration_sec)
-        .map_err(|e| e.to_string())
+    let path = PathBuf::from(&path);
+    tokio::task::spawn_blocking(move || {
+        frameforge_media_probe::probe(&path)
+            .map(|r| r.format.duration_sec)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("probe task failed: {e}"))?
 }
 
 /// Delete ranges from a single video: given the source path, the full duration,
@@ -1012,38 +1025,38 @@ pub async fn project_export_delete_ranges(
         ));
     }
 
-    let plan = plan_export(&edl).map_err(|e| e.to_string())?;
-
-    clear_last_encoder_report();
-    {
-        let mut s = export_state.lock().map_err(|e| e.to_string())?;
-        s.reset();
-    }
+    // Run plan_export (blocking: probe + keyframe index) plus the ffmpeg
+    // pipeline on the blocking thread pool (P1d). Reject concurrent exports
+    // via `begin_export` guard (P1e); the guard clears `in_flight` on drop.
+    let state_arc = Arc::clone(&*export_state);
+    let _guard = crate::ExportState::begin_export(&state_arc)?;
     let cancel_token = {
-        let s = export_state.lock().map_err(|e| e.to_string())?;
+        let s = state_arc.lock().map_err(|e| e.to_string())?;
         s.cancel.clone()
     };
-    let state_arc = Arc::clone(&*export_state);
-    let is_mp4_or_mov = matches!(
-        output_format_from_extension(&dest),
-        Some("mp4") | Some("mov")
-    );
-    let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let encoder_label = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let plan = plan_export(&edl).map_err(|e| e.to_string())?;
+
+        clear_last_encoder_report();
+        let is_mp4_or_mov = matches!(
+            output_format_from_extension(&dest),
+            Some("mp4") | Some("mov")
+        );
+        let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
+
         let clips = edl.clips.clone();
         let progress = move |p: f32| {
             if let Ok(mut s) = state_arc.lock() {
                 s.progress = p;
             }
         };
-        if encoder_pref == "copy" && plan.merge_plan.lossless {
+        let result = if encoder_pref == "copy" && plan.merge_plan.lossless {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
-            return executor
+            executor
                 .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string());
-        }
-        if is_mp4_or_mov || is_mkv {
+                .map_err(|e| e.to_string())
+        } else if is_mp4_or_mov || is_mkv {
             let mut executor = SmartRenderExecutor::new(
                 clips,
                 dest.clone(),
@@ -1051,30 +1064,33 @@ pub async fn project_export_delete_ranges(
                 quality_preset.clone(),
             )
             .with_force_reencode(encoder_pref != "copy");
-            return executor
+            executor
                 .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+        } else {
+            let mut executor = ReencodeExecutor::new(
+                clips,
+                dest.clone(),
+                encoder_pref.clone(),
+                quality_preset.clone(),
+            );
+            executor
+                .run(&plan, &progress, &cancel_token)
+                .map_err(|e| e.to_string())
+        };
+        result?;
+
+        match last_encoder_report() {
+            Some(report) => match report.fallback_reason {
+                Some(reason) => Ok(format!("{} ({reason})", report.encoder)),
+                None => Ok(report.encoder),
+            },
+            None => Ok("copy (lossless stream copy)".to_string()),
         }
-        let mut executor = ReencodeExecutor::new(
-            clips,
-            dest.clone(),
-            encoder_pref.clone(),
-            quality_preset.clone(),
-        );
-        executor
-            .run(&plan, &progress, &cancel_token)
-            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
-    let encoder_label = match last_encoder_report() {
-        Some(report) => match report.fallback_reason {
-            Some(reason) => format!("{} ({reason})", report.encoder),
-            None => report.encoder,
-        },
-        None => "copy (lossless stream copy)".to_string(),
-    };
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
