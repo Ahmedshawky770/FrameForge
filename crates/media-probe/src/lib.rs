@@ -29,6 +29,35 @@ fn keyframe_cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
     KEYFRAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Maximum number of cached keyframe indexes; the whole cache is cleared
+/// when a new entry would exceed this bound (simple, predictable eviction
+/// is preferable to retaining indexes for files that may never recur).
+const KEYFRAME_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Canonical cache key for `path` (symlinks / `.` / `..` collapsed), falling
+/// back to the raw path when canonicalization fails (e.g. file not yet
+/// created). This makes the same file reached via different spellings share
+/// one cache entry.
+fn cache_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Process-wide one-time ffmpeg initialization (init + log level). Calling
+/// `ffmpeg_next::init()` per probe/scan is wasteful and racy in principle;
+/// run it exactly once and replay the stored outcome afterwards.
+static FFMPEG_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+fn ensure_ffmpeg_init() -> Result<(), FrameForgeError> {
+    FFMPEG_INIT
+        .get_or_init(|| {
+            ffmpeg_next::init().map_err(|e| format!("ffmpeg init failed: {e}"))?;
+            ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+            Ok(())
+        })
+        .clone()
+        .map_err(FrameForgeError::Probe)
+}
+
 /// Drop all cached keyframe indexes. Useful after batch edits to source media.
 pub fn clear_keyframe_index_cache() {
     if let Ok(mut cache) = keyframe_cache().lock() {
@@ -197,38 +226,75 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
     // We check for null defensively. The dereference only reads simple integer fields
     // (width, height, format, sample_rate, channels) which are valid for the lifetime
     // of the Parameters object.
-    let (width, height, pix_fmt, sample_rate, channels) = unsafe {
+    let codec_id = codecpar.id();
+    let is_video = matches!(codecpar.medium(), ffmpeg_next::media::Type::Video);
+    let (width, height, pix_fmt, sample_rate, channels, profile) = unsafe {
         let params_ptr = codecpar.as_ptr();
         if params_ptr.is_null() {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         } else {
             let p = &*params_ptr;
-            let w = if p.width != 0 {
+            // Only strictly positive values are meaningful; a negative
+            // field must become `None`, never wrap via `as u32`.
+            let w = if p.width > 0 {
                 Some(p.width as u32)
             } else {
                 None
             };
-            let h = if p.height != 0 {
+            let h = if p.height > 0 {
                 Some(p.height as u32)
             } else {
                 None
             };
-            let fmt = if p.format >= 0 {
-                Some(format!("{:?}", p.format))
+            // Pixel format (video only; for audio `format` is a sample
+            // format). Representation is the canonical ffmpeg descriptor
+            // name (e.g. "yuv420p"), matching what export-engine's
+            // `parse_pixel_format` resolves; fall back to the enum-variant
+            // debug name lowercased, exactly as export-engine constructs it
+            // (`format!("{:?}", pixel).to_lowercase()`).
+            let fmt = if is_video && p.format >= 0 {
+                // SAFETY: mirrors ffmpeg-next's own `frame::Video::format()`,
+                // which transmutes the raw `format` c_int from ffmpeg; video
+                // parameters produced by libavformat carry a valid
+                // AVPixelFormat or AV_PIX_FMT_NONE (-1, handled above).
+                let pixel = ffmpeg_next::format::Pixel::from(std::mem::transmute::<
+                    i32,
+                    ffmpeg_next::ffi::AVPixelFormat,
+                >(p.format));
+                if pixel == ffmpeg_next::format::Pixel::None {
+                    None
+                } else {
+                    Some(
+                        pixel
+                            .descriptor()
+                            .map(|d| d.name().to_string())
+                            .unwrap_or_else(|| format!("{:?}", pixel).to_lowercase()),
+                    )
+                }
             } else {
                 None
             };
-            let sr = if p.sample_rate != 0 {
+            let sr = if p.sample_rate > 0 {
                 Some(p.sample_rate as u32)
             } else {
                 None
             };
-            let ch = if p.channels != 0 {
+            let ch = if p.channels > 0 {
                 Some(p.channels as u32)
             } else {
                 None
             };
-            (w, h, fmt, sr, ch)
+            // Real codec profile: `Parameters` has no profile getter, but
+            // the raw `profile` field plus `codec::Profile::from((id, raw))`
+            // is ffmpeg-next's own conversion (as used by opened decoders).
+            let profile_obj = ffmpeg_next::codec::Profile::from((codec_id, p.profile));
+            let profile = match profile_obj {
+                ffmpeg_next::codec::Profile::Unknown | ffmpeg_next::codec::Profile::Reserved => {
+                    None
+                }
+                _ => Some(format!("{:?}", profile_obj)),
+            };
+            (w, h, fmt, sr, ch, profile)
         }
     };
 
@@ -239,12 +305,12 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
         codec_type: format!("{:?}", codecpar.medium()),
         width,
         height,
-        fps_num: if fps.numerator() != 0 {
+        fps_num: if fps.numerator() > 0 {
             Some(fps.numerator() as u32)
         } else {
             None
         },
-        fps_den: if fps.denominator() != 0 {
+        fps_den: if fps.denominator() > 0 {
             Some(fps.denominator() as u32)
         } else {
             None
@@ -254,7 +320,7 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
         pix_fmt,
         sample_rate,
         channels,
-        profile: None,
+        profile,
         start_time,
         extradata: unsafe {
             let ptr = codecpar.as_ptr();
@@ -272,8 +338,7 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
 
 /// Probe a media file and return stream + format info.
 pub fn probe(path: &Path) -> Result<ProbeResult, FrameForgeError> {
-    ffmpeg_next::init().map_err(|e| FrameForgeError::Probe(format!("ffmpeg init failed: {e}")))?;
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+    ensure_ffmpeg_init()?;
 
     let ictx = ffmpeg_next::format::input(path)
         .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
@@ -302,10 +367,10 @@ pub fn probe(path: &Path) -> Result<ProbeResult, FrameForgeError> {
             None
         } else {
             let br = (*p).bit_rate;
-            if br == 0 {
-                None
-            } else {
+            if br > 0 {
                 Some(br as u64)
+            } else {
+                None
             }
         }
     };
@@ -368,7 +433,12 @@ pub fn build_keyframe_index_until(
 fn cache_get(path: &Path, max_seconds: Option<f64>) -> Option<Arc<KeyframeIndex>> {
     let (len, mtime_nanos) = file_fingerprint(path)?;
     let cache = keyframe_cache().lock().ok()?;
-    let entry = cache.get(path)?;
+    let key = cache_key(path);
+    // Fall back to the raw path key so entries inserted by callers/tests
+    // with an uncanonicalized path still hit.
+    let entry = cache
+        .get(&key)
+        .or_else(|| if key != path { cache.get(path) } else { None })?;
     let covers = match (entry.limit, max_seconds) {
         (None, _) => true,
         (Some(have), Some(want)) => have >= want,
@@ -394,19 +464,29 @@ pub fn build_keyframe_index_cached(
         return Ok(index);
     }
 
+    // Fingerprint BEFORE the scan and verify it is unchanged afterwards:
+    // a file replaced mid-scan must not be cached under a fingerprint that
+    // mixes the old and new versions.
+    let fingerprint_before = file_fingerprint(path);
     let index = Arc::new(scan_keyframes(path, max_seconds)?);
 
-    if let Some((len, mtime_nanos)) = file_fingerprint(path) {
-        if let Ok(mut cache) = keyframe_cache().lock() {
-            cache.insert(
-                path.to_path_buf(),
-                CacheEntry {
-                    len,
-                    mtime_nanos,
-                    limit: max_seconds,
-                    index: Arc::clone(&index),
-                },
-            );
+    if let Some(fingerprint) = fingerprint_before {
+        if file_fingerprint(path) == Some(fingerprint) {
+            if let Ok(mut cache) = keyframe_cache().lock() {
+                let (len, mtime_nanos) = fingerprint;
+                if cache.len() >= KEYFRAME_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key(path),
+                    CacheEntry {
+                        len,
+                        mtime_nanos,
+                        limit: max_seconds,
+                        index: Arc::clone(&index),
+                    },
+                );
+            }
         }
     }
 
@@ -418,8 +498,7 @@ pub fn build_keyframe_index_cached(
 /// When `limit` is set the scan stops after the first keyframe at/after the
 /// limit, which keeps enough entries for both start- and end-snapping.
 fn scan_keyframes(path: &Path, limit: Option<f64>) -> Result<KeyframeIndex, FrameForgeError> {
-    ffmpeg_next::init().map_err(|e| FrameForgeError::Probe(format!("ffmpeg init failed: {e}")))?;
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+    ensure_ffmpeg_init()?;
 
     let mut ictx = ffmpeg_next::format::input(path)
         .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
@@ -465,12 +544,7 @@ fn scan_keyframes(path: &Path, limit: Option<f64>) -> Result<KeyframeIndex, Fram
 
     // Binary search (latest/first) assumes ascending pts. Packets are in decode
     // order, so sort and drop duplicate timestamps defensively.
-    entries.sort_by(|a, b| {
-        a.pts
-            .to_seconds()
-            .partial_cmp(&b.pts.to_seconds())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    entries.sort_by(|a, b| a.pts.to_seconds().total_cmp(&b.pts.to_seconds()));
     entries.dedup_by(|a, b| (a.pts.to_seconds() - b.pts.to_seconds()).abs() < 1e-9);
 
     Ok(KeyframeIndex { entries })
@@ -486,14 +560,31 @@ mod tests {
         assert!(idx.entries.is_empty());
     }
 
+    /// Real-file path for the ignored tests: `FRAMEFORGE_TEST_MEDIA` may
+    /// point at the media file itself or at a directory containing
+    /// `test-video.mp4`; fallback is the historical `test-media/` default.
+    fn ignored_test_media_path() -> PathBuf {
+        match std::env::var_os("FRAMEFORGE_TEST_MEDIA") {
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                if path.is_dir() {
+                    path.join("test-video.mp4")
+                } else {
+                    path
+                }
+            }
+            _ => PathBuf::from("test-media/test-video.mp4"),
+        }
+    }
+
     #[test]
-    #[ignore = "requires test-media/test-video.mp4; run manually with --test media-probe -- --ignored"]
+    #[ignore = "requires a real media file (FRAMEFORGE_TEST_MEDIA env var: file or directory containing test-video.mp4; fallback test-media/test-video.mp4); run manually with --ignored"]
     fn probe_real_file() {
-        let path = Path::new("test-media/test-video.mp4");
+        let path = ignored_test_media_path();
         if !path.exists() {
             return;
         }
-        let result = probe(path).expect("probe should succeed on real file");
+        let result = probe(&path).expect("probe should succeed on real file");
         assert!(
             !result.streams.is_empty(),
             "should have at least one stream"
@@ -506,13 +597,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires test-media/test-video.mp4; run manually with --test media-probe -- --ignored"]
+    #[ignore = "requires a real media file (FRAMEFORGE_TEST_MEDIA env var: file or directory containing test-video.mp4; fallback test-media/test-video.mp4); run manually with --ignored"]
     fn build_keyframe_index_real_file() {
-        let path = Path::new("test-media/test-video.mp4");
+        let path = ignored_test_media_path();
         if !path.exists() {
             return;
         }
-        let idx = build_keyframe_index(path).expect("index build should succeed");
+        let idx = build_keyframe_index(&path).expect("index build should succeed");
         // Keyframe index may be empty for some files; just ensure it doesn't crash.
         let _ = idx.entries.len();
     }

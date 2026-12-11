@@ -1,7 +1,7 @@
 //! Core types for FrameForge. Pure Rust — no C dependencies.
 
 use num_rational::Ratio;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 pub use std::path::PathBuf;
 use thiserror::Error;
@@ -10,15 +10,28 @@ use thiserror::Error;
 pub type Rational = Ratio<i64>;
 
 /// A rational timebase: timestamp.value / timebase = seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Construct with [`Timebase::new`], which sanitizes invalid ratios. Direct
+/// struct literals bypass that check, so consumers that divide by
+/// [`Timebase::as_f64`] must still guard against a zero factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Timebase {
     pub num: i64,
     pub den: i64,
 }
 
 impl Timebase {
+    /// Create a timebase, sanitizing invalid ratios to the default `1/1000`.
+    ///
+    /// A timebase must be a positive rational; `num <= 0` or `den <= 0`
+    /// (including `den == 0`, which would otherwise divide by zero) is
+    /// replaced by the default rather than stored as-is.
     pub const fn new(num: i64, den: i64) -> Self {
-        Self { num, den }
+        if num <= 0 || den <= 0 {
+            Self { num: 1, den: 1000 }
+        } else {
+            Self { num, den }
+        }
     }
     pub fn as_f64(self) -> f64 {
         if self.den == 0 {
@@ -32,6 +45,25 @@ impl Timebase {
 impl Default for Timebase {
     fn default() -> Self {
         Self { num: 1, den: 1000 }
+    }
+}
+
+// Manual Deserialize so deserialized timebases go through the same
+// sanitization as `Timebase::new`: a stored `den <= 0` / `num <= 0` becomes
+// the default instead of poisoning later divisions. Valid serialized values
+// round-trip unchanged.
+impl<'de> Deserialize<'de> for Timebase {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper {
+            num: i64,
+            den: i64,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        Ok(Self::new(helper.num, helper.den))
     }
 }
 
@@ -59,13 +91,28 @@ impl Timestamp {
     }
 
     /// Convert seconds to a Timestamp in the given timebase (rounded).
+    ///
+    /// Non-finite `seconds` map to value 0, and `tb` is sanitized via
+    /// [`Timebase::new`] so a zero/invalid timebase (e.g. from a direct
+    /// struct literal) can never cause a division by zero. The sanitized
+    /// timebase is stored, keeping `to_seconds` consistent.
     pub fn from_seconds(seconds: f64, tb: Timebase) -> Self {
-        let value = (seconds / tb.as_f64()).round() as i64;
+        let tb = Timebase::new(tb.num, tb.den);
+        let factor = tb.as_f64();
+        if !seconds.is_finite() || factor == 0.0 || !factor.is_finite() {
+            return Self { value: 0, tb };
+        }
+        let value = (seconds / factor).round() as i64;
         Self { value, tb }
     }
 
     pub fn seconds_in_tb(self, tb: Timebase) -> f64 {
-        self.to_seconds() / tb.as_f64()
+        let factor = tb.as_f64();
+        if factor == 0.0 || !factor.is_finite() {
+            0.0
+        } else {
+            self.to_seconds() / factor
+        }
     }
 }
 
@@ -75,11 +122,44 @@ impl fmt::Display for Timestamp {
     }
 }
 
-/// A half-open range [start, end).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A half-open range [start, end) with `start < end`.
+///
+/// Ordering is enforced by `Deserialize` (see below); `TimeRange::new` and
+/// direct struct literals cannot be checked at compile time, so callers
+/// building ranges programmatically should still pass a valid range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct TimeRange {
     pub start: Timestamp,
     pub end: Timestamp,
+}
+
+// Manual Deserialize: reject ranges whose end is not after the start (in
+// seconds, across timebases). Valid serialized data (start < end) is
+// unaffected; only previously-unchecked invalid ranges are now rejected
+// instead of silently propagating negative/zero durations.
+impl<'de> Deserialize<'de> for TimeRange {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper {
+            start: Timestamp,
+            end: Timestamp,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        let start_secs = helper.start.to_seconds();
+        let end_secs = helper.end.to_seconds();
+        if !start_secs.is_finite() || !end_secs.is_finite() || end_secs <= start_secs {
+            return Err(serde::de::Error::custom(
+                "TimeRange end must be after start",
+            ));
+        }
+        Ok(Self {
+            start: helper.start,
+            end: helper.end,
+        })
+    }
 }
 
 impl TimeRange {
@@ -110,7 +190,11 @@ pub struct ItemId(pub u64);
 
 impl ItemId {
     pub fn new() -> Self {
-        Self(uuid::Uuid::new_v4().as_u64_pair().0)
+        // Fold both halves of the UUID into the stored u64 (the persisted
+        // format is unchanged; only newly generated IDs mix both halves
+        // instead of discarding the low half).
+        let (hi, lo) = uuid::Uuid::new_v4().as_u64_pair();
+        Self(hi.wrapping_add(lo.rotate_left(32)))
     }
 }
 
@@ -254,8 +338,7 @@ impl Track {
         items.sort_by(|a, b| {
             a.timeline_start
                 .to_seconds()
-                .partial_cmp(&b.timeline_start.to_seconds())
-                .unwrap()
+                .total_cmp(&b.timeline_start.to_seconds())
         });
         items
     }

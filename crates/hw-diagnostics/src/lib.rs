@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Hard cap for each external probe subprocess (`vainfo`, `nvidia-smi`).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
@@ -28,16 +32,16 @@ impl Default for Diagnostics {
 pub fn probe_hw() -> Diagnostics {
     let mut reasons: Vec<String> = Vec::new();
 
-    if let Some(diag) = try_vaapi() {
-        return diag;
-    } else {
-        reasons.push("VAAPI: not available or no supported codecs".into());
+    match try_vaapi() {
+        Ok(Some(diag)) => return diag,
+        Ok(None) => reasons.push("VAAPI: not available or no supported codecs".into()),
+        Err(reason) => reasons.push(reason),
     }
 
-    if let Some(diag) = try_nvenc() {
-        return diag;
-    } else {
-        reasons.push("NVENC/NVDEC: not available".into());
+    match try_nvenc() {
+        Ok(Some(diag)) => return diag,
+        Ok(None) => reasons.push("NVENC/NVDEC: not available".into()),
+        Err(reason) => reasons.push(reason),
     }
 
     Diagnostics {
@@ -49,18 +53,57 @@ pub fn probe_hw() -> Diagnostics {
     }
 }
 
-fn try_vaapi() -> Option<Diagnostics> {
+/// Run a probe subprocess with a hard timeout (M14): poll `try_wait`
+/// every 50ms and kill the child on expiry instead of waiting forever
+/// (a hung driver tool must not hang startup/diagnostics).
+/// `Err(reason)` covers spawn failure and timeout; callers record the
+/// reason in `Diagnostics::hw_rejected_reason`.
+fn run_with_timeout(program: &str, args: &[&str]) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: failed to start: {e}"))?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("{program}: failed to collect output: {e}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program}: timed out after {}s (killed)",
+                        PROBE_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("{program}: failed while waiting: {e}"));
+            }
+        }
+    }
+}
+
+fn try_vaapi() -> Result<Option<Diagnostics>, String> {
     try_vaapi_vainfo()
 }
 
-fn try_nvenc() -> Option<Diagnostics> {
+fn try_nvenc() -> Result<Option<Diagnostics>, String> {
     try_nvenc_nvidia_smi()
 }
 
-fn try_vaapi_vainfo() -> Option<Diagnostics> {
-    let output = Command::new("vainfo").output().ok()?;
+fn try_vaapi_vainfo() -> Result<Option<Diagnostics>, String> {
+    let output = run_with_timeout("vainfo", &[])?;
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -96,7 +139,7 @@ fn try_vaapi_vainfo() -> Option<Diagnostics> {
     }
 
     if decode_codecs.is_empty() && encode_codecs.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let render_nodes = find_render_nodes();
@@ -117,35 +160,31 @@ fn try_vaapi_vainfo() -> Option<Diagnostics> {
         format!("vaapi:{}", encode_codecs.join(","))
     };
 
-    Some(Diagnostics {
+    Ok(Some(Diagnostics {
         decoder,
         encoder,
         interop: interop.into(),
         copy_back: true,
         hw_rejected_reason: None,
-    })
+    }))
 }
 
-fn try_nvenc_nvidia_smi() -> Option<Diagnostics> {
-    let output = Command::new("nvidia-smi")
-        .arg("--query-gpu=name")
-        .arg("--format=csv,noheader")
-        .output()
-        .ok()?;
+fn try_nvenc_nvidia_smi() -> Result<Option<Diagnostics>, String> {
+    let output = run_with_timeout("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"])?;
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     if stdout.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(Diagnostics {
+    Ok(Some(Diagnostics {
         decoder: "nvdec".into(),
         encoder: "nvenc".into(),
         interop: "cuda".into(),
         copy_back: true,
         hw_rejected_reason: None,
-    })
+    }))
 }
 
 fn find_render_nodes() -> Vec<PathBuf> {
@@ -172,6 +211,13 @@ mod tests {
         let d = Diagnostics::default();
         assert_eq!(d.decoder, "none");
         assert!(d.hw_rejected_reason.is_some());
+    }
+
+    #[test]
+    fn run_with_timeout_missing_program_errs() {
+        let err = run_with_timeout("frameforge-no-such-probe-program", &[])
+            .expect_err("missing program must error, not hang");
+        assert!(err.contains("frameforge-no-such-probe-program"), "{err}");
     }
 
     #[test]

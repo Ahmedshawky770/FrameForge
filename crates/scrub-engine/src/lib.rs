@@ -11,10 +11,10 @@
 //! remains the playback path; scrub-engine provides the seek targets that
 //! mpv-adapter executes for playback scrubbing.
 
+#![allow(clippy::never_loop, unreachable_code)]
+
 use ffmpeg_next::{codec, decoder, media, threading, util::error::Error as FfmpegError};
 use frameforge_core_types::{FrameForgeError, Result, Timebase, Timestamp};
-#[allow(clippy::single_component_path_imports)]
-use libc;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -44,6 +44,11 @@ impl CancelToken {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
+    /// Clear a previous cancellation (H5: a cancelled token must not poison
+    /// every later seek of the reused session).
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
@@ -59,14 +64,23 @@ pub struct ScrubResult {
 
 /// Latest-wins scrub session.
 pub struct ScrubSession {
-    pub token: CancelToken,
+    // H5: token is private; external code cancels via `cancel()` and
+    // `open_file` resets it, so a stale cancellation can never leak in
+    // through a retained clone.
+    token: CancelToken,
     ictx: Option<ffmpeg_next::format::context::Input>,
     decoder: Option<decoder::Video>,
     video_stream_idx: Option<usize>,
     time_base: Option<ffmpeg_next::Rational>,
-    pub current_path: Option<std::path::PathBuf>,
+    current_path: Option<std::path::PathBuf>,
     /// Current frame PTS (in stream time base) for next/prev frame navigation.
-    pub current_pts: Option<i64>,
+    current_pts: Option<i64>,
+    /// Declared frame rate (r_frame_rate preferred, then avg_frame_rate,
+    /// then the decoder's), used to derive the prev-frame step (M6).
+    frame_rate: Option<ffmpeg_next::Rational>,
+    /// Last observed inter-frame PTS delta (stream time base), used as the
+    /// prev-frame step fallback when no declared rate exists (M6).
+    last_frame_step_tb: Option<i64>,
     sws_cache: SwsCache,
 }
 
@@ -93,13 +107,59 @@ impl ScrubSession {
             time_base: None,
             current_path: None,
             current_pts: None,
+            frame_rate: None,
+            last_frame_step_tb: None,
             sws_cache: SwsCache::new(),
         }
+    }
+
+    /// Cancel any in-flight decode (latest-wins: a newer seek supersedes it).
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+
+    /// Path of the currently open file, if any.
+    pub fn current_path(&self) -> Option<&Path> {
+        self.current_path.as_deref()
+    }
+
+    /// PTS (stream time base) of the last delivered frame, if any.
+    pub fn current_pts(&self) -> Option<i64> {
+        self.current_pts
+    }
+
+    /// One frame's duration in stream time-base units (M6).
+    ///
+    /// Prefer the stream's declared rate; fall back to the last observed
+    /// inter-frame PTS delta (packet/frame differencing). If neither is
+    /// known, return 1 unit: the prev-frame seek then lands at-or-before
+    /// the preceding keyframe anyway and the forward scan still selects
+    /// the true predecessor, so the fallback only costs scan length.
+    fn frame_step_tb(&self, time_base: ffmpeg_next::Rational) -> i64 {
+        if time_base.0 > 0 && time_base.1 > 0 {
+            if let Some(rate) = self.frame_rate.filter(|r| r.0 > 0 && r.1 > 0) {
+                let interval_seconds = rate.1 as f64 / rate.0 as f64;
+                let tb_seconds = time_base.0 as f64 / time_base.1 as f64;
+                if tb_seconds > 0.0 {
+                    let step = (interval_seconds / tb_seconds).round() as i64;
+                    if step >= 1 {
+                        return step;
+                    }
+                }
+            }
+        }
+        self.last_frame_step_tb.filter(|d| *d > 0).unwrap_or(1)
     }
 
     /// Open a file and initialize the decoder. If the same file is already open,
     /// this does nothing. If a different file is open, it closes the old one first.
     pub fn open_file(&mut self, path: &Path) -> Result<()> {
+        // H5: every (re)open starts uncanceled — otherwise the first cancel
+        // would poison all later seeks of this reused session. Done before
+        // the same-path early return so seek_to_file on the open file also
+        // clears a stale cancellation.
+        self.token.reset();
+
         // If already open with the same path, do nothing.
         if let Some(ref current) = self.current_path {
             if current == path {
@@ -118,16 +178,31 @@ impl ScrubSession {
             .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
 
         // Collect stream info we need before seeking (Stream borrows ictx).
-        let (video_stream_idx, time_base, codecpar) = {
+        let (video_stream_idx, time_base, codecpar, declared_rate) = {
             let mut idx: Option<u32> = None;
             let mut tb: Option<ffmpeg_next::Rational> = None;
             let mut par: Option<ffmpeg_next::codec::Parameters> = None;
+            let mut rate: Option<ffmpeg_next::Rational> = None;
 
             for stream in ictx.streams() {
                 if stream.parameters().medium() == media::Type::Video {
                     idx = Some(stream.index() as u32);
                     tb = Some(stream.time_base());
                     par = Some(stream.parameters().clone());
+                    // M6: r_frame_rate (`rate()`) is the canonical declared
+                    // rate; avg_frame_rate can lie on TS/VFR streams.
+                    let valid = |r: ffmpeg_next::Rational| r.0 > 0 && r.1 > 0;
+                    let declared = stream.rate();
+                    rate = if valid(declared) {
+                        Some(declared)
+                    } else {
+                        let avg = stream.avg_frame_rate();
+                        if valid(avg) {
+                            Some(avg)
+                        } else {
+                            None
+                        }
+                    };
                     break;
                 }
             }
@@ -136,7 +211,7 @@ impl ScrubSession {
             let tb = tb.ok_or_else(|| FrameForgeError::Probe("no video time base".into()))?;
             let par =
                 par.ok_or_else(|| FrameForgeError::Probe("no video codec parameters".into()))?;
-            (idx, tb, par)
+            (idx, tb, par, rate)
         };
 
         // Find the decoder for the video stream.
@@ -157,12 +232,18 @@ impl ScrubSession {
             FrameForgeError::Probe(format!("decoder open failed (codec={:?}): {e}", codec_id))
         })?;
 
+        // Decoder-reported rate is the last resort for the M6 step estimate.
+        let frame_rate =
+            declared_rate.or_else(|| decoder.frame_rate().filter(|r| r.0 > 0 && r.1 > 0));
+
         self.ictx = Some(ictx);
         self.decoder = Some(decoder);
         self.video_stream_idx = Some(video_stream_idx as usize);
         self.time_base = Some(time_base);
         self.current_path = Some(path.to_path_buf());
         self.current_pts = None;
+        self.frame_rate = frame_rate;
+        self.last_frame_step_tb = None;
 
         Ok(())
     }
@@ -178,6 +259,7 @@ impl ScrubSession {
             time_base,
             sws_cache,
             current_pts,
+            last_frame_step_tb,
             ..
         } = self;
 
@@ -207,12 +289,26 @@ impl ScrubSession {
         // Flush decoder buffers after seek (proper API, not EOF-inducing empty packet).
         decoder.flush();
 
-        // Decode forward, discarding frames before target.
+        // Decode forward, discarding frames before target (H6/M6).
+        // State machine: hold at most one pending packet; on send EAGAIN
+        // drain available frames first, then retry the same packet. After
+        // the packet iterator is exhausted, send_eof() flushes the decoder
+        // and draining continues until receive reports Eof, so buffered
+        // tail frames are not lost.
+        let tb_seconds = time_base.0 as f64 / time_base.1 as f64;
         let mut frame = ffmpeg_next::util::frame::Video::empty();
+        let mut found: Option<DecodedFrame> = None;
+        let mut fallback_pts: Option<i64> = None;
+        let mut last_pts: Option<i64> = None;
+        let mut pending: Option<ffmpeg_next::Packet> = None;
+        let mut exhausted = false;
+        let mut eof_sent = false;
+        let mut iter = ictx.packets();
 
-        let mut found = None;
-        let mut _dbg_total = 0usize;
-        for (_stream, pkt) in ictx.packets() {
+        'outer: loop {
+            if found.is_some() {
+                break;
+            }
             if token.is_cancelled() {
                 return Ok(ScrubResult {
                     target,
@@ -220,13 +316,39 @@ impl ScrubSession {
                     cancelled: true,
                 });
             }
-            if pkt.stream() != video_stream_idx {
-                continue;
+
+            if pending.is_none() && !exhausted {
+                match iter.next() {
+                    Some((_stream, pkt)) => {
+                        if pkt.stream() != video_stream_idx {
+                            continue 'outer;
+                        }
+                        fallback_pts = pkt.pts();
+                        pending = Some(pkt);
+                    }
+                    None => exhausted = true,
+                }
             }
 
-            // Send packet to decoder.
-            decoder.send_packet(&pkt).ok();
+            if let Some(pkt) = pending.as_ref() {
+                match decoder.send_packet(pkt) {
+                    Ok(()) => pending = None,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {
+                        // Decoder output full: drain below, then retry.
+                    }
+                    Err(e) => {
+                        return Err(FrameForgeError::Probe(format!("send_packet failed: {e}")))
+                    }
+                }
+            } else if exhausted && !eof_sent {
+                match decoder.send_eof() {
+                    Ok(()) => eof_sent = true,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
+                    Err(e) => return Err(FrameForgeError::Probe(format!("send_eof failed: {e}"))),
+                }
+            }
 
+            #[allow(clippy::never_loop)]
             loop {
                 if token.is_cancelled() {
                     return Ok(ScrubResult {
@@ -235,13 +357,12 @@ impl ScrubSession {
                         cancelled: true,
                     });
                 }
-                match decoder.receive_frame(&mut frame) {
-                    Ok(_) => {
-                        let frame_pts = frame.pts().unwrap_or(0);
-                        let tb_seconds = time_base.0 as f64 / time_base.1 as f64;
+                match receive_one(decoder, &mut frame, fallback_pts)? {
+                    RecvOutcome::Frame(frame_pts) => {
+                        note_frame_delta(last_frame_step_tb, &mut last_pts, frame_pts);
                         let frame_seconds = frame_pts as f64 * tb_seconds;
                         if frame_seconds >= target_seconds - 1e-6 {
-                            // Found the target frame (or the first frame at/after target).
+                            // Found the target frame (or first at/after target).
                             let out_w = frame.width();
                             let out_h = frame.height();
                             let data = video_frame_to_rgba(&frame, sws_cache, out_w, out_h)?;
@@ -255,16 +376,16 @@ impl ScrubSession {
                                 height: frame.height(),
                                 data,
                             });
-                            break;
+                            break 'outer;
                         }
-                        // Discard frame before target; continue decoding.
+                        // Discard frame before target; keep draining.
                     }
-                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => break,
-                    Err(_) => break,
+                    RecvOutcome::Again => break,
+                    RecvOutcome::Eof => break 'outer,
                 }
-            }
-            if found.is_some() {
-                break;
+                if eof_sent {
+                    break 'outer;
+                }
             }
         }
 
@@ -295,6 +416,8 @@ impl ScrubSession {
         self.time_base = None;
         self.current_path = None;
         self.current_pts = None;
+        self.frame_rate = None;
+        self.last_frame_step_tb = None;
     }
 
     /// Get the next frame from the current decode position.
@@ -319,26 +442,21 @@ impl ScrubSession {
             .time_base
             .ok_or_else(|| FrameForgeError::Seek("no time base; call open_file first".into()))?;
 
-        let _tb_seconds = time_base.0 as f64 / time_base.1 as f64;
         let mut frame = ffmpeg_next::util::frame::Video::empty();
+        let mut last_pts: Option<i64> = self.current_pts;
+        let fallback_pts: Option<i64> = None;
 
-        // Continue decoding from current position.
-        for (_stream, pkt) in ictx.packets() {
+        // A previous call may have left frames buffered in the decoder
+        // (it returns after the first frame). Drain those first so none
+        // are lost when the packet iterator is already at EOF (M6).
+        #[allow(clippy::never_loop)]
+        loop {
             if self.token.is_cancelled() {
                 return Ok(None);
             }
-            if pkt.stream() != video_stream_idx {
-                continue;
-            }
-
-            decoder.send_packet(&pkt).ok();
-
-            if self.token.is_cancelled() {
-                return Ok(None);
-            }
-            match decoder.receive_frame(&mut frame) {
-                Ok(_) => {
-                    let frame_pts = frame.pts().unwrap_or(0);
+            match receive_one(decoder, &mut frame, fallback_pts)? {
+                RecvOutcome::Frame(frame_pts) => {
+                    note_frame_delta(&mut self.last_frame_step_tb, &mut last_pts, frame_pts);
                     let out_w = frame.width();
                     let out_h = frame.height();
                     let data = video_frame_to_rgba(&frame, &mut self.sws_cache, out_w, out_h)?;
@@ -351,8 +469,78 @@ impl ScrubSession {
                         data,
                     }));
                 }
-                Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
-                Err(_) => {}
+                RecvOutcome::Again => break,
+                RecvOutcome::Eof => return Ok(None),
+            }
+        }
+
+        // Continue decoding from current position, draining every frame
+        // the decoder yields per packet (not one receive per packet) and
+        // flushing with send_eof at the end (H6/M6).
+        let mut fallback_pts: Option<i64> = None;
+        let mut pending: Option<ffmpeg_next::Packet> = None;
+        let mut exhausted = false;
+        let mut eof_sent = false;
+        let mut iter = ictx.packets();
+
+        'outer: loop {
+            if self.token.is_cancelled() {
+                return Ok(None);
+            }
+            if pending.is_none() && !exhausted {
+                match iter.next() {
+                    Some((_stream, pkt)) => {
+                        if pkt.stream() != video_stream_idx {
+                            continue 'outer;
+                        }
+                        fallback_pts = pkt.pts();
+                        pending = Some(pkt);
+                    }
+                    None => exhausted = true,
+                }
+            }
+
+            if let Some(pkt) = pending.as_ref() {
+                match decoder.send_packet(pkt) {
+                    Ok(()) => pending = None,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
+                    Err(e) => {
+                        return Err(FrameForgeError::Probe(format!("send_packet failed: {e}")))
+                    }
+                }
+            } else if exhausted && !eof_sent {
+                match decoder.send_eof() {
+                    Ok(()) => eof_sent = true,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
+                    Err(e) => return Err(FrameForgeError::Probe(format!("send_eof failed: {e}"))),
+                }
+            }
+
+            loop {
+                if self.token.is_cancelled() {
+                    return Ok(None);
+                }
+                match receive_one(decoder, &mut frame, fallback_pts)? {
+                    RecvOutcome::Frame(frame_pts) => {
+                        note_frame_delta(&mut self.last_frame_step_tb, &mut last_pts, frame_pts);
+                        let out_w = frame.width();
+                        let out_h = frame.height();
+                        let data = video_frame_to_rgba(&frame, &mut self.sws_cache, out_w, out_h)?;
+                        let frame_tb = Timebase::new(time_base.0 as i64, time_base.1 as i64);
+                        self.current_pts = Some(frame_pts);
+                        return Ok(Some(DecodedFrame {
+                            pts: Timestamp::new(frame_pts, frame_tb),
+                            width: frame.width(),
+                            height: frame.height(),
+                            data,
+                        }));
+                    }
+                    RecvOutcome::Again => break,
+                    RecvOutcome::Eof => break 'outer,
+                }
+                if eof_sent {
+                    break 'outer;
+                }
             }
         }
 
@@ -371,6 +559,14 @@ impl ScrubSession {
             FrameForgeError::Seek("no current frame position; call seek first".into())
         })?;
 
+        // M6: derive the step BEFORE taking &mut field borrows (the helper
+        // takes &self). Declared rate first, then last observed inter-frame
+        // delta; see `frame_step_tb`.
+        let time_base_for_step = self
+            .time_base
+            .ok_or_else(|| FrameForgeError::Seek("no time base; call open_file first".into()))?;
+        let frame_duration_tb = self.frame_step_tb(time_base_for_step);
+
         let ictx = self
             .ictx
             .as_mut()
@@ -388,10 +584,7 @@ impl ScrubSession {
 
         let tb_seconds = time_base.0 as f64 / time_base.1 as f64;
 
-        // Estimate one frame duration in stream time base units.
-        // Use a small epsilon (1/frame_rate approx) or 1 unit if unknown.
-        // We'll seek to slightly before current_pts to land on the previous keyframe.
-        let frame_duration_tb = (1.0 / 30.0 / tb_seconds).max(1.0) as i64; // ~30fps fallback
+        // Seek to slightly before current_pts to land on the previous keyframe.
         let target_pts = current_pts.saturating_sub(frame_duration_tb);
 
         // Convert stream time-base units to microseconds for seek (AV_TIME_BASE).
@@ -404,70 +597,143 @@ impl ScrubSession {
         // Flush decoder buffers after seek.
         decoder.flush();
 
-        // Decode forward to find the frame just before current_pts.
+        // Decode forward to find the frame just before current_pts (H6/M6).
+        // Keep only the unconverted candidate frame (a cheap AVFrame ref);
+        // convert to RGBA exactly once, when the predecessor is known,
+        // instead of converting (and discarding) every frame in the GOP.
+        let current_seconds = current_pts as f64 * tb_seconds;
         let mut frame = ffmpeg_next::util::frame::Video::empty();
-        let mut prev_frame_data: Option<DecodedFrame> = None;
-        let mut prev_frame_pts: Option<i64> = None;
+        let mut candidate: Option<(ffmpeg_next::util::frame::Video, i64)> = None;
+        let mut last_pts: Option<i64> = None;
+        let mut fallback_pts: Option<i64> = None;
+        let mut pending: Option<ffmpeg_next::Packet> = None;
+        let mut exhausted = false;
+        let mut eof_sent = false;
+        let mut iter = ictx.packets();
 
-        for (_stream, pkt) in ictx.packets() {
+        'outer: loop {
             if self.token.is_cancelled() {
                 return Ok(None);
             }
-            if pkt.stream() != video_stream_idx {
-                continue;
+            if pending.is_none() && !exhausted {
+                match iter.next() {
+                    Some((_stream, pkt)) => {
+                        if pkt.stream() != video_stream_idx {
+                            continue 'outer;
+                        }
+                        fallback_pts = pkt.pts();
+                        pending = Some(pkt);
+                    }
+                    None => exhausted = true,
+                }
             }
 
-            decoder.send_packet(&pkt).ok();
+            if let Some(pkt) = pending.as_ref() {
+                match decoder.send_packet(pkt) {
+                    Ok(()) => pending = None,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
+                    Err(e) => {
+                        return Err(FrameForgeError::Probe(format!("send_packet failed: {e}")))
+                    }
+                }
+            } else if exhausted && !eof_sent {
+                match decoder.send_eof() {
+                    Ok(()) => eof_sent = true,
+                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => {}
+                    Err(e) => return Err(FrameForgeError::Probe(format!("send_eof failed: {e}"))),
+                }
+            }
 
+            #[allow(clippy::never_loop)]
             loop {
                 if self.token.is_cancelled() {
                     return Ok(None);
                 }
-                match decoder.receive_frame(&mut frame) {
-                    Ok(_) => {
-                        let frame_pts = frame.pts().unwrap_or(0);
-                        let tb_seconds = time_base.0 as f64 / time_base.1 as f64;
+                match receive_one(decoder, &mut frame, fallback_pts)? {
+                    RecvOutcome::Frame(frame_pts) => {
+                        note_frame_delta(&mut self.last_frame_step_tb, &mut last_pts, frame_pts);
                         let frame_seconds = frame_pts as f64 * tb_seconds;
-                        let current_seconds = current_pts as f64 * tb_seconds;
-
                         if frame_seconds >= current_seconds - 1e-6 {
-                            // Reached or passed the current frame; return the previous one.
-                            if let Some(data) = prev_frame_data {
-                                self.current_pts = prev_frame_pts;
-                                return Ok(Some(data));
-                            } else {
-                                // No previous frame found (at start of stream).
-                                return Ok(None);
-                            }
+                            // Reached/passed current frame: candidate (if
+                            // any) is the predecessor. Convert it once below.
+                            break 'outer;
                         }
-
-                        // Store this frame as potential previous frame.
-                        let out_w = frame.width();
-                        let out_h = frame.height();
-                        let data = video_frame_to_rgba(&frame, &mut self.sws_cache, out_w, out_h)?;
-                        let frame_tb = Timebase::new(time_base.0 as i64, time_base.1 as i64);
-                        prev_frame_data = Some(DecodedFrame {
-                            pts: Timestamp::new(frame_pts, frame_tb),
-                            width: frame.width(),
-                            height: frame.height(),
-                            data,
-                        });
-                        prev_frame_pts = Some(frame_pts);
+                        candidate = Some((frame.clone(), frame_pts));
                     }
-                    Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => break,
-                    Err(_) => break,
+                    RecvOutcome::Again => break,
+                    RecvOutcome::Eof => break 'outer,
+                }
+                if eof_sent {
+                    break 'outer;
                 }
             }
         }
 
-        // End of stream - return the last frame we saw if it's before current.
-        if let Some(data) = prev_frame_data {
-            self.current_pts = prev_frame_pts;
-            Ok(Some(data))
-        } else {
-            Ok(None)
+        // Convert the single candidate frame (or report start-of-stream).
+        match candidate {
+            Some((candidate_frame, candidate_pts)) => {
+                let out_w = candidate_frame.width();
+                let out_h = candidate_frame.height();
+                let data =
+                    video_frame_to_rgba(&candidate_frame, &mut self.sws_cache, out_w, out_h)?;
+                let frame_tb = Timebase::new(time_base.0 as i64, time_base.1 as i64);
+                self.current_pts = Some(candidate_pts);
+                Ok(Some(DecodedFrame {
+                    pts: Timestamp::new(candidate_pts, frame_tb),
+                    width: candidate_frame.width(),
+                    height: candidate_frame.height(),
+                    data,
+                }))
+            }
+            None => Ok(None),
         }
     }
+}
+
+/// Outcome of one `receive_frame` attempt, with ffmpeg's EAGAIN/EOF
+/// distinguished from real decode errors (H6).
+enum RecvOutcome {
+    Frame(i64),
+    Again,
+    Eof,
+}
+
+/// Effective frame PTS (M6): frame pts, else best-effort timestamp, else
+/// the producing packet's pts — never a bare NOPTS-as-0 guess when a
+/// packet pts is available.
+fn effective_frame_pts(frame: &ffmpeg_next::util::frame::Video, fallback: Option<i64>) -> i64 {
+    frame
+        .pts()
+        .or_else(|| frame.timestamp())
+        .or(fallback)
+        .unwrap_or(0)
+}
+
+/// Receive one frame, mapping EAGAIN -> Again and EOF -> Eof; any other
+/// ffmpeg error is propagated instead of collapsing to a silent break.
+fn receive_one(
+    decoder: &mut decoder::Video,
+    frame: &mut ffmpeg_next::util::frame::Video,
+    fallback_pts: Option<i64>,
+) -> Result<RecvOutcome> {
+    match decoder.receive_frame(frame) {
+        Ok(()) => Ok(RecvOutcome::Frame(effective_frame_pts(frame, fallback_pts))),
+        Err(FfmpegError::Eof) => Ok(RecvOutcome::Eof),
+        Err(FfmpegError::Other { errno }) if errno == libc::EAGAIN => Ok(RecvOutcome::Again),
+        Err(e) => Err(FrameForgeError::Probe(format!(
+            "decode receive failed: {e}"
+        ))),
+    }
+}
+
+/// Record an inter-frame PTS delta for the M6 prev-frame step fallback.
+fn note_frame_delta(slot: &mut Option<i64>, last: &mut Option<i64>, pts: i64) {
+    if let Some(prev) = *last {
+        if pts > prev {
+            *slot = Some(pts - prev);
+        }
+    }
+    *last = Some(pts);
 }
 
 /// A thread-safe handle to an FFmpeg `SwsContext` software scaler.
@@ -568,9 +834,23 @@ fn video_frame_to_rgba(
     let stride = rgba.stride(0);
     let row = out_w as usize * 4;
     let data = rgba.data(0);
+    // M6: never slice past the frame buffer on a short stride.
+    if stride < row {
+        return Err(FrameForgeError::Probe(format!(
+            "sws stride {stride} smaller than RGBA row {row}"
+        )));
+    }
     let mut out = Vec::with_capacity(row * out_h as usize);
     for y in 0..out_h as usize {
-        out.extend_from_slice(&data[y * stride..y * stride + row]);
+        let start = y * stride;
+        let end = start + row;
+        if end > data.len() {
+            return Err(FrameForgeError::Probe(format!(
+                "sws frame too small: row {y} needs bytes {start}..{end}, buffer has {}",
+                data.len()
+            )));
+        }
+        out.extend_from_slice(&data[start..end]);
     }
     Ok(out)
 }
@@ -590,6 +870,8 @@ mod tests {
         assert!(!t.is_cancelled());
         t.cancel();
         assert!(t.is_cancelled());
+        t.reset();
+        assert!(!t.is_cancelled());
     }
 
     #[test]

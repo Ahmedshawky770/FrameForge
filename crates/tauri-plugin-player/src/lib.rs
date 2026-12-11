@@ -4,7 +4,12 @@
 use std::path::Path;
 
 use frameforge_core_types::FrameForgeError;
-use frameforge_mpv_adapter::{MpvPlayer, TrackInfo as MpvTrackInfo};
+use frameforge_mpv_adapter::MpvPlayer;
+
+/// Single TrackInfo definition (owned by mpv-adapter, which is
+/// Serialize/Deserialize). Re-exported so app/plugin code shares one type
+/// instead of a duplicate that must be mapped field-by-field.
+pub use frameforge_mpv_adapter::TrackInfo;
 
 /// Serializable player state sent to the WebView on every change.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -14,28 +19,6 @@ pub struct PlayerState {
     pub duration: f64,
     pub volume: f64,
     pub playback_rate: f64,
-}
-
-/// Serializable track info for the UI.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TrackInfo {
-    pub index: u32,
-    pub kind: String,
-    pub title: Option<String>,
-    pub lang: Option<String>,
-    pub selected: bool,
-}
-
-impl From<MpvTrackInfo> for TrackInfo {
-    fn from(t: MpvTrackInfo) -> Self {
-        Self {
-            index: t.index,
-            kind: t.kind,
-            title: t.title,
-            lang: t.lang,
-            selected: t.selected,
-        }
-    }
 }
 
 /// Tauri-managed player state. MpvPlayer is not Sync, so we wrap in Mutex.
@@ -107,14 +90,22 @@ pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) {
     p.seek_absolute(seconds);
 }
 
-/// Set playback speed.
+/// Set playback speed. Non-finite rates are ignored; finite rates are
+/// clamped to a sane positive range (mpv-adapter re-validates as well).
 pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) {
-    p.set_speed(rate);
+    if !rate.is_finite() {
+        return;
+    }
+    p.set_speed(rate.clamp(0.01, 100.0));
 }
 
-/// Set volume (0.0 - 1.0).
+/// Set volume (0.0 - 1.0). Non-finite values are ignored; finite values
+/// are clamped to 0.0..=1.0 (mpv-adapter re-validates as well).
 pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) {
-    p.set_volume(volume);
+    if !volume.is_finite() {
+        return;
+    }
+    p.set_volume(volume.clamp(0.0, 1.0));
 }
 
 /// Set muted.
@@ -140,8 +131,7 @@ pub fn player_load_subtitle_inner(p: &mut MpvPlayer, path: &str) -> Result<(), F
 
 /// Get all available tracks (video, audio, subtitle).
 pub fn player_get_tracks_inner(p: &MpvPlayer) -> Result<Vec<TrackInfo>, FrameForgeError> {
-    let mpv_tracks = p.get_tracks()?;
-    Ok(mpv_tracks.into_iter().map(TrackInfo::from).collect())
+    p.get_tracks()
 }
 
 /// Select/deselect a track by index.
@@ -184,8 +174,12 @@ pub fn player_set_subtitle_delay_inner(
 
 /// Set A/V sync offset via mpv `audio-delay` (seconds).
 /// Positive = audio later (use when audio leads the picture).
-pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64) {
-    let _ = p.set_audio_delay(seconds);
+/// Non-finite values are rejected by mpv-adapter and propagated.
+pub fn player_set_audio_delay_inner(
+    p: &mut MpvPlayer,
+    seconds: f64,
+) -> Result<(), FrameForgeError> {
+    p.set_audio_delay(seconds)
 }
 
 /// Get the current A/V sync offset (mpv `audio-delay`) in seconds.
@@ -228,8 +222,14 @@ pub fn player_get_vo(p: &MpvPlayer) -> Option<String> {
     p.get_vo()
 }
 
-/// Initialize the player plugin (no-op for now; setup happens in main.rs).
-pub fn init() {}
+// No `init()` stub: this crate intentionally exposes no Tauri plugin.
+// The app registers its `#[command]` wrappers directly in
+// `generate_handler![...]` (main.rs) and calls the `*_inner` helpers here;
+// player state (`Arc<Mutex<MpvPlayer>>`) is managed by the app, so a
+// `tauri::plugin::Builder` that also tried to manage/register player
+// commands would duplicate/conflict with that registration. Keeping a
+// no-op `init()` implied a working plugin registration that never happens,
+// so it was removed instead of faking one.
 
 #[cfg(test)]
 mod tests {
