@@ -214,8 +214,25 @@ fn compatibility_no_clips_lossless() {
 
     let report = analyze_compatibility(&[track]).expect("analyze should succeed");
 
-    assert!(report.lossless_possible);
-    assert!(report.reasons.is_empty());
+    // No video items to compare: cannot claim lossless compatibility without
+    // knowing the stream parameters (H3 fix). Falls back to re-encode.
+    assert!(!report.lossless_possible);
+    assert!(!report.reasons.is_empty());
+    assert!(report.reasons.iter().any(|r| r.contains("no video items")));
+}
+
+/// Test: all video items disabled → treated as no video items → not lossless (H3)
+#[test]
+fn compatibility_all_items_disabled_not_lossless() {
+    let mut item = make_timeline_item(1, "test-a.mp4");
+    item.enabled = false;
+    let track = make_video_track(vec![item]);
+
+    let report = analyze_compatibility(&[track]).expect("analyze should succeed");
+
+    assert!(!report.lossless_possible);
+    assert!(!report.reasons.is_empty());
+    assert!(report.reasons.iter().any(|r| r.contains("no video items")));
 }
 
 /// Test: plan_export with StreamCopy mode - fake path returns error (probe fails)
