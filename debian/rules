@@ -1,0 +1,17 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	npm ci --prefix apps/tauri-app && npm --prefix apps/tauri-app run build && cargo build --release --locked --bin frameforge-tauri-app
+
+override_dh_auto_install:
+	install -m 0755 -d debian/frameforge/usr/bin
+	install -m 0755 -d debian/frameforge/usr/share/applications
+	install -m 0755 -d debian/frameforge/usr/share/pixmaps
+	install -m 0755 target/release/frameforge-tauri-app debian/frameforge/usr/bin/frameforge-tauri-app
+	install -m 0644 debian/frameforge.desktop debian/frameforge/usr/share/applications/frameforge.desktop
+	install -m 0644 apps/tauri-app/src-tauri/icons/128x128.png debian/frameforge/usr/share/pixmaps/frameforge.png
+
+.PHONY: override_dh_auto_build override_dh_auto_install
