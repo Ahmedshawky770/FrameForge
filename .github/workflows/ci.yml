@@ -75,7 +75,7 @@ jobs:
           cargo install cargo-tarpaulin --version 0.27.0 --locked
 
       - name: Generate coverage report
-        run: cargo tarpaulin --locked -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --out Xml
+        run: cargo tarpaulin --locked -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --out xml
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
