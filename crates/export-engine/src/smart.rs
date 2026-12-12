@@ -406,6 +406,9 @@ struct AudioTranscoder {
     fifo: Option<AudioFifo>,
     /// Cumulative source (nominal-timeline) samples consumed so far, in
     /// output-rate samples, counted before sync silence/drops are applied.
+    /// The stream-start alignment gap (audio beginning after the video
+    /// origin) is included, so this equals the nominal position of the
+    /// next audio sample.
     /// Sync events and drop deadlines are evaluated against this counter —
     /// never against `next_pts`, which sync corrections themselves shift
     /// (inserted silence advances it, dropped samples retard it). Judging
@@ -2511,6 +2514,11 @@ fn process_audio(
                 let gap = segment_alignment_gap_samples(frame_seconds, seg_start, out_rate);
                 if gap > 0 {
                     write_audio_silence(t, octx, gap as usize)?;
+                    // The gap is real output timeline before the first audio
+                    // sample (e.g. audio starting 0.3s after the video origin),
+                    // so the nominal source counter must include it — otherwise
+                    // sync ranges fire `gap` samples late in source terms.
+                    t.source_pts += gap;
                 }
             }
 

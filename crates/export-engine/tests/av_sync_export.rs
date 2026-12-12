@@ -444,6 +444,58 @@ fn ts_mp2_copy_preserved_without_sync_but_reencoded_with_sync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression (late audio start): when the audio stream begins after the
+/// video origin, process_audio inserts alignment silence for the gap. The
+/// nominal sync clock must include that gap; otherwise a range starting
+/// exactly at the first audio sample fires `gap` samples late (after
+/// 0.3s of tone that should already be delayed).
+#[test]
+fn sync_range_at_late_audio_start_fires_at_nominal_position() {
+    let dir = temp_dir("latedelay");
+    let src = dir.join("src.ts");
+    // Audio starts 0.3s after the video origin (shared container clock).
+    fixtures::gen_ts_mp2(&src, 120, 0.3);
+
+    let out = dir.join("out.mp4");
+    // Range begins exactly at the first audio sample (nominal 0.3s),
+    // delayed by +0.5s.
+    let sync = SyncPlan {
+        global: 0.0,
+        ranges: vec![SyncRange {
+            start: 0.3,
+            end: 2.3,
+            offset: 0.5,
+        }],
+    };
+    export(&src, &out, &[(0.0, 4.0)], Some(sync));
+    let (samples, rate) = decode_audio_mono(&out);
+    let total = samples.len() as f64 / rate as f64;
+    eprintln!("late-delay total={total:.3}s rate={rate}");
+
+    // Presented timeline: alignment gap [0, 0.3) + sync silence
+    // [0.3, 0.8), so [0.35, 0.75) must still be silent. Without counting
+    // the gap in the nominal clock the sync silence starts at 0.6 and the
+    // first 0.3s of tone leaks into this window.
+    assert_window_silent(
+        &samples,
+        rate,
+        0.35,
+        0.75,
+        "sync silence at late audio start",
+    );
+    // Tone resumes right after the inserted silence.
+    let rms = window_rms(&samples, rate, 0.85, 1.15);
+    assert!(
+        rms > 0.05,
+        "tone must resume after sync silence in [0.85, 1.15), rms={rms:.4}"
+    );
+    assert!(
+        (4.0..4.7).contains(&total),
+        "total duration implausible for late-start sync export: {total:.3}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reencoded_export_preserves_audio_start_offset() {
     let dir = temp_dir("startoffset");
