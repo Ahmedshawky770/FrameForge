@@ -216,6 +216,122 @@ fn first_packet_pts_seconds(path: &Path) -> (f64, f64) {
     )
 }
 
+/// Decode the (mono) audio of `path` into normalized f32 samples plus the
+/// sample rate. Used by the range-boundary tests, which need to know *which
+/// source second* is sounding at each output position (the fixture encodes
+/// the second index as a tone frequency: 200 Hz + 100 Hz × second).
+fn decode_audio_mono(path: &Path) -> (Vec<f32>, u32) {
+    use ffmpeg_next::{codec, format::Sample, media::Type};
+    let mut ictx = ffmpeg_next::format::input(path).expect("open output");
+    let (stream_index, params) = {
+        let s = ictx
+            .streams()
+            .find(|s| s.parameters().medium() == Type::Audio)
+            .expect("audio stream");
+        (s.index(), s.parameters())
+    };
+    let dec_ctx = codec::Context::from_parameters(params).expect("decoder ctx");
+    let mut decoder = dec_ctx.decoder().audio().expect("audio decoder");
+
+    let mut rate: u32 = 0;
+    let mut out: Vec<f32> = Vec::new();
+    let mut frame = ffmpeg_next::util::frame::Audio::empty();
+    for (stream, pkt) in ictx.packets() {
+        if stream.index() != stream_index {
+            continue;
+        }
+        decoder.send_packet(&pkt).ok();
+        while decoder.receive_frame(&mut frame).is_ok() {
+            if rate == 0 {
+                rate = frame.rate();
+            }
+            let samples = frame.samples();
+            match frame.format() {
+                Sample::F32(_) => {
+                    for b in frame.data(0).as_chunks::<4>().0.iter().take(samples) {
+                        out.push(f32::from_ne_bytes(*b));
+                    }
+                }
+                Sample::F64(_) => {
+                    for b in frame.data(0).as_chunks::<8>().0.iter().take(samples) {
+                        out.push(f64::from_ne_bytes(*b) as f32);
+                    }
+                }
+                Sample::I16(_) => {
+                    for b in frame.data(0).as_chunks::<2>().0.iter().take(samples) {
+                        out.push(i16::from_ne_bytes(*b) as f32 / 32768.0);
+                    }
+                }
+                Sample::I32(_) => {
+                    for b in frame.data(0).as_chunks::<4>().0.iter().take(samples) {
+                        out.push(i32::from_ne_bytes(*b) as f32 / 2147483648.0);
+                    }
+                }
+                other => panic!("unsupported decoded sample format: {other:?}"),
+            }
+        }
+    }
+    assert!(rate > 0, "no audio frames decoded from {path:?}");
+    (out, rate)
+}
+
+fn window_bounds(samples: &[f32], rate: u32, t0: f64, t1: f64) -> &[f32] {
+    let a = ((t0 * rate as f64) as usize).min(samples.len());
+    let b = ((t1 * rate as f64) as usize).min(samples.len()).max(a);
+    &samples[a..b]
+}
+
+fn window_rms(samples: &[f32], rate: u32, t0: f64, t1: f64) -> f64 {
+    let win = window_bounds(samples, rate, t0, t1);
+    if win.is_empty() {
+        return 0.0;
+    }
+    (win.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / win.len() as f64).sqrt()
+}
+
+/// Dominant tone frequency (Hz) in a window via Goertzel over the fixture's
+/// per-second candidates (200..=700 Hz).
+fn window_dominant_freq(samples: &[f32], rate: u32, t0: f64, t1: f64) -> u32 {
+    let win = window_bounds(samples, rate, t0, t1);
+    let mut best = (0u32, f64::MIN);
+    for f in [200u32, 300, 400, 500, 600, 700] {
+        let w = 2.0 * std::f64::consts::PI * f as f64 / rate as f64;
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for &x in win {
+            let s = x as f64 + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        if power > best.1 {
+            best = (f, power);
+        }
+    }
+    best.0
+}
+
+fn assert_window_silent(samples: &[f32], rate: u32, t0: f64, t1: f64, what: &str) {
+    let rms = window_rms(samples, rate, t0, t1);
+    assert!(
+        rms < 0.03,
+        "{what}: expected silence in [{t0}, {t1}), rms={rms:.4}"
+    );
+}
+
+fn assert_window_tone(samples: &[f32], rate: u32, t0: f64, t1: f64, freq: u32, what: &str) {
+    let rms = window_rms(samples, rate, t0, t1);
+    let dom = window_dominant_freq(samples, rate, t0, t1);
+    assert!(
+        rms > 0.05,
+        "{what}: expected tone in [{t0}, {t1}), rms={rms:.4}"
+    );
+    assert_eq!(
+        dom, freq,
+        "{what}: expected {freq} Hz in [{t0}, {t1}), dominant={dom} Hz (rms={rms:.4})"
+    );
+}
+
 fn audio_codec_id(path: &Path) -> ffmpeg_next::codec::Id {
     let ictx = ffmpeg_next::format::input(path).expect("open output");
     let stream = ictx
@@ -238,8 +354,12 @@ fn trimmed_export_applies_sync_range_on_output_timeline() {
 
     // Export [2, 4] with source range [2, 4] delayed by +0.5s. On the
     // output timeline that range is [0, 2], so the output must begin with
-    // ~0.5s of inserted silence (then the closing drop at the mapped end
-    // keeps the total duration at ~2s).
+    // ~0.5s of inserted silence. The catch-up drop at the range end would
+    // discard post-range audio, but the range runs to the end of the
+    // stream — there is nothing after it to drop — so the output runs
+    // ~0.5s long instead of eating the range tail (source-window sync
+    // semantics: the correction applies exactly while the source playhead
+    // is inside the range, matching runtime playback).
     let synced = dir.join("synced.mp4");
     let sync = SyncPlan {
         global: 0.0,
@@ -261,8 +381,13 @@ fn trimmed_export_applies_sync_range_on_output_timeline() {
         "sync silence missing at mapped output start: lead {synced_lead:.3} vs control {control_lead:.3}"
     );
     assert!(
-        (synced_total - 2.0).abs() < 0.2 && (control_total - 2.0).abs() < 0.2,
-        "totals must stay ~2s: synced={synced_total:.3} control={control_total:.3}"
+        (control_total - 2.0).abs() < 0.2,
+        "control total must stay ~2s: {control_total:.3}"
+    );
+    assert!(
+        synced_total - control_total > 0.35 && synced_total - control_total < 0.65,
+        "sync delay at stream end has no post-range audio to catch up on, \
+         so the output must run ~0.5s long: synced={synced_total:.3} control={control_total:.3}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -375,6 +500,116 @@ fn reencode_executor_handles_mp2_ts_source() {
     assert!(
         (3.3..4.4).contains(&total),
         "audio duration implausible after MP2 re-encode: {total:.3}s"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (range-end timing): a positive range offset inserts silence at
+/// the range start and must drop its catch-up samples at/after the *source*
+/// range end, preserving the range tail. Judging the end event by the
+/// presented counter (shifted +0.5s by the inserted silence) fired the drop
+/// 0.5s early, deleting the tail of the range instead.
+#[test]
+fn positive_range_end_preserves_range_tail() {
+    let dir = temp_dir("posend");
+    let src = dir.join("src.mp4");
+    fixtures::gen_av_second_tones(&src, 6).unwrap();
+
+    let out = dir.join("out.mp4");
+    let sync = SyncPlan {
+        global: 0.0,
+        ranges: vec![SyncRange {
+            start: 1.0,
+            end: 3.0,
+            offset: 0.5,
+        }],
+    };
+    export(&src, &out, &[(0.0, 6.0)], Some(sync));
+    let (samples, rate) = decode_audio_mono(&out);
+    let total = samples.len() as f64 / rate as f64;
+    eprintln!("positive-end total={total:.3}s rate={rate}");
+
+    // Delay silence right after the range start (sanity, inset from 1.0).
+    assert_window_silent(&samples, rate, 1.05, 1.30, "delay silence at range start");
+    // Distinguishing window: output [3.1, 3.4) must still carry the range
+    // tail (source second 2 → 400 Hz). The old presented-counter timing
+    // dropped the tail and presented source second 3 (500 Hz) here instead.
+    assert_window_tone(
+        &samples,
+        rate,
+        3.10,
+        3.35,
+        400,
+        "range tail preserved at end",
+    );
+    // After the catch-up drop (source [3.0, 3.5) discarded) the nominal
+    // timeline resumes: output [3.6, 3.9) is source second 3 (500 Hz).
+    assert_window_tone(
+        &samples,
+        rate,
+        3.60,
+        3.90,
+        500,
+        "nominal timeline after range",
+    );
+    assert!(
+        (5.7..6.3).contains(&total),
+        "total duration must stay ~6s: {total:.3}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (range-end timing): a negative range offset drops samples at
+/// the range start and must insert the restoring silence when the *source*
+/// reaches the range end. Judging the restore by the presented counter
+/// (retarded by the drop) fired it 0.5s late: post-range audio leaked into
+/// the range window and the silence landed after it.
+#[test]
+fn negative_range_restores_at_range_end() {
+    let dir = temp_dir("negend");
+    let src = dir.join("src.mp4");
+    fixtures::gen_av_second_tones(&src, 6).unwrap();
+
+    let out = dir.join("out.mp4");
+    let sync = SyncPlan {
+        global: 0.0,
+        ranges: vec![SyncRange {
+            start: 3.0,
+            end: 5.0,
+            offset: -0.5,
+        }],
+    };
+    export(&src, &out, &[(0.0, 6.0)], Some(sync));
+    let (samples, rate) = decode_audio_mono(&out);
+    let total = samples.len() as f64 / rate as f64;
+    eprintln!("negative-end total={total:.3}s rate={rate}");
+
+    // Inside the range the audio is advanced: output [3.1, 3.4) is still
+    // source second 3 (500 Hz) (head [3.0, 3.5) was dropped).
+    assert_window_tone(
+        &samples,
+        rate,
+        3.10,
+        3.35,
+        500,
+        "advanced audio inside range",
+    );
+    // Distinguishing window: output [4.6, 4.9) must be the restoring
+    // silence (source reaches 5.0 at presented 4.5). The old timing
+    // presented source second 5 (700 Hz) here and silenced [5.0, 5.5).
+    assert_window_silent(&samples, rate, 4.60, 4.90, "restore silence at range end");
+    // After the restore the nominal timeline resumes at source second 5.
+    assert_window_tone(
+        &samples,
+        rate,
+        5.10,
+        5.40,
+        700,
+        "nominal timeline after range",
+    );
+    assert!(
+        (5.7..6.3).contains(&total),
+        "total duration must stay ~6s: {total:.3}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
