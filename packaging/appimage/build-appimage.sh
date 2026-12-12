@@ -160,9 +160,17 @@ if command -v ldd >/dev/null 2>&1; then
             copy_lib "$lib"
         fi
     done || true
-    # Transitive non-system dependencies of the bundled libraries
-    # (two passes cover the direct->transitive chain).
-    for _pass in 1 2; do
+    # Transitive non-system dependencies of the bundled libraries. Iterate
+    # to a fixpoint — stop only after a full pass copies nothing new —
+    # with a safety cap, instead of a fixed pass count that could stop
+    # before a deeper dependency chain is fully bundled and leave a
+    # library missing on the target machine.
+    count_libs() {
+        find "${LIBDIR}" -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) | wc -l | tr -d ' '
+    }
+    _fixpoint=0
+    for _pass in 1 2 3 4 5 6 7 8 9 10; do
+        _before="$(count_libs)"
         for so in "${LIBDIR}"/*.so*; do
             [ -f "$so" ] || continue
             LD_LIBRARY_PATH="$LIBDIR" ldd "$so" 2>/dev/null | awk '/=>/{print $3}' | while read -r dep; do
@@ -173,7 +181,16 @@ if command -v ldd >/dev/null 2>&1; then
                 fi
             done || true
         done
+        _after="$(count_libs)"
+        if [ "$_after" -le "$_before" ]; then
+            echo "Library bundling reached fixpoint after ${_pass} pass(es) (${_after} libraries bundled)."
+            _fixpoint=1
+            break
+        fi
     done
+    if [ "$_fixpoint" -eq 0 ]; then
+        echo "WARNING: library bundling still growing after 10 passes; stopping. AppRun will report any libraries still missing at startup." >&2
+    fi
     echo "Bundled libraries:"
     if ls "${LIBDIR}"/*.so* >/dev/null 2>&1; then
         ls -1 "${LIBDIR}"
