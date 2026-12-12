@@ -168,6 +168,14 @@ jobs:
         with:
           toolchain: "1.99.1"
 
+      # debian/rules runs `npm ci` + vite build; provision a current Node
+      # explicitly instead of relying on the runner image (Ubuntu 22.04's
+      # apt nodejs is v12, far too old for vite).
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
@@ -189,8 +197,16 @@ jobs:
           test -f debian/frameforge.desktop
           chmod +x debian/rules
 
+      # CI provides cargo/rustc via the rustup action above and Node via
+      # setup-node; neither is registered as a dpkg package, so
+      # dpkg-checkbuilddeps cannot see the cargo/rustc/nodejs/npm entries
+      # in debian/control's Build-Depends and aborts the build. -d skips
+      # only that registration check — debian/rules still fails loudly if
+      # the binaries are genuinely missing from PATH. (On a real
+      # Debian/Ubuntu build host, plain `dpkg-buildpackage -b -us -uc`
+      # remains correct and debian/control stays unchanged.)
       - name: Build .deb package
-        run: dpkg-buildpackage -b -us -uc
+        run: dpkg-buildpackage -b -us -uc -d
 
       # dpkg-buildpackage writes the .deb into the parent directory of the
       # source tree; move it into the workspace so the upload step finds it.
