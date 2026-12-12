@@ -227,11 +227,21 @@ impl ExportState {
     /// Try to start an export: returns an error if one is already in flight,
     /// otherwise marks the state as busy and returns a guard that clears the
     /// flag when it drops.
+    ///
+    /// Each start also installs a fresh cancellation token and zeroes the
+    /// progress counter. `project_export_cancel` cancels the shared token;
+    /// without renewal that cancellation would poison every later export
+    /// (they clone the same token and observe `is_cancelled()` from the
+    /// first frame check). Commands clone the token after calling this, so
+    /// a cancel landing between `begin_export` and the clone still aborts
+    /// the new export, as intended.
     pub fn begin_export(state: &Arc<Mutex<ExportState>>) -> Result<InFlightGuard, String> {
         let mut s = state.lock().map_err(|e| e.to_string())?;
         if s.in_flight {
             return Err("export already in progress".into());
         }
+        s.cancel = CancelToken::new();
+        s.progress = 0.0;
         s.in_flight = true;
         Ok(InFlightGuard {
             state: Arc::clone(state),
@@ -272,6 +282,35 @@ mod tests {
         let _guard2 =
             ExportState::begin_export(&state).expect("export after guard drop should succeed");
         assert!(state.lock().unwrap().in_flight);
+    }
+
+    #[test]
+    fn begin_export_renews_cancelled_token() {
+        let state = Arc::new(Mutex::new(ExportState::default()));
+        // Simulate project_export_cancel from a previous export.
+        {
+            let s = state.lock().unwrap();
+            s.cancel.cancel();
+            assert!(s.cancel.is_cancelled());
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.progress = 0.7;
+        }
+        let guard = ExportState::begin_export(&state).expect("export should start");
+        {
+            let s = state.lock().unwrap();
+            assert!(
+                !s.cancel.is_cancelled(),
+                "begin_export must install a fresh cancellation token"
+            );
+            assert_eq!(s.progress, 0.0, "begin_export must reset progress");
+        }
+        drop(guard);
+        // Cancelling again must not poison the following export either.
+        state.lock().unwrap().cancel.cancel();
+        let _guard2 = ExportState::begin_export(&state).expect("second export should start");
+        assert!(!state.lock().unwrap().cancel.is_cancelled());
     }
 
     #[test]
