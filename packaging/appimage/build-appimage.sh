@@ -13,9 +13,10 @@
 #   ARCH=x86_64                     architecture for appimagetool (default x86_64)
 #   OUTPUT=<path>                   output AppImage (default <repo>/FrameForge-0.1.0-x86_64.AppImage)
 #   APPDIR=<path>                   staging AppDir (default <repo>/build/AppDir).
-#                                   Must be a subdirectory of the project dir or of
-#                                   ${TMPDIR:-/tmp}; the script refuses to delete a
-#                                   pre-existing non-empty directory it did not create.
+#                                   After canonicalization it must be a subdirectory
+#                                   of the project dir or of ${TMPDIR:-/tmp}; the
+#                                   script refuses to delete a pre-existing non-empty
+#                                   directory it did not create.
 #   APPIMAGETOOL=<path>             path to appimagetool binary
 #   APPIMAGETOOL_ARGS="..."         extra args (e.g. --appimage-extract-and-run in CI without FUSE)
 #
@@ -42,19 +43,42 @@ fail() {
     exit 1
 }
 
+# Canonicalize before any prefix check. Textual prefix matching alone is
+# bypassable: /tmp/../../etc matches /tmp/* lexically while resolving
+# outside /tmp. realpath -m resolves `.`/`..`, duplicate slashes, and
+# symlinks of existing ancestors without requiring the full path to exist.
+canonicalize_path() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$1"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+    else
+        fail "cannot canonicalize paths: install coreutils (realpath) or python3"
+    fi
+}
+
 case "$APPDIR" in
-    "" | "/" | "." | "..")
-        fail "refusing unsafe APPDIR='$APPDIR'"
-        ;;
+    /*) ;;
+    *) APPDIR="$PWD/$APPDIR" ;;
 esac
 if [ -L "$APPDIR" ]; then
     fail "refusing APPDIR='$APPDIR': it is a symlink"
 fi
+APPDIR="$(canonicalize_path "$APPDIR")"
+PROJECT_CANON="$(canonicalize_path "$PROJECT_DIR")"
+TMP_ROOT="$(canonicalize_path "${TMPDIR:-/tmp}")"
+HOME_CANON="$(canonicalize_path "${HOME:-/nonexistent-home}")"
+
 case "$APPDIR" in
-    "$PROJECT_DIR"/*) ;;
-    "${TMPDIR:-/tmp}"/*) ;;
+    "" | "/" | "$PROJECT_CANON" | "$TMP_ROOT" | "$HOME_CANON")
+        fail "refusing unsafe APPDIR='$APPDIR'"
+        ;;
+esac
+case "$APPDIR" in
+    "$PROJECT_CANON"/*) ;;
+    "$TMP_ROOT"/*) ;;
     *)
-        fail "APPDIR must be under $PROJECT_DIR or ${TMPDIR:-/tmp} (got '$APPDIR')"
+        fail "APPDIR must be under $PROJECT_CANON or $TMP_ROOT after canonicalization (got '$APPDIR')"
         ;;
 esac
 
