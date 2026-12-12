@@ -3,15 +3,26 @@
 #
 # Prerequisites: cargo/rustc, node+npm (frontend build), appimagetool
 # (set APPIMAGETOOL to its path, put it on PATH, or place it at the repo root).
+# Optional but recommended: patchelf (bakes an $ORIGIN-relative RUNPATH into
+# the binary so bundled libraries resolve even without LD_LIBRARY_PATH)
+# and ldd (used to discover the FFmpeg/mpv libraries to bundle).
 #
 # Usage:
 #   bash packaging/appimage/build-appimage.sh
 # Environment:
 #   ARCH=x86_64                     architecture for appimagetool (default x86_64)
 #   OUTPUT=<path>                   output AppImage (default <repo>/FrameForge-0.1.0-x86_64.AppImage)
-#   APPDIR=<path>                   staging AppDir (default <repo>/build/AppDir)
+#   APPDIR=<path>                   staging AppDir (default <repo>/build/AppDir).
+#                                   Must be a subdirectory of the project dir or of
+#                                   ${TMPDIR:-/tmp}; the script refuses to delete a
+#                                   pre-existing non-empty directory it did not create.
 #   APPIMAGETOOL=<path>             path to appimagetool binary
 #   APPIMAGETOOL_ARGS="..."         extra args (e.g. --appimage-extract-and-run in CI without FUSE)
+#
+# Bundling: the libmpv/FFmpeg (libav*) shared libraries — and their
+# non-system transitive dependencies — are copied into usr/lib below.
+# GTK 3 and WebKitGTK 4.1 remain host-provided (Tauri runtime); AppRun
+# checks library resolution at startup and reports what is missing.
 
 set -euo pipefail
 
@@ -21,6 +32,53 @@ APPDIR="${APPDIR:-${PROJECT_DIR}/build/AppDir}"
 OUTPUT="${OUTPUT:-${PROJECT_DIR}/FrameForge-0.1.0-x86_64.AppImage}"
 export ARCH="${ARCH:-x86_64}"
 
+# --- APPDIR safety -------------------------------------------------------
+# APPDIR is deleted wholesale below (rm -rf). Because it is environment
+# controllable, validate it before doing anything else: it must be a
+# subdirectory of the project dir or of ${TMPDIR:-/tmp}, never the project
+# dir itself, $HOME, a symlink, or the filesystem root.
+fail() {
+    echo "ERROR: $1" >&2
+    exit 1
+}
+
+case "$APPDIR" in
+    "" | "/" | "." | "..")
+        fail "refusing unsafe APPDIR='$APPDIR'"
+        ;;
+esac
+if [ -L "$APPDIR" ]; then
+    fail "refusing APPDIR='$APPDIR': it is a symlink"
+fi
+case "$APPDIR" in
+    "$PROJECT_DIR"/*) ;;
+    "${TMPDIR:-/tmp}"/*) ;;
+    *)
+        fail "APPDIR must be under $PROJECT_DIR or ${TMPDIR:-/tmp} (got '$APPDIR')"
+        ;;
+esac
+
+# Only delete a previous staging dir that this script created (marker file)
+# or that is completely empty. Anything else is left untouched.
+clean_appdir() {
+    if [ ! -e "$APPDIR" ]; then
+        return 0
+    fi
+    if [ -f "$APPDIR/.frameforge-appdir" ]; then
+        rm -rf -- "$APPDIR"
+        return 0
+    fi
+    if [ -d "$APPDIR" ] && [ -z "$(ls -A -- "$APPDIR")" ]; then
+        rm -rf -- "$APPDIR"
+        return 0
+    fi
+    fail "refusing to delete '$APPDIR': it exists, is non-empty, and was not created by this script (no .frameforge-appdir marker). Move it aside or pick another APPDIR under ${PROJECT_DIR}/build or ${TMPDIR:-/tmp}."
+}
+
+# Clean any previous staging dir now (before the long build) so a refused
+# APPDIR fails fast instead of after minutes of compilation.
+clean_appdir
+
 echo "=== FrameForge AppImage Builder ==="
 echo "Project dir: ${PROJECT_DIR}"
 echo "AppDir: ${APPDIR}"
@@ -28,18 +86,18 @@ echo "Output: ${OUTPUT}"
 echo "ARCH: ${ARCH}"
 echo ""
 
-echo "[1/4] Building frontend and Rust application..."
+echo "[1/5] Building frontend and Rust application..."
 cd "${PROJECT_DIR}"
 npm ci --prefix apps/tauri-app
 npm --prefix apps/tauri-app run build
 cargo build --release --locked --bin frameforge-tauri-app
 
-echo "[2/4] Populating AppDir..."
-rm -rf "${APPDIR}"
+echo "[2/5] Populating AppDir..."
 mkdir -p "${APPDIR}/usr/bin"
 mkdir -p "${APPDIR}/usr/lib"
 mkdir -p "${APPDIR}/usr/share/applications"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/128x128/apps"
+touch "${APPDIR}/.frameforge-appdir"
 
 cp "${PROJECT_DIR}/target/release/frameforge-tauri-app" "${APPDIR}/usr/bin/frameforge"
 chmod +x "${APPDIR}/usr/bin/frameforge"
@@ -55,7 +113,61 @@ cp "${PROJECT_DIR}/debian/frameforge.desktop" "${APPDIR}/usr/share/applications/
 cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/128x128.png" "${APPDIR}/frameforge.png"
 cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/128x128.png" "${APPDIR}/usr/share/icons/hicolor/128x128/apps/frameforge.png"
 
-echo "[3/4] Locating appimagetool..."
+echo "[3/5] Bundling FFmpeg/mpv libraries..."
+BIN_PATH="${APPDIR}/usr/bin/frameforge"
+LIBDIR="${APPDIR}/usr/lib"
+if command -v ldd >/dev/null 2>&1; then
+    is_system_lib() {
+        case "$1" in
+            libc.so* | libm.so* | libdl.so* | libpthread.so* | librt.so* | ld-linux* | libgcc_s.so* | libstdc++.so*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    copy_lib() {
+        local src="$1" name
+        name="$(basename -- "$src")"
+        if [ ! -e "${LIBDIR}/${name}" ]; then
+            cp -L -- "$src" "${LIBDIR}/${name}"
+        fi
+    }
+    # Direct dependencies: the app-specific native stack (mpv + FFmpeg).
+    ldd "$BIN_PATH" 2>/dev/null | awk '/=>/{print $3}' | grep -E '/lib(mpv|avcodec|avformat|avutil|swscale|swresample|avfilter)\.so' | while read -r lib; do
+        if [ -n "$lib" ] && [ -f "$lib" ]; then
+            copy_lib "$lib"
+        fi
+    done || true
+    # Transitive non-system dependencies of the bundled libraries
+    # (two passes cover the direct->transitive chain).
+    for _pass in 1 2; do
+        for so in "${LIBDIR}"/*.so*; do
+            [ -f "$so" ] || continue
+            LD_LIBRARY_PATH="$LIBDIR" ldd "$so" 2>/dev/null | awk '/=>/{print $3}' | while read -r dep; do
+                [ -n "$dep" ] && [ -f "$dep" ] || continue
+                base="$(basename -- "$dep")"
+                if ! is_system_lib "$base" && [ ! -e "${LIBDIR}/${base}" ]; then
+                    cp -L -- "$dep" "${LIBDIR}/${base}"
+                fi
+            done || true
+        done
+    done
+    echo "Bundled libraries:"
+    if ls "${LIBDIR}"/*.so* >/dev/null 2>&1; then
+        ls -1 "${LIBDIR}"
+    else
+        echo "  (none found — the binary did not link libmpv/libav* dynamically)"
+    fi
+    if command -v patchelf >/dev/null 2>&1; then
+        # shellcheck disable=SC2016 # $ORIGIN must stay literal for patchelf
+        patchelf --add-rpath '$ORIGIN/../lib' "$BIN_PATH" \
+            || echo "WARNING: patchelf --add-rpath failed; AppRun's LD_LIBRARY_PATH still applies" >&2
+    else
+        echo "WARNING: patchelf not found; bundled libraries rely on AppRun's LD_LIBRARY_PATH" >&2
+    fi
+else
+    echo "WARNING: ldd not found; skipping library bundling (binary will need host libmpv/FFmpeg)" >&2
+fi
+
+echo "[4/5] Locating appimagetool..."
 APPIMAGETOOL_BIN=""
 if [ -n "${APPIMAGETOOL:-}" ]; then
     APPIMAGETOOL_BIN="${APPIMAGETOOL}"
@@ -72,7 +184,7 @@ else
 fi
 chmod +x "${APPIMAGETOOL_BIN}" || true
 
-echo "[4/4] Building AppImage..."
+echo "[5/5] Building AppImage..."
 # APPIMAGETOOL_ARGS is intentionally unquoted (word-splitting for flags).
 # shellcheck disable=SC2086
 "${APPIMAGETOOL_BIN}" ${APPIMAGETOOL_ARGS:-} "${APPDIR}" "${OUTPUT}"
@@ -83,5 +195,6 @@ echo "=== AppImage built successfully ==="
 echo "Output: ${OUTPUT}"
 echo ""
 echo "Notes:"
-echo "  - This AppImage relies on host system libraries (GTK, WebKitGTK,"
-echo "    libmpv, FFmpeg) and host GPU drivers for VAAPI/NVENC."
+echo "  - Bundled: libmpv + FFmpeg (libav*) libraries under usr/lib."
+echo "  - Host-provided: GTK 3, WebKitGTK 4.1, GL/GPU drivers (VAAPI/NVENC)."
+echo "  - AppRun verifies library resolution at startup and reports missing libs."
