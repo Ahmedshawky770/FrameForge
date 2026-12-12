@@ -65,15 +65,17 @@ impl Part {
     }
 }
 
-/// One audio-sync event on the output timeline.
+/// One audio-sync event on the nominal output timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyncEvent {
-    /// Output sample position (inclusive) at which the event takes effect.
+    /// Nominal (source-mapped, pre-correction) sample position at which the
+    /// event takes effect. Compared against the transcoder's cumulative
+    /// source-sample counter, not the presented position.
     at: i64,
     /// Signed delta in output samples. Positive inserts silence (audio later);
     /// negative drops samples (audio earlier).
     delta: i64,
-    /// For a negative delta produced by a negative range offset: the output
+    /// For a negative delta produced by a negative range offset: the nominal
     /// position of the range end. The drop must never outlive this position,
     /// otherwise samples outside the range would be removed. `None` for the
     /// global offset and for the drop that ends a positive range offset.
@@ -88,11 +90,12 @@ struct DropRequest {
     /// Samples already removed. This is exactly the amount of silence needed
     /// at `restore_at` to put the timeline back where it was before the range.
     applied: i64,
-    /// Output position at which the owning range ends. The request must stop
-    /// dropping there even if it could not be satisfied inside the range, so a
-    /// correction can never leak into later audio (for example the next
-    /// export segment). `None` means the drop must run to completion (global
-    /// offset, or the restoring drop of a positive range offset).
+    /// Nominal position at which the owning range ends. The request must
+    /// stop dropping there even if it could not be satisfied inside the
+    /// range, so a correction can never leak into later audio (for example
+    /// the next export segment). `None` means the drop must run to
+    /// completion (global offset, or the restoring drop of a positive range
+    /// offset).
     restore_at: Option<i64>,
 }
 
@@ -140,7 +143,8 @@ impl SyncState {
         }
     }
 
-    /// Called once at the start of every export segment.
+    /// Called once at the start of every export segment with the nominal
+    /// (source-sample) position the segment begins at.
     ///
     /// A drop whose range already ended before this segment must not remove
     /// audio from the new segment. The request is kept with `remaining = 0`
@@ -154,7 +158,8 @@ impl SyncState {
         }
     }
 
-    /// Take all events due at `position`; each event is returned once.
+    /// Take all events due at nominal (source-sample) `position`; each event
+    /// is returned once.
     fn take_due(&mut self, position: i64) -> Vec<SyncEvent> {
         let mut due = Vec::new();
         while self.next_event < self.events.len() && self.events[self.next_event].at <= position {
@@ -399,6 +404,16 @@ struct AudioTranscoder {
     /// AAC expects 1024; passing those frames straight to `send_frame` fails
     /// with EINVAL at the very end of an otherwise successful export.
     fifo: Option<AudioFifo>,
+    /// Cumulative source (nominal-timeline) samples consumed so far, in
+    /// output-rate samples, counted before sync silence/drops are applied.
+    /// Sync events and drop deadlines are evaluated against this counter —
+    /// never against `next_pts`, which sync corrections themselves shift
+    /// (inserted silence advances it, dropped samples retard it). Judging
+    /// range-end events by the presented counter ends a positive offset
+    /// early (its tail is dropped) and lets a negative offset leak past
+    /// its range end; the nominal counter fires both at the source
+    /// position they were authored for.
+    source_pts: i64,
     /// Audio-sync event cursor and pending negative-delta drops.
     sync: SyncState,
 }
@@ -1516,6 +1531,7 @@ fn smart_render_multiple_files(
             ost_index,
             time_base: ffmpeg_next::Rational(1, setup.sample_rate as i32),
             next_pts: 0,
+            source_pts: 0,
             resampler: setup.resampler,
             frame_size: setup.frame_size,
             fifo_format: setup.fifo_format,
@@ -1566,7 +1582,7 @@ fn smart_render_multiple_files(
         // exactly once), so nothing is re-applied here — only stale drops are
         // expired.
         for t in audio_transcoders.iter_mut().flatten() {
-            t.sync.begin_segment(t.next_pts);
+            t.sync.begin_segment(t.source_pts);
         }
 
         let seg_start = segment.range.start.to_seconds();
@@ -2543,16 +2559,23 @@ fn process_audio(
 
 /// Queue one decoded/resampled audio frame and emit as many complete encoder
 /// frames as the FIFO now contains. Applies any audio-sync events (global +
-/// per-range offsets) positioned at or before the current output sample.
+/// per-range offsets) due at the frame's nominal (source) position, and
+/// consumes pending drops from the front of the incoming frame.
 fn enqueue_audio_frame(
     t: &mut AudioTranscoder,
     octx: &mut format::context::Output,
     frame: &mut ffmpeg_next::util::frame::Audio,
 ) -> Result<()> {
-    // 1. Apply sync events up to the current output position. The event cursor
-    //    is monotonic across export segments, so each event is applied exactly
-    //    once — a negative drop never re-accumulates at a segment boundary.
-    for ev in t.sync.take_due(t.next_pts) {
+    // 1. Advance the nominal (source-sample) counter by this frame and
+    // apply sync events due at its start. Events and drop deadlines live
+    // on the nominal timeline; judging them by the presented counter
+    // (`next_pts`) mis-fires range ends by exactly the accumulated shift
+    // (inserted silence ends a positive range early, dropped samples let
+    // a negative range overrun its end). The event cursor is monotonic
+    // across export segments, so each event is applied exactly once.
+    let frame_source_start = t.source_pts;
+    t.source_pts += frame.samples() as i64;
+    for ev in t.sync.take_due(frame_source_start) {
         if ev.delta > 0 {
             // Closing a negative range restores exactly the samples that were
             // actually dropped; other positive deltas insert silence as-is.
@@ -2562,6 +2585,21 @@ fn enqueue_audio_frame(
             t.sync.record_silence(inserted);
         } else if ev.delta < 0 {
             t.sync.request_drop(-ev.delta, ev.restore_at);
+        }
+    }
+
+    // 2. Consume pending drops from the front of the incoming frame. A
+    // drop is registered when the source position reaches its start, so
+    // the samples it must remove are at or after that position — exactly
+    // the incoming frame and its successors, never samples already
+    // queued in the FIFO (those precede the drop position).
+    if t.sync.pending_drop() > 0 {
+        let drop = t.sync.take_drop(frame.samples());
+        if drop > 0 {
+            if drop >= frame.samples() {
+                return Ok(());
+            }
+            *frame = drop_front_samples(frame, drop, t.fifo_layout)?;
         }
     }
 
@@ -2582,26 +2620,41 @@ fn enqueue_audio_frame(
         fifo.write_frame(frame)?;
     }
 
-    // 2. Drop any pending negative-delta samples from the FIFO.
-    if t.sync.pending_drop() > 0 {
-        let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
-        let drop = t.sync.take_drop(avail);
-        if drop > 0 {
-            let mut tmp = ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
-            let read = t
-                .fifo
-                .as_mut()
-                .expect("fifo checked above")
-                .read_into(&mut tmp, drop)?;
-            if read != drop {
-                return Err(FrameForgeError::Export(format!(
-                    "audio FIFO returned {read} of {drop} samples at skip"
-                )));
-            }
-        }
-    }
-
     drain_audio_fifo(t, octx)
+}
+
+/// Return a copy of `frame` with its first `drop` samples removed.
+///
+/// Used to consume sync drops from the incoming frame (see
+/// [`enqueue_audio_frame`]). Routing the frame through a temporary FIFO
+/// reuses the tested planar/packed copy logic in `AudioFifo` instead of
+/// hand-rolling per-format plane arithmetic. Caller guarantees
+/// `0 < drop < frame.samples()`.
+fn drop_front_samples(
+    frame: &ffmpeg_next::util::frame::Audio,
+    drop: usize,
+    layout: ffmpeg_next::channel_layout::ChannelLayout,
+) -> Result<ffmpeg_next::util::frame::Audio> {
+    let total = frame.samples();
+    debug_assert!(drop > 0 && drop < total);
+    let mut fifo = AudioFifo::new(frame.format(), layout.channels())?;
+    fifo.write_frame(frame)?;
+    let mut scratch = ffmpeg_next::util::frame::Audio::new(frame.format(), drop, layout);
+    let discarded = fifo.read_into(&mut scratch, drop)?;
+    if discarded != drop {
+        return Err(FrameForgeError::Export(format!(
+            "audio FIFO returned {discarded} of {drop} samples at trim"
+        )));
+    }
+    let mut out = ffmpeg_next::util::frame::Audio::new(frame.format(), total - drop, layout);
+    let read = fifo.read_into(&mut out, total - drop)?;
+    if read != total - drop {
+        return Err(FrameForgeError::Export(format!(
+            "audio FIFO returned {read} of {} samples at trim",
+            total - drop
+        )));
+    }
+    Ok(out)
 }
 
 /// Insert `samples` of silence into the audio timeline (positive sync delta).
@@ -2678,32 +2731,42 @@ fn flush_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output)
         return Ok(());
     }
 
-    // Honor any remaining negative-delta drop before the tail is flushed,
-    // so a correction that reaches the end of the output is still applied.
-    if t.sync.pending_drop() > 0 {
-        let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
-        let drop = t.sync.take_drop(avail);
-        if drop > 0 {
-            let mut tmp = ffmpeg_next::util::frame::Audio::new(t.fifo_format, drop, t.fifo_layout);
-            let read = t
-                .fifo
-                .as_mut()
-                .expect("fifo checked by caller")
-                .read_into(&mut tmp, drop)?;
-            if read != drop {
-                return Err(FrameForgeError::Export(format!(
-                    "audio FIFO returned {read} of {drop} samples at flush-skip"
-                )));
-            }
+    // Apply sync events due at the final source position. A range ending
+    // exactly at the end of the stream has no following frame to trigger
+    // its end event in enqueue_audio_frame; without this pass the closing
+    // drop (positive range) or restoring silence (negative range) would
+    // never be applied and the output would run long by the offset.
+    for ev in t.sync.take_due(t.source_pts) {
+        if ev.delta > 0 {
+            let applied = t.sync.settle_restore(ev.at);
+            let inserted = if applied > 0 { applied } else { ev.delta };
+            write_audio_silence(t, octx, inserted as usize)?;
+            t.sync.record_silence(inserted);
+        } else if ev.delta < 0 {
+            t.sync.request_drop(-ev.delta, ev.restore_at);
         }
     }
 
+    // Honor any remaining negative-delta drop by discarding that many
+    // samples from the stream tail, so a correction that reaches the end
+    // of the output is still applied. The tail is the correct end to
+    // trim: every sample still queued precedes the drop's source
+    // position, so removing from the FIFO front would delete audio the
+    // correction was never aimed at.
+    let avail = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
+    let drop_tail = t.sync.take_drop(avail);
+    let mut budget = avail - drop_tail;
+
     loop {
+        if budget == 0 {
+            break;
+        }
         let available = t.fifo.as_ref().map(AudioFifo::size).unwrap_or(0);
         if available == 0 {
             break;
         }
-        let take = available.min(frame_size);
+        let take = available.min(frame_size).min(budget);
+        budget -= take;
         let mut out =
             ffmpeg_next::util::frame::Audio::new(t.fifo_format, frame_size, t.fifo_layout);
         if take < frame_size {
@@ -3341,6 +3404,82 @@ mod tests {
         assert!(state.take_due(100).is_empty());
         assert_eq!(state.take_due(300), vec![ev(200, -50, None)]);
         assert!(state.take_due(1000).is_empty());
+    }
+
+    /// Simulate `enqueue_audio_frame`'s sync bookkeeping over synthetic
+    /// source frames: events are judged by source position and drops
+    /// consume the incoming frame front. Returns (dropped source
+    /// intervals, silence insertions as (source position, len), end shift).
+    fn simulate_sync(
+        events: Vec<SyncEvent>,
+        frame_len: i64,
+        total_source: i64,
+    ) -> (Vec<(i64, i64)>, Vec<(i64, i64)>, i64) {
+        let mut state = SyncState::new(events);
+        let mut dropped: Vec<(i64, i64)> = Vec::new();
+        let mut silence: Vec<(i64, i64)> = Vec::new();
+        let mut source_pos: i64 = 0;
+        while source_pos < total_source {
+            let this = frame_len.min(total_source - source_pos);
+            for ev in state.take_due(source_pos) {
+                if ev.delta > 0 {
+                    let applied = state.settle_restore(ev.at);
+                    let inserted = if applied > 0 { applied } else { ev.delta };
+                    silence.push((source_pos, inserted));
+                    state.record_silence(inserted);
+                } else if ev.delta < 0 {
+                    state.request_drop(-ev.delta, ev.restore_at);
+                }
+            }
+            if state.pending_drop() > 0 {
+                let take = state.take_drop(this as usize) as i64;
+                if take > 0 {
+                    match dropped.last_mut() {
+                        Some((start, len)) if *start + *len == source_pos => *len += take,
+                        _ => dropped.push((source_pos, take)),
+                    }
+                }
+            }
+            source_pos += this;
+        }
+        (dropped, silence, state.shift())
+    }
+
+    #[test]
+    fn positive_range_drop_fires_at_source_range_end() {
+        // Range [48000, 144000) delayed by 24000: silence at the range
+        // start, and the catch-up drop must remove samples starting at
+        // the range *source* end — never the range tail before it.
+        let events = vec![ev(48000, 24000, None), ev(144000, -24000, None)];
+        let (dropped, silence, shift) = simulate_sync(events, 1000, 240000);
+        assert_eq!(silence, vec![(48000, 24000)]);
+        assert_eq!(dropped, vec![(144000, 24000)]);
+        assert_eq!(shift, 0);
+    }
+
+    #[test]
+    fn negative_range_restore_fires_at_source_range_end() {
+        // Range [144000, 240000) advanced by 24000: the head is dropped
+        // and the restoring silence lands exactly at the source range
+        // end (not 24000 samples later, past the range).
+        let events = vec![ev(144000, -24000, Some(240000)), ev(240000, 24000, None)];
+        let (dropped, silence, shift) = simulate_sync(events, 1000, 360000);
+        assert_eq!(dropped, vec![(144000, 24000)]);
+        assert_eq!(silence, vec![(240000, 24000)]);
+        assert_eq!(shift, 0);
+    }
+
+    #[test]
+    fn short_negative_range_drop_never_leaks_past_end() {
+        // Range [144000, 156000) only holds 12000 samples but asks to drop
+        // 24000: just the in-range 12000 are dropped, the restore inserts
+        // exactly that much, and the leftover request is discarded instead
+        // of eating audio after the range.
+        let events = vec![ev(144000, -24000, Some(156000)), ev(156000, 24000, None)];
+        let (dropped, silence, shift) = simulate_sync(events, 1000, 240000);
+        assert_eq!(dropped, vec![(144000, 12000)]);
+        assert_eq!(silence, vec![(156000, 12000)]);
+        assert_eq!(shift, 0);
     }
 
     #[test]
