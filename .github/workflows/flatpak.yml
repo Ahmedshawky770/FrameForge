@@ -47,6 +47,17 @@ jobs:
           npm ci
           npm run build
 
+      # WebKitGTK compilation dominates (~4.5h cold). Cache flatpak-builder's
+      # stage cache so manifest-only iterations (mpv/app modules) reuse the
+      # compiled WebKitGTK stage instead of recompiling it every dispatch.
+      - name: Restore Flatpak build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: .flatpak-builder
+          key: flatpak-cache-${{ hashFiles('packaging/flatpak/org.frameforge.FrameForge.yaml') }}
+          restore-keys: |
+            flatpak-cache-
+
       - name: Build Flatpak
         run: |
           flatpak-builder --force-clean --repo=/tmp/flatpak-repo build-dir \

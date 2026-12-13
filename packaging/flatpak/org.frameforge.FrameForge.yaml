@@ -63,8 +63,8 @@ modules:
       - -Dlua=disabled
       - -Djavascript=disabled
       - -Dvapoursynth=disabled
-      - -Dfreetype=system
-      - -Dlibass=system
+      # NOTE: freetype/libass user options no longer exist in mpv >= 0.38
+      # (found via dependency() auto-detection); passing them aborts meson.
     sources:
       - type: archive
         url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz
