@@ -49,7 +49,7 @@ jobs:
 
       - name: Build Flatpak
         run: |
-          flatpak-builder --force-clean --disable-rofiles --repo=/tmp/flatpak-repo build-dir \
+          flatpak-builder --force-clean --repo=/tmp/flatpak-repo build-dir \
             packaging/flatpak/org.frameforge.FrameForge.yaml
           flatpak build-bundle /tmp/flatpak-repo frameforge.flatpak org.frameforge.FrameForge
           ls -lh frameforge.flatpak
