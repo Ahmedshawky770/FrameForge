@@ -71,9 +71,22 @@ sha256sum -c SHA256SUMS
 gh attestation verify <file> --repo <owner>/FrameForge
 ```
 
-The .deb is built unsigned (`-us -uc`); integrity comes from SHA256SUMS +
-the attestation above. GPG-signing the .deb requires a maintainer key
-configured as CI secrets and is not yet wired up.
+Each .deb also carries a detached GPG signature (`<file>.deb.asc`) from the
+release signing key (the .deb itself is still built with `-us -uc`; the
+signature is applied to the finished asset by the release workflow):
+
+```bash
+gpg --import packaging/release-signing-pubkey.asc   # fingerprint below
+gpg --verify frameforge_0.1.0-1_amd64-ubuntu22.04.deb.asc frameforge_0.1.0-1_amd64-ubuntu22.04.deb
+```
+
+Release signing key (Ed25519, sign-only):
+`8BB5F3AC65AFF42CE875CC965A88A9777508470E` ("FrameForge Release Signing
+<team@frameforge.org>"). The private half exists only in the maintainer
+keyring and the repository's `DEB_GPG_PRIVATE_KEY` CI secret; custody/rotation
+procedure: generate a replacement keypair, update the secret and
+`packaging/release-signing-pubkey.asc`, and note the fingerprint change here.
+Never commit private key material.
 
 ## Platform support
 - Pop!_OS 22.04 LTS (primary), Ubuntu 22.04/24.04 LTS

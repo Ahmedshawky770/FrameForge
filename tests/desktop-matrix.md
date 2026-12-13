@@ -20,6 +20,7 @@ combinations are marked as "Experimental".
 | 10 | COSMIC | Wayland | AMD | VAAPI | VAAPI | VAAPI | ? | ? | Experimental |
 | 11 | COSMIC | X11 | NVIDIA | NVDEC | NVDEC | NVENC | ? | ? | Experimental |
 | 12 | COSMIC | Wayland | NVIDIA | NVDEC | NVDEC | NVENC | ? | ? | Experimental |
+| 13 | Pop!_OS 22.04 (GNOME 42) | X11 | AMD Radeon HD 8670 (Oland/SI, radeonsi) | VAAPI: unsupported on SI | SW fallback (verified) | SW fallback (verified, explicit reason) | ✓ Launches, X11 child window embeds (repeated incl. `--open-file`/positional launches) | ✓ Real display session interaction | **Verified (this entry only)** |
 
 ## Test Procedure
 
@@ -91,3 +92,20 @@ For each matrix entry:
 - Re-encode export maintains A/V sync within 1 frame
 - MPRIS controls work from system media indicator (NOT IMPLEMENTED in v1 — no MPRIS interface exists yet)
 - Arabic RTL renders correctly on all tested DEs
+
+## Automated evidence (2026-12-13)
+
+- **CI run 49062367572** (`github.com/Ahmedshawky770/FrameForge`, all green):
+  unit+integration tests, clippy/fmt, cargo deny/audit, frontend lint+tests,
+  Tauri/mpv/plugin tests, headless-Xvfb smoke incl. a 25 s real app launch,
+  coverage gate (73.11% measured locally, `--fail-under 65`), .deb builds on
+  Ubuntu 22.04 **and** 24.04, AppImage build. This covers headless/Xvfb
+  behaviour, not physical Wayland/GPU sessions.
+- **Local hardware run** (row 13 machine): `hardware_encoders` integration
+  test passes — VAAPI/NVENC preferences with no usable device degrade to
+  software (libx264) with an explicit reported reason and a playable file.
+  VAAPI encode itself remains unverified on capable hardware (Intel/AMD
+  modern iGPU/dGPU); rows 1–12 stay Experimental until run on such machines.
+  To verify a row, run: `cargo test -p frameforge-export-engine --test
+  hardware_encoders -- --nocapture` and record the `EncoderReport` outcome
+  (hardware encoder name vs software fallback) in the row.
