@@ -1,441 +1,12 @@
     import { invoke } from '@tauri-apps/api/core';
+    import { translate } from './lib/i18n.js';
+    import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from './lib/time.js';
+    import { buildEdl, toImportClips } from './lib/edl.js';
 
-    // ---- i18n strings ----
-    const STRINGS = {
-      en: {
-        'btn.open': 'Open File',
-        'btn.play': 'Play/Pause',
-        'btn.pause': 'Pause',
-        'btn.step': 'Step Frame',
-        'btn.stepBack': 'Step Back',
-        'btn.stepForward': 'Step Forward',
-        'btn.locale': 'Language',
-        'btn.theme': 'Theme',
-        'btn.fullscreen': 'Fullscreen',
-        'btn.export': 'Export',
-        'btn.saveProject': 'Save Project',
-        'btn.loadProject': 'Load Project',
-        'btn.cancel': 'Cancel',
-        'btn.confirm': 'Export',
-        'btn.remove': 'Remove',
-        'btn.moveUp': 'Move up',
-        'btn.moveDown': 'Move down',
-        'btn.split': 'Split',
-        'btn.mute': 'Mute',
-        'btn.muted': 'Muted',
-        'btn.scrubPrev': 'Prev Frame',
-        'btn.scrubNext': 'Next Frame',
-        'btn.merge': 'Merge Videos',
-        'tab.clips': 'Clips',
-        'tab.ranges': 'Ranges',
-        'tab.export': 'Export',
-        'tab.split': 'Split',
-        'tab.sync': 'Sync',
-        'btn.exportWithSync': 'Export with sync sound and video',
-        'msg.exportWithSyncSoon': 'Export with sync is not available yet.',
-        'tab.sections': 'Project sections',
-        'label.project': 'Project',
-        'skip.content': 'Skip to main content',
-        'btn.undo': 'Undo',
-        'btn.redo': 'Redo',
-        'btn.mergeAdd': 'Add Videos',
-        'btn.mergeExport': 'Merge & Export',
-        'btn.back': 'Back',
-        'btn.addDeleteRange': 'Add',
-        'btn.exportDeleted': 'Export Without Deleted',
-        'btn.previewEdit': 'Preview: Edited',
-        'btn.previewAroundCut': 'Around Cut',
-        'label.deleteRanges': 'Delete Ranges',
-        'label.mergeTitle': 'Merge Videos',
-        'label.mergeEmpty': 'No videos added. Click "Add Videos" to select files.',
-        'label.from': 'From',
-        'label.to': 'To',
-        'msg.delete-ranges-added': 'Delete range added',
-        'msg.delete-ranges-removed': 'Delete range removed',
-        'msg.merge-added': 'Videos added to merge list',
-        'msg.merge-empty': 'Add at least 2 videos to merge',
-        'msg.merge-exported': 'Merge export started',
-        'msg.no-video': 'Load a video first to delete ranges',
-        'msg.export-failed': 'Export failed: {error}',
-        'msg.save-failed': 'Save failed: {error}',
-        'msg.merge-failed': 'Merge export failed: {error}',
-        'msg.clip-split': 'Clip split into 2 parts',
-        'msg.confirm-remove-clip': 'Remove this clip?',
-        'msg.confirm-remove-range': 'Remove this delete range?',
-        'msg.undo': 'Undo',
-        'msg.redo': 'Redo',
-        'msg.nothing-to-redo': 'Nothing to redo',
-        'msg.nothing-to-undo': 'Nothing to undo',
-        'msg.duration-failed': 'Could not get duration for: {name}',
-        'msg.scrub-prev-failed': 'Scrub prev failed: {error}',
-        'msg.scrub-next-failed': 'Scrub next failed: {error}',
-        'msg.mute-failed': 'Mute failed: {error}',
-        'msg.cancel-failed': 'Cancel failed: {error}',
-        'msg.diagnostics-failed': 'Diagnostics failed: {error}',
-        'locale.en': 'English',
-        'locale.ar': 'العربية',
-        'label.time': 'Time',
-        'label.speed': 'Speed',
-        'label.subtitles': 'Subtitles',
-        'label.subtitlesOff': 'Off',
-        'btn.loadSubtitle': 'Load…',
-        'label.subtitleVisible': 'Visible',
-        'btn.apply': 'Apply',
-        'label.hwdec': 'HW decoding (hwdec)',
-        'label.vo': 'Video output (vo)',
-        'label.volume': 'Volume',
-        'label.avsync': 'A/V Sync',
-        'label.ranges': 'Ranges',
-        'label.avsyncMs': 'Audio delay in milliseconds (positive = audio later)',
-        'label.ms': 'ms',
-        'note.avsyncPlaybackOnly': 'Applies to playback; use “Export with sync” to bake it into a file.',
-        'btn.audioEarlier': 'Audio earlier',
-        'btn.audioLater': 'Audio later',
-        'btn.avsyncReset': 'Reset',
-        'title.avsync': 'Fix audio that is ahead of or behind the picture. Playback only; the file is not changed.',
-        'msg.avsyncSuggestion': 'Suggested: {ms} ms (estimate — verify by ear)',
-        'label.in': 'In',
-        'label.out': 'Out',
-        'label.rangeOffset': 'Offset',
-        'btn.setIn': 'Set In',
-        'btn.setOut': 'Set Out',
-        'btn.addRange': 'Add Range',
-        'btn.removeRange': 'Remove range',
-        'msg.rangeNeedInOut': 'Set In and Out from the playhead first.',
-        'msg.rangeInvalid': 'Invalid range or offset.',
-        'msg.rangeOverlap': 'This range overlaps an existing one.',
-        'note.boundaryLatency': 'Range switching happens on seek and on the playhead poll, so a boundary can take up to ~0.5 s to apply.',
-        'note.avsyncExportSmartRender': 'Export with sync forces full re-encode (audio re-encoded); smart copy path not used for sync export.',
-        'label.encoder': 'Encoder',
-        'label.preset': 'Preset',
-        'label.destination': 'Destination',
-        'label.progress': 'Progress',
-        'label.clips': 'Clips',
-        'status.idle': 'Idle',
-        'status.loading': 'Loading...',
-        'hint.wayland': 'Video renders via mpv X11 embedding. Running on Wayland may degrade performance.',
-        'modal.exportTitle': 'Export Video',
-        'hint.keys': 'Space: play/pause • ←/→: step • ↑/↓: volume • J/K/L: transport • O: open • dbl-click time to edit',
-        'msg.loaded': 'Loaded: {name}',
-        'msg.load-failed': 'Load failed: {error}',
-        'msg.unsupported-locale': 'Unsupported locale',
-        'msg.export-complete': 'Export complete: {name}',
-        'msg.save-complete': 'Project saved',
-        'msg.load-complete': 'Project loaded',
-        'msg.opFailed': 'Operation failed: {error}',
-        'msg.localeChanged': 'Language: {name}',
-        'compat.lossless': 'Lossless OK',
-        'compat.reencode': 'Re-encode needed',
-        'msg.invalid-time': 'Invalid time',
-        'msg.trim-applied': 'Trim applied',
-        'msg.trim-reset': 'Trim reset',
-        'msg.out-before-in': 'Out point must be after In point',
-        'msg.playhead-outside-clip': 'Move playhead inside the clip range to split',
-        'msg.invalid-range': 'Invalid range',
-        'msg.no-delete-ranges': 'No delete ranges',
-        'msg.no-cuts': 'No cuts to preview',
-        'msg.export-cancelled': 'Export cancelled',
-        'msg.preview-edited': 'Preview: Edited',
-        'msg.preview-original': 'Preview: Original',
-        'msg.previewing-cuts': 'Previewing cuts...',
-        'msg.invalid-duration': 'Invalid video duration',
-        'btn.unmute': 'Unmute',
-        'title.toggleEditedPreview': 'Toggle edited/original preview (P)',
-        'title.playAroundCut': 'Play 3s before and after each cut',
-        'app.title': 'FrameForge — Video Player',
-        'msg.error': 'Error: {error}',
-        'msg.scrub-error': 'Scrub error: {error}',
-        'msg.dialog-error': 'Dialog error: {error}',
-        'diag.title': '=== MPV Diagnostics ===',
-        'diag.lastError': 'Last Error: {value}',
-        'diag.videoOutput': 'Video Output (vo): {value}',
-        'diag.hwDecoding': 'HW Decoding (hwdec): {value}',
-        'diag.tracks': 'Tracks:',
-        'diag.noTracks': '  (no tracks found)',
-        'diag.scrubLatency': 'Scrub latency:',
-        'diag.latency': '  p50: {p50}ms  p95: {p95}ms  (n={n})',
-        'diag.environment': 'Environment:',
-        'diag.userAgent': '  User Agent: {value}',
-        'diag.platform': '  Platform: {value}',
-        'diag.screen': '  Screen: {w}x{h}',
-        'diag.window': '  Window: {w}x{h}',
-        'diag.none': '(none)',
-        'diag.unknown': '(unknown)',
-        'aria.videoPlayer': 'Video player',
-        'aria.playVideo': 'Play video',
-        'aria.timelineSeek': 'Timeline seek',
-        'aria.scrubber': 'Timeline scrubber',
-        'aria.projectEditor': 'Project editor',
-        'aria.clipList': 'Clip list',
-        'aria.mergeList': 'Merge list',
-        'aria.dragDrop': 'Drag and drop reordering',
-        'title.doubleClickTime': 'Double-click to edit time',
-        'title.scrubLatency': 'Scrub latency p50/p95',
-        'title.muteUnmute': 'Mute/Unmute',
-        'title.arabicDigits': 'Arabic-Indic digits',
-        'title.fullscreenF': 'Fullscreen (F)',
-        'title.diagnostics': 'Diagnostics',
-        'title.collapseExpand': 'Collapse/expand panel',
-        'title.applyTrim': 'Apply trim',
-        'title.resetTrim': 'Reset trim',
-        'title.splitAtPlayhead': 'Split at playhead',
-        'title.dragToReorder': 'Drag to reorder',
-        'label.name': 'Name',
-        'label.noClipsYet': 'No clips yet',
-        'label.openVideoToStart': 'Open a video to start editing',
-        'label.applyGlobalToExport': 'Apply global offset to entire exported file',
-        'label.noVideosAdded': 'No videos added',
-        'label.clickAddVideos': 'Click "Add Videos" to select files',
-        'label.clip': 'Clip',
-        'label.in': 'In',
-        'label.out': 'Out',
-        'label.timeInput': 'Time input',
-        'label.durationCounter': 'Original {original} ← Output {output}',
-        'label.splitTitle': 'Split Video',
-        'btn.expandPanel': 'Expand project panel',
-        'btn.collapsePanel': 'Collapse project panel',
-        'btn.cancelExport': 'Cancel Export',
-        'btn.splitExport': 'Split & Export',
-        'btn.applyTrim': 'Apply trim',
-        'btn.resetTrim': 'Reset trim',
-        'btn.splitAtPlayhead': 'Split at playhead',
-        'btn.dragToReorder': 'Drag to reorder',
-        'msg.themeError': 'Theme error: {error}',
-        'msg.enterOutputName': 'Enter output name',
-        'msg.splitExportComplete': 'Split export complete',
-        'aria.clipSummary': 'Clip {index}: {name}, {start} to {end}',
-        'encoder.copy': 'Copy (lossless stream copy)',
-        'encoder.x264': 'x264 (H.264)',
-        'encoder.x265': 'x265 (H.265/HEVC)',
-        'encoder.svtav1': 'SVT-AV1',
-        'encoder.vaapi': 'VAAPI',
-        'encoder.nvenc': 'NVENC',
-        'preset.fast': 'Fast',
-        'preset.medium': 'Medium',
-        'preset.slow': 'Slow',
-      },
-      'ar': {
-        'btn.open': 'فتح ملف',
-        'btn.play': 'تشغيل/إيقاف',
-        'btn.pause': 'إيقاف',
-        'btn.step': 'تقديم إطار',
-        'btn.stepBack': 'إطار للخلف',
-        'btn.stepForward': 'إطار للأمام',
-        'btn.locale': 'اللغة',
-        'btn.theme': 'المظهر',
-        'btn.fullscreen': 'شاشة كاملة',
-        'btn.export': 'تصدير',
-        'btn.saveProject': 'حفظ المشروع',
-        'btn.loadProject': 'تحميل المشروع',
-'btn.cancel': 'إلغاء',
-        'btn.confirm': 'تصدير',
-        'btn.remove': 'إزالة',
-        'btn.moveUp': 'نقل لأعلى',
-        'btn.moveDown': 'نقل لأسفل',
-        'btn.split': 'تقسيم',
-        'btn.mute': 'كتم',
-        'btn.muted': 'مكتوم',
-        'btn.scrubPrev': 'إطار سابق',
-        'btn.scrubNext': 'إطار تالٍ',
-        'btn.merge': 'دمج فيديوهات',
-        'tab.clips': 'مقاطع',
-        'tab.ranges': 'فترات',
-        'tab.export': 'تصدير',
-        'tab.split': 'تقسيم',
-        'tab.sync': 'المزامنة',
-        'btn.exportWithSync': 'تصدير مع مزامنة الصوت والصورة',
-        'msg.exportWithSyncSoon': 'التصدير مع المزامنة غير متاح بعد.',
-        'tab.sections': 'أقسام المشروع',
-        'label.project': 'المشروع',
-        'skip.content': 'تخطي إلى المحتوى الرئيسي',
-        'btn.undo': 'تراجع',
-        'btn.redo': 'إعادة',
-        'btn.mergeAdd': 'إضافة فيديوهات',
-        'btn.mergeExport': 'دمج وتصدير',
-        'btn.back': 'رجوع',
-        'btn.addDeleteRange': 'إضافة',
-        'btn.exportDeleted': 'تصدير بدون المحذوفة',
-        'btn.previewEdit': 'معاينة: مُحرَّر',
-        'btn.previewAroundCut': 'حول القطع',
-        'label.deleteRanges': 'فترات الحذف',
-        'label.mergeTitle': 'دمج الفيديوهات',
-        'label.mergeEmpty': 'لم تُضف فيديوهات بعد. اضغط "إضافة فيديوهات".',
-        'label.from': 'من',
-        'label.to': 'إلى',
-        'msg.delete-ranges-added': 'أُضيفت فترة الحذف',
-        'msg.delete-ranges-removed': 'أُزيلت فترة الحذف',
-        'msg.merge-added': 'أُضافت الفيديوهات إلى قائمة الدمج',
-        'msg.merge-empty': 'أضف فيديوهين على الأقل للدمج',
-        'msg.merge-exported': 'بدأ تصدير الدمج',
-        'msg.no-video': 'حمّل فيديو أولاً لحذف فترات',
-        'msg.export-failed': 'فشل التصدير: {error}',
-        'msg.save-failed': 'فشل الحفظ: {error}',
-        'msg.merge-failed': 'فشل تصدير الدمج: {error}',
-        'msg.clip-split': 'تم تقسيم المقطع إلى جزأين',
-        'msg.confirm-remove-clip': 'إزالة هذا المقطع؟',
-        'msg.confirm-remove-range': 'إزالة فترة الحذف هذه؟',
-        'msg.undo': 'تراجع',
-        'msg.redo': 'إعادة',
-        'msg.nothing-to-redo': 'لا يوجد ما يمكن إعادته',
-        'msg.nothing-to-undo': 'لا يوجد ما يمكن التراجع عنه',
-        'msg.duration-failed': 'تعذر الحصول على المدة: {name}',
-        'msg.scrub-prev-failed': 'فشل الانتقال للإطار السابق: {error}',
-        'msg.scrub-next-failed': 'فشل الانتقال للإطار التالي: {error}',
-        'msg.mute-failed': 'فشل كتم الصوت: {error}',
-        'msg.cancel-failed': 'فشل الإلغاء: {error}',
-        'msg.diagnostics-failed': 'فشل التشخيص: {error}',
-        'locale.en': 'English',
-        'locale.ar': 'العربية',
-        'label.time': 'الوقت',
-        'label.speed': 'السرعة',
-        'label.subtitles': 'الترجمة',
-        'label.subtitlesOff': 'إيقاف',
-        'btn.loadSubtitle': 'تحميل…',
-        'label.subtitleVisible': 'ظاهرة',
-        'btn.apply': 'تطبيق',
-        'label.hwdec': 'فك ترميز الأجهزة (hwdec)',
-        'label.vo': 'مخرج الفيديو (vo)',
-        'label.volume': 'الصوت',
-        'label.avsync': 'مزامنة الصوت',
-        'label.ranges': 'النطاقات',
-        'label.avsyncMs': 'تأخير الصوت بالمللي ثانية (موجب = الصوت آخّر)',
-        'label.ms': 'مللي ثانية',
-        'note.avsyncPlaybackOnly': 'يُطبَّق أثناء التشغيل؛ واستخدم «تصدير مع المزامنة» لدمجه في الملف.',
-        'btn.audioEarlier': 'الصوت أبكر',
-        'btn.audioLater': 'الصوت آخّر',
-        'btn.avsyncReset': 'إعادة ضبط',
-        'title.avsync': 'إصلاح الصوت إذا كان سابقًا أو متأخرًا عن الصورة. أثناء التشغيل فقط؛ لا يُعدَّل الملف.',
-        'msg.avsyncSuggestion': 'مقترح: {ms} مللي ثانية (تقديري — تحقّق بالأذن)',
-        'label.in': 'بداية',
-        'label.out': 'نهاية',
-        'label.rangeOffset': 'الإزاحة',
-        'btn.setIn': 'تعيين البداية',
-        'btn.setOut': 'تعيين النهاية',
-        'btn.addRange': 'إضافة نطاق',
-        'btn.removeRange': 'إزالة النطاق',
-        'msg.rangeNeedInOut': 'عيّن البداية والنهاية من مؤشر التشغيل أولًا.',
-        'msg.rangeInvalid': 'نطاق أو إزاحة غير صالحة.',
-        'msg.rangeOverlap': 'هذا النطاق يتداخل مع نطاق موجود.',
-        'note.boundaryLatency': 'يحدث التبديل عند الـseek وعلى قراءة مؤشر التشغيل، لذا قد يستغرق الحد حتى ~0.5 ثانية ليُطبَّق.',
-        'note.avsyncExportSmartRender': 'التصدير مع المزامنة يجبر ترميز الصوت كاملاً (إعادة ترميز); المسار الذكي غير مستخدم للتصدير مع المزامنة.',
-        'label.encoder': 'المُرمِّز',
-        'label.preset': 'الإعداد المسبق',
-        'label.destination': 'الملف المخرج',
-        'label.progress': 'التقدم',
-        'label.clips': 'مقاطع',
-        'status.idle': 'مستعد',
-        'status.loading': 'يتم التحميل...',
-        'hint.wayland': 'يُعرض الفيديو عبر mpv X11. قد يقلل الأداء عند تشغيل Wayland.',
-        'modal.exportTitle': 'تصدير الفيديو',
-        'hint.keys': 'مسافة: تشغيل/إيقاف • ←/→: إطار • ↑/↓: صوت • J/K/L: تنقل • O: فتح • نقر مزدوج للوقت',
-        'msg.loaded': 'تم التحميل: {name}',
-        'msg.load-failed': 'فشل التحميل: {error}',
-        'msg.unsupported-locale': 'locale غير مدعوم',
-        'msg.export-complete': 'اكتمل التصدير: {name}',
-        'msg.save-complete': 'تم حفظ المشروع',
-        'msg.load-complete': 'تم تحميل المشروع',
-        'msg.opFailed': 'فشلت العملية: {error}',
-        'msg.localeChanged': 'اللغة: {name}',
-        'compat.lossless': 'نسخ مباشر ممكن',
-        'compat.reencode': 'إعادة ترميز مطلوبة',
-        'msg.invalid-time': 'وقت غير صالح',
-        'msg.trim-applied': 'تم تطبيق القص',
-        'msg.trim-reset': 'تم إعادة تعيين القص',
-        'msg.out-before-in': 'نقطة النهاية يجب أن تكون بعد البداية',
-        'msg.playhead-outside-clip': 'حرّك مؤشر التشغيل داخل المقطع للتقسيم',
-        'msg.invalid-range': 'نطاق غير صالح',
-        'msg.no-delete-ranges': 'لا توجد فترات حذف',
-        'msg.no-cuts': 'لا توجد نقاط قص للمعاينة',
-        'msg.export-cancelled': 'تم إلغاء التصدير',
-        'msg.preview-edited': 'معاينة: مُحرَّر',
-        'msg.preview-original': 'معاينة: أصلي',
-        'msg.previewing-cuts': 'معاينة نقاط القص...',
-        'msg.invalid-duration': 'مدة الفيديو غير صالحة',
-        'btn.unmute': 'إلغاء الكتم',
-        'title.toggleEditedPreview': 'تبديل معاينة المُحرَّر/الأصلي (P)',
-        'title.playAroundCut': 'تشغيل 3 ثوانٍ قبل/بعد كل قطع',
-        'app.title': 'FrameForge — مشغل الفيديو',
-        'msg.error': 'خطأ: {error}',
-        'msg.scrub-error': 'خطأ في التمرير: {error}',
-        'msg.dialog-error': 'خطأ في النافذة: {error}',
-        'diag.title': '=== تشخيص MPV ===',
-        'diag.lastError': 'آخر خطأ: {value}',
-        'diag.videoOutput': 'مخرج الفيديو (vo): {value}',
-        'diag.hwDecoding': 'فك ترميز الأجهزة (hwdec): {value}',
-        'diag.tracks': 'المسارات:',
-        'diag.noTracks': '  (لم تُعثر على مسارات)',
-        'diag.scrubLatency': 'زمن استجابة التمرير:',
-        'diag.latency': '  p50: {p50}ms  p95: {p95}ms  (n={n})',
-        'diag.environment': 'البيئة:',
-        'diag.userAgent': '  وكيل المستخدم: {value}',
-        'diag.platform': '  المنصة: {value}',
-        'diag.screen': '  الشاشة: {w}x{h}',
-        'diag.window': '  النافذة: {w}x{h}',
-        'diag.none': '(لا شيء)',
-        'diag.unknown': '(غير معروف)',
-        'aria.videoPlayer': 'مشغل الفيديو',
-        'aria.playVideo': 'تشغيل الفيديو',
-        'aria.timelineSeek': 'البحث في المخطط الزمني',
-        'aria.scrubber': 'شريط التمرير',
-        'aria.projectEditor': 'محرر المشروع',
-        'aria.clipList': 'قائمة المقاطع',
-        'aria.mergeList': 'قائمة الدمج',
-        'aria.dragDrop': 'إعادة ترتيب بالسحب والإفلات',
-        'title.doubleClickTime': 'نقر مزدوج لتعديل الوقت',
-        'title.scrubLatency': 'زمن استجابة التمرير p50/p95',
-        'title.muteUnmute': 'كتم/إلغاء الكتم',
-        'title.arabicDigits': 'أرقام عربية-هندية',
-        'title.fullscreenF': 'شاشة كاملة (F)',
-        'title.diagnostics': 'التشخيص',
-        'title.collapseExpand': 'طي/توسيع اللوحة',
-        'title.applyTrim': 'تطبيق القص',
-        'title.resetTrim': 'إعادة تعيين القص',
-        'title.splitAtPlayhead': 'تقسيم عند مؤشر التشغيل',
-        'title.dragToReorder': 'سحب لإعادة الترتيب',
-        'label.name': 'الاسم',
-        'label.noClipsYet': 'لا توجد مقاطع بعد',
-        'label.openVideoToStart': 'افتح فيديو لبدء التحرير',
-        'label.applyGlobalToExport': 'تطبيق التأخير العام على كامل الملف المُصدَّر',
-        'label.noVideosAdded': 'لم تُضف فيديوهات',
-        'label.clickAddVideos': 'اضغط "إضافة فيديوهات" لاختيار الملفات',
-        'label.clip': 'مقطع',
-        'label.in': 'بداية',
-        'label.out': 'نهاية',
-        'label.timeInput': 'إدخال الوقت',
-        'label.durationCounter': 'الأصلي {original} ← الناتج {output}',
-        'label.splitTitle': 'تقسيم الفيديو',
-        'btn.expandPanel': 'توسيع لوحة المشروع',
-        'btn.collapsePanel': 'طي لوحة المشروع',
-        'btn.cancelExport': 'إلغاء التصدير',
-        'btn.splitExport': 'تقسيم وتصدير',
-        'btn.applyTrim': 'تطبيق القص',
-        'btn.resetTrim': 'إعادة تعيين القص',
-        'btn.splitAtPlayhead': 'تقسيم عند مؤشر التشغيل',
-        'btn.dragToReorder': 'سحب لإعادة الترتيب',
-        'msg.themeError': 'خطأ في المظهر: {error}',
-        'msg.enterOutputName': 'أدخل اسم المخرج',
-        'msg.splitExportComplete': 'اكتمل تقسيم التصدير',
-        'aria.clipSummary': 'مقطع {index}: {name}، من {start} إلى {end}',
-        'encoder.copy': 'نسخ (نسخ مجرى بدون فقدان)',
-        'encoder.x264': 'x264 (H.264)',
-        'encoder.x265': 'x265 (H.265/HEVC)',
-        'encoder.svtav1': 'SVT-AV1',
-        'encoder.vaapi': 'VAAPI',
-        'encoder.nvenc': 'NVENC',
-        'preset.fast': 'سريع',
-        'preset.medium': 'متوسط',
-        'preset.slow': 'بطيء',
-      }
-    };
 
     let currentLocale = 'en';
     let currentTheme = 'system';
     let useArabicDigits = false;
-    function toArabicDigits(str) {
-      if (!useArabicDigits) return str;
-      const map = ['٠','١','٢','٣','٤','٥','٦','٧','٨','٩'];
-      return String(str).replace(/[0-9]/g, d => map[d]);
-    }
 
     // ---- Project state ----
     let projectClips = [];
@@ -467,14 +38,7 @@
       toast(t('msg.redo'));
     }
 
-    function t(key, params = {}) {
-      const locale = (typeof currentLocale === 'string' && STRINGS[currentLocale]) ? currentLocale : 'en';
-      let str = (STRINGS[locale] && STRINGS[locale][key]) || (STRINGS.en && STRINGS.en[key]) || key;
-      Object.entries(params).forEach(([k, v]) => {
-        str = str.replace(new RegExp(`\\{${k}\\}`, 'g'), v);
-      });
-      return str;
-    }
+    function t(key, params = {}) { return translate(currentLocale, key, params); }
 
     // Localize [data-i18n*] nodes under root (document or element, incl.
     // root itself). Dynamically created nodes call this right after
@@ -511,11 +75,11 @@
         el.setAttribute('aria-selected', el.getAttribute('data-locale') === currentLocale ? 'true' : 'false');
       });
       // Re-render dynamic lists so their translated strings update.
-      try { renderClipList(); } catch (e) {}
-      try { renderDeleteRanges(); } catch (e) {}
-      try { renderMergeList(); } catch (e) {}
-      try { renderSplitList(); } catch (e) {}
-      try { updateDurationCounter(); } catch (e) {}
+      try { renderClipList(); } catch (e) { console.error('applyLanguage: renderClipList failed', e); }
+      try { renderDeleteRanges(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
+      try { renderMergeList(); } catch (e) { console.error('applyLanguage: renderMergeList failed', e); }
+      try { renderSplitList(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
+      try { updateDurationCounter(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
       try {
         const elsMute = document.getElementById('btn-mute');
         if (elsMute) elsMute.setAttribute('aria-label', isMuted ? t('btn.unmute') : t('btn.mute'));
@@ -576,12 +140,6 @@
       }
     }
 
-    function hideSkeleton(container) {
-      if (!container) return;
-      const skeletons = container.querySelectorAll('.skeleton');
-      skeletons.forEach(s => s.remove());
-    }
-
     function toast(msg, ms = 3000) {
       const el = document.getElementById('toast');
       if (!el) return;
@@ -611,16 +169,7 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
-    function fmtTime(s) {
-      if (!isFinite(s) || s < 0) s = 0;
-      const totalSeconds = Math.round(s * 1000) / 1000;
-      const h = Math.floor(totalSeconds / 3600);
-      const m = Math.floor((totalSeconds % 3600) / 60);
-      const sec = totalSeconds % 60;
-      const secStr = sec.toFixed(3).padStart(6, '0');
-      if (h > 0) return toArabicDigits(`${h}:${String(m).padStart(2, '0')}:${secStr}`);
-      return toArabicDigits(`${m}:${secStr}`);
-    }
+    function fmtTime(s) { return formatTime(s, useArabicDigits); }
 
     function updateTimeline() {
       const elsTimelineProgress = document.getElementById('timeline-progress');
@@ -710,7 +259,7 @@
       if (!force && target === lastAppliedDelay) return;
       lastAppliedDelay = target;
       try { await invoke('player_set_audio_delay', { seconds: target }); }
-      catch (e) { console.error('player_set_audio_delay failed', e); }
+      catch (e) { reportInvokeError('player_set_audio_delay', e); }
     }
 
     async function persistSync() {
@@ -721,7 +270,7 @@
           global: audioDelaySeconds,
           ranges: syncRanges,
         });
-      } catch (e) { console.error('audio_sync_set failed', e); }
+      } catch (e) { reportInvokeError('audio_sync_set', e); }
     }
 
     // Change the GLOBAL offset (manual control). Persists and re-applies.
@@ -761,7 +310,7 @@
           renderSyncRanges();
         }
       } catch (e) {
-        console.error('audio_sync_get failed', e);
+        reportInvokeError('audio_sync_get', e);
       }
       await applyEffectiveDelay(mpvTime, true);
       updateAvSuggestion();
@@ -856,7 +405,7 @@
         // Evaluate range switching at the seek destination immediately.
         applyEffectiveDelay(seconds, true);
       } catch (e) {
-        console.error('player_seek failed', e);
+        reportInvokeError('player_seek', e);
         seekInvokeResolved = true;
       }
     }
@@ -934,6 +483,40 @@
       }
     }
 
+    // Preview-edited auto-skip on raw mpvTime (never the seek-locked display
+    // target). Shared by the poll path and the player://property event path.
+    async function maybeSkipDeletedRange() {
+      if (!(previewEdited && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime))) return;
+      for (const r of deleteRanges) {
+        if (mpvTime >= r.start && mpvTime < r.end) {
+          acquireSeekLock(r.end);
+          await seekPlayer(r.end);
+          break;
+        }
+      }
+    }
+
+    // Live state pushed by mpv property observation (player://property,
+    // throttled to 10/s in the adapter). Time-pos updates the displays,
+    // the seek-lock pin release, A/V-range switching and auto-skip
+    // directly; pause/duration changes resync via a full refreshState().
+    async function onPlayerProperty(name, value) {
+      if (name === 'time-pos') {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return;
+        mpvTime = value;
+        if (!seekLockActive) {
+          currentDisplayTime = value;
+        } else if (seekInvokeResolved && Math.abs(mpvTime - seekLockTarget) <= 0.35) {
+          releaseSeekLock(mpvTime, null);
+        }
+        updateTimeDisplays();
+        applyEffectiveDelay(mpvTime);
+        await maybeSkipDeletedRange();
+      } else if (name === 'pause' || name === 'duration') {
+        await refreshState();
+      }
+    }
+
     async function refreshState() {
       try {
         const st = await invoke('player_state');
@@ -976,20 +559,11 @@
 
         if (aroundCutRunning && !isPlaying && !aroundCutCancel) {
           aroundCutCancel = true;
-          invoke('player_clear_window').catch(e => { console.error("player_seek failed", e); });
+          invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
         }
         updateDurationCounter();
         // Preview edited: skip deleted ranges during playback (uses mpvTime, not locked target)
-        if (previewEdited && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime)) {
-          for (const r of deleteRanges) {
-            if (mpvTime >= r.start && mpvTime < r.end) {
-              const target = r.end;
-              acquireSeekLock(target);
-              await seekPlayer(target);
-              break;
-            }
-          }
-        }
+        await maybeSkipDeletedRange();
         const elsPlay = document.getElementById('btn-play-pause');
         if (elsPlay) elsPlay.textContent = isPlaying ? t('btn.pause') : t('btn.play');
         // All displays from getDisplayTime()
@@ -1039,7 +613,7 @@
         'dpr=', dpr, 'sending=', { x, y, w, h });
       await invoke('player_resize_child_window', {
         x, y, width: w, height: h
-      }).catch(e => console.error('[mpv-child] resize failed', e));
+      }).catch(e => reportInvokeError('mpv child window resize', e));
     }
 
     // Throttled geometry sync via requestAnimationFrame to avoid flooding X11 calls.
@@ -1258,27 +832,7 @@
     }
 
     // Trim controls — parse MM:SS to seconds
-    function parseTimeToSeconds(str) {
-      if (!str) return 0;
-      const parts = str.split(':').map(p => parseFloat(p) || 0);
-      if (parts.length === 2) return parts[0] * 60 + parts[1];
-      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-      return Number(str) || 0;
-    }
 
-    function parseTimeInput(str) {
-      if (typeof str !== 'string') return null;
-      const s = str.trim();
-      if (!s) return null;
-      if (s.includes(':')) {
-        const parts = s.split(':').map(p => p.trim());
-        if (parts.some(p => p === '' || !isFinite(Number(p)))) return null;
-        return parseTimeToSeconds(s);
-      }
-      const n = Number(s);
-      if (!isFinite(n) || n < 0) return null;
-      return n;
-    }
 
     let isTimeEditing = false;
 
@@ -1555,26 +1109,12 @@
       try {
         const path = await invoke('save_project_dialog');
         if (!path) return; // user cancelled the dialog
-        const edl = {
-          version: 1,
-          clips: projectClips.map((c, i) => ({
-            id: i,
-            path: c.path,
-            segments: (c.segments && c.segments.length)
-              ? c.segments.map(sg => ({ start: sg.start, end: sg.end }))
-              : [{ start: c.start, end: c.end }],
-          })),
-          tracks: [
-            { kind: 'video', enabled: true, index: 0 },
-            { kind: 'audio', enabled: true, index: 1 },
-          ],
-          export: {
-            mode: 'stream-copy',
-            preset: 'fast',
-            container: 'mp4',
-            destination: path,
-          },
-        };
+        const edl = buildEdl({
+          clips: toImportClips(projectClips, { preserveSegments: true }),
+          mode: 'stream-copy',
+          preset: 'fast',
+          destination: path,
+        });
         // Full-fidelity project file: the EDL alone cannot carry the UI
         // state (delete ranges, A/V sync, merge list, split segments,
         // export prefs), which the old format silently dropped on save.
@@ -1760,24 +1300,12 @@
       startExportPoll();
 
       try {
-        const edl = {
-          version: 1,
-          clips: projectClips.map((c, i) => ({
-            id: i,
-            path: c.path,
-            segments: [{ start: c.start, end: c.end }],
-          })),
-          tracks: [
-            { kind: 'video', enabled: true, index: 0 },
-            { kind: 'audio', enabled: true, index: 1 },
-          ],
-          export: {
-            mode: (encoder === 'copy' ? 'stream-copy' : 'reencode'),
-            preset: preset,
-            container: 'mp4',
-            destination: dest,
-          },
-        };
+        const edl = buildEdl({
+          clips: toImportClips(projectClips),
+          mode: encoder === 'copy' ? 'stream-copy' : 'reencode',
+          preset: preset,
+          destination: dest,
+        });
         const edlJson = JSON.stringify(edl);
 
         await invoke('project_export', {
@@ -1839,24 +1367,12 @@
       startExportPoll();
 
       try {
-        const edl = {
-          version: 1,
-          clips: projectClips.map((c, i) => ({
-            id: i,
-            path: c.path,
-            segments: [{ start: c.start, end: c.end }],
-          })),
-          tracks: [
-            { kind: 'video', enabled: true, index: 0 },
-            { kind: 'audio', enabled: true, index: 1 },
-          ],
-          export: {
-            mode: 'reencode',
-            preset: preset,
-            container: 'mp4',
-            destination: dest,
-          },
-        };
+        const edl = buildEdl({
+          clips: toImportClips(projectClips),
+          mode: 'reencode',
+          preset: preset,
+          destination: dest,
+        });
         const edlJson = JSON.stringify(edl);
 
         await invoke('project_export_with_sync', {
@@ -1909,9 +1425,46 @@
         if (hint) hint.style.display = isWayland ? 'block' : 'none';
       } catch (e) { /* player_is_wayland unavailable — leave hint hidden */ }
 
-      // Locale dropdown
       const elsLocaleBtn = document.getElementById('btn-locale');
       const elsLocaleDropdown = document.getElementById('locale-dropdown');
+      const elsThemeBtn = document.getElementById('btn-theme');
+      const elsDigits = document.getElementById('btn-digits');
+      const elsOpen = document.getElementById('btn-open');
+      const elsPlay = document.getElementById('btn-play-pause');
+      const elsScrubPrev = document.getElementById('btn-scrub-prev');
+      const elsScrubNext = document.getElementById('btn-scrub-next');
+      const elsSpeed = document.getElementById('speed-select');
+      const elsVolume = document.getElementById('volume-bar');
+      const elsSubSelect = document.getElementById('subtitle-select');
+      const elsSubVisible = document.getElementById('subtitle-visible');
+      const elsSubDelay = document.getElementById('subtitle-delay');
+      const elsAvEarlier = document.getElementById('btn-audio-earlier');
+      const elsAvLater = document.getElementById('btn-audio-later');
+      const elsAvReset = document.getElementById('btn-avsync-reset');
+      const elsAvInput = document.getElementById('avsync-input');
+      const elsExportWithSync = document.getElementById('btn-export-with-sync');
+      const elsSyncAdd = document.getElementById('btn-sync-add-range');
+      const elsMute = document.getElementById('btn-mute');
+      const elsTimeDisplayEdit = document.getElementById('time-display');
+      const elsVideoTimeContainer = document.getElementById('video-time');
+      const elsVideoCurrentTimeEdit = document.getElementById('video-current-time');
+      const elsTimelineBar = document.getElementById('timeline-bar');
+      const elsTimelineHoverTooltip = document.getElementById('timeline-hover-tooltip');
+      const elsTimelineHoverLine = document.getElementById('timeline-hover-line');
+      const elsTimelineRoot = document.getElementById('timeline');
+      const elsExportCancel = document.getElementById('export-cancel-btn');
+      const elsFullscreen = document.getElementById('btn-fullscreen');
+      const elsDiagnosticsBtn = document.getElementById('btn-diagnostics');
+      const elsPlayOverlay = document.getElementById('play-overlay');
+      const elsVideoProgress = document.getElementById('video-progress-bar');
+      // Shared across section functions below (handlers run after init
+      // completes, by which time every section has assigned these).
+      let refreshSubtitleTracks, applyMuted, syncVolumeFill;
+      let moveTimelineHover, hideTimelineHover;
+      let showCursor, hideCursor, mouseHideTimer, dragActive;
+
+      async function initLocaleDropdown() {
+      // Locale dropdown
       const localeItems = Array.from(elsLocaleDropdown.querySelectorAll('.dropdown-item'));
       localeItems.forEach(it => it.setAttribute('tabindex', '-1'));
 
@@ -1920,14 +1473,14 @@
         elsLocaleDropdown.classList.add('show');
         // The video is a native X11 child window painted above the WebView:
         // hide it so the menu is not drawn behind the video.
-        invoke('player_set_child_window_visible', { visible: false }).catch(e => { console.error("player_set_child_window_visible failed", e); });
+        invoke('player_set_child_window_visible', { visible: false }).catch(e => reportInvokeError('player_set_child_window_visible', e));
         placeDropdown(elsLocaleBtn, elsLocaleDropdown);
         const idx = Math.max(0, Math.min(focusIndex, localeItems.length - 1));
         requestAnimationFrame(() => localeItems[idx]?.focus());
       }
       function closeLocaleDropdown(returnFocus = true) {
         elsLocaleDropdown.classList.remove('show');
-        invoke('player_set_child_window_visible', { visible: true }).catch(e => { console.error("player_set_child_window_visible failed", e); });
+        invoke('player_set_child_window_visible', { visible: true }).catch(e => reportInvokeError('player_set_child_window_visible', e));
         if (returnFocus) elsLocaleBtn.focus();
       }
 
@@ -1999,8 +1552,9 @@
         if (elsLocaleDropdown.classList.contains('show')) closeLocaleDropdown(false);
       });
 
+      }
+      async function initThemeToggle() {
       // Theme toggle
-      const elsThemeBtn = document.getElementById('btn-theme');
       elsThemeBtn.addEventListener('click', async () => {
         const order = ['system', 'light', 'dark'];
         const idx = order.indexOf(currentTheme);
@@ -2012,8 +1566,9 @@
         } catch (e) { setStatus(t('msg.themeError', { error: e })); }
       });
 
+      }
+      async function initArabicDigitsToggle() {
       // Arabic-Indic digits toggle
-      const elsDigits = document.getElementById('btn-digits');
       if (elsDigits) {
         elsDigits.addEventListener('click', () => {
           useArabicDigits = !useArabicDigits;
@@ -2024,15 +1579,14 @@
         });
       }
 
+      }
+      async function initOpenFile() {
       // Open file
-      const elsOpen = document.getElementById('btn-open');
-      elsOpen.addEventListener('click', async () => {
+      async function openVideoPath(path) {
+        if (!path) return;
+        currentFile = path;
+        setStatus(t('status.loading'));
         try {
-          const path = await invoke('open_file_dialog');
-          if (!path) return;
-          currentFile = path;
-          setStatus(t('status.loading'));
-          try {
             // Size the mpv child window to #video-surface BEFORE load so mpv
             // draws into a correctly-sized window (avoids audio-only / black video).
             await syncChildWindowGeometry();
@@ -2107,18 +1661,45 @@ const elsPlaceholder = document.getElementById('placeholder');
             setStatus(t('msg.load-failed', { error: err }));
             toast(t('msg.load-failed', { error: err }));
           }
+      }
+
+      function resetProjectState() {
+        projectClips = [];
+        deleteRanges = [];
+        syncRanges = [];
+        mergeClips = [];
+        renderClipList();
+        renderDeleteRanges();
+        renderSyncRanges();
+        renderMergeList();
+        setStatus(t('status.idle'));
+      }
+
+      elsOpen.addEventListener('click', async () => {
+        try {
+          const path = await invoke('open_file_dialog');
+          await openVideoPath(path);
         } catch (e) { setStatus(t('msg.dialog-error', { error: e })); }
       });
+      // Desktop-entry launches (--open-file / positional path / --new-project):
+      // consume the launch arguments parsed in Rust, exactly once.
+      try {
+        const pending = await invoke('cli_take_pending');
+        if (pending && pending.openPath) await openVideoPath(pending.openPath);
+        else if (pending && pending.newProject) resetProjectState();
+      } catch (e) { reportInvokeError('cli_take_pending', e); }
 
+      }
+      async function initPlayPause() {
       // Play / pause
-      const elsPlay = document.getElementById('btn-play-pause');
       elsPlay.addEventListener('click', async () => {
         try { await invoke('player_play_pause'); await refreshState(); }
         catch (e) { reportInvokeError('player_play_pause', e); }
       });
 
+      }
+      async function initScrubPrev() {
       // Scrub previous frame (precision frame-accurate)
-      const elsScrubPrev = document.getElementById('btn-scrub-prev');
       elsScrubPrev.addEventListener('click', async () => {
         if (!currentFile) return;
         try {
@@ -2138,8 +1719,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         } catch (e) { toast(t('msg.scrub-prev-failed', { error: e })); }
       });
 
+      }
+      async function initScrubNext() {
       // Scrub next frame (precision frame-accurate)
-      const elsScrubNext = document.getElementById('btn-scrub-next');
       elsScrubNext.addEventListener('click', async () => {
         if (!currentFile) return;
         try {
@@ -2159,18 +1741,20 @@ const elsPlaceholder = document.getElementById('placeholder');
         } catch (e) { toast(t('msg.scrub-next-failed', { error: e })); }
       });
 
+      }
+      async function initSpeed() {
       // Speed
-      const elsSpeed = document.getElementById('speed-select');
       elsSpeed.addEventListener('change', async (e) => {
         try { await invoke('player_set_speed', { rate: parseFloat(e.target.value) }); }
         catch (err) { reportInvokeError('player_set_speed', err); }
       });
 
+      }
+      async function initVolume() {
       // Volume
-      const elsVolume = document.getElementById('volume-bar');
 
       // Filled part of the volume slider: the stored level, or 0% while muted.
-      function syncVolumeFill() {
+      syncVolumeFill = function syncVolumeFill() {
         if (!elsVolume) return;
         const level = Math.round((parseFloat(elsVolume.value) || 0) * 100);
         elsVolume.style.setProperty('--vol-pct', `${isMuted ? 0 : level}%`);
@@ -2179,18 +1763,18 @@ const elsPlaceholder = document.getElementById('placeholder');
       syncVolumeFill();
 
       elsVolume.addEventListener('input', async (e) => {
-        // Adjusting the volume while muted brings the sound back.
-        if (isMuted) document.getElementById('btn-mute')?.click();
+        // Adjusting the volume while muted brings the sound back. Await the
+        // unmute so it cannot race the volume change that follows.
+        if (isMuted) await applyMuted(false);
         try { await invoke('player_set_volume', { volume: parseFloat(e.target.value) }); }
         catch (err) { reportInvokeError('player_set_volume', err); }
         syncVolumeFill();
       });
 
+      }
+      async function initSubtitles() {
       // Subtitles: track select / visibility / delay / external load.
-      const elsSubSelect = document.getElementById('subtitle-select');
-      const elsSubVisible = document.getElementById('subtitle-visible');
-      const elsSubDelay = document.getElementById('subtitle-delay');
-      async function refreshSubtitleTracks() {
+      refreshSubtitleTracks = async function refreshSubtitleTracks() {
         if (!elsSubSelect) return;
         try {
           const tracks = await invoke('player_get_tracks');
@@ -2209,7 +1793,7 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (tr.selected) selectedVal = String(tr.index);
           }
           elsSubSelect.value = selectedVal;
-        } catch (e) { console.error('player_get_tracks failed', e); }
+        } catch (e) { reportInvokeError('player_get_tracks', e); }
       }
       elsSubSelect?.addEventListener('change', async () => {
         try {
@@ -2236,12 +1820,10 @@ const elsPlaceholder = document.getElementById('placeholder');
         } catch (e) { reportInvokeError('player_load_subtitle', e); }
       });
 
+      }
+      async function initAvSyncPanel() {
       // A/V sync (audio-delay, playback only). Effect-labelled: "earlier" and
       // "later" describe what the user hears, not the sign of the value.
-      const elsAvEarlier = document.getElementById('btn-audio-earlier');
-      const elsAvLater = document.getElementById('btn-audio-later');
-      const elsAvReset = document.getElementById('btn-avsync-reset');
-      const elsAvInput = document.getElementById('avsync-input');
       if (elsAvEarlier) elsAvEarlier.addEventListener('click', (e) => nudgeAudioDelay(-1, e.shiftKey));
       if (elsAvLater) elsAvLater.addEventListener('click', (e) => nudgeAudioDelay(1, e.shiftKey));
       if (elsAvReset) elsAvReset.addEventListener('click', async () => {
@@ -2258,31 +1840,43 @@ const elsPlaceholder = document.getElementById('placeholder');
         if (Number.isFinite(ms)) applyGlobal(ms / 1000);
         else updateAvsyncLabel();
       });
-      const elsExportWithSync = document.getElementById('btn-export-with-sync');
       if (elsExportWithSync) elsExportWithSync.addEventListener('click', () => {
         doExportWithSync();
       });
-      const elsSyncAdd = document.getElementById('btn-sync-add-range');
       if (elsSyncAdd) elsSyncAdd.addEventListener('click', () => addSyncRange());
 
-      // Mute toggle
-      const elsMute = document.getElementById('btn-mute');
-      elsMute.addEventListener('click', async () => {
-        isMuted = !isMuted;
+      }
+      async function initMuteToggle() {
+      // Mute toggle. updateMuteUI() reflects isMuted into the button/row;
+      // applyMuted() is the awaitable IPC path shared by the mute button
+      // and the volume slider (unmuting on volume input must complete
+      // before the volume change, not race it via a synthetic click).
+      function updateMuteUI() {
+        elsMute.innerHTML = isMuted
+          ? '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>'
+          : '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+        elsMute.setAttribute('aria-label', isMuted ? t('btn.unmute') : t('btn.mute'));
+        const elsVolumeRow = document.getElementById('volume-row');
+        if (elsVolumeRow) elsVolumeRow.classList.toggle('is-muted', isMuted);
+        syncVolumeFill();
+      }
+      applyMuted = async function applyMuted(muted) {
+        const previous = isMuted;
+        isMuted = muted;
         try {
           await invoke('player_set_muted', { muted: isMuted });
-          elsMute.innerHTML = isMuted
-            ? '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>'
-            : '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
-          elsMute.setAttribute('aria-label', isMuted ? t('btn.unmute') : t('btn.mute'));
-          const elsVolumeRow = document.getElementById('volume-row');
-          if (elsVolumeRow) elsVolumeRow.classList.toggle('is-muted', isMuted);
-          syncVolumeFill();
-        } catch (e) { toast(t('msg.mute-failed', { error: e })); }
-      });
+          updateMuteUI();
+        } catch (e) {
+          // Keep UI state in sync with the player on failure.
+          isMuted = previous;
+          reportInvokeError('player_set_muted', e);
+        }
+      }
+      elsMute.addEventListener('click', () => { applyMuted(!isMuted); });
 
+      }
+      async function initTimeEdit() {
       // Double-click time to edit
-      const elsTimeDisplayEdit = document.getElementById('time-display');
       if (elsTimeDisplayEdit) {
         elsTimeDisplayEdit.addEventListener('dblclick', (e) => {
           e.preventDefault();
@@ -2299,7 +1893,6 @@ const elsPlaceholder = document.getElementById('placeholder');
           if (span) beginTimeEdit(span, { suffix: () => ` / ${fmtTime(duration)}` });
         });
       }
-      const elsVideoTimeContainer = document.getElementById('video-time');
       if (elsVideoTimeContainer) {
         elsVideoTimeContainer.addEventListener('dblclick', (e) => {
           e.preventDefault();
@@ -2308,7 +1901,6 @@ const elsPlaceholder = document.getElementById('placeholder');
           if (span) beginTimeEdit(span, null);
         });
       }
-      const elsVideoCurrentTimeEdit = document.getElementById('video-current-time');
       if (elsVideoCurrentTimeEdit) {
         elsVideoCurrentTimeEdit.addEventListener('dblclick', (e) => {
           e.preventDefault();
@@ -2316,10 +1908,11 @@ const elsPlaceholder = document.getElementById('placeholder');
           beginTimeEdit(elsVideoCurrentTimeEdit, null);
         });
       }
+      }
+      async function initTimelineClick() {
       // Timeline bar click
-      const elsTimelineBar = document.getElementById('timeline-bar');
       elsTimelineBar.addEventListener('click', async (e) => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => { console.error("player_seek failed", e); }); }
+        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); }
         if (!duration) return;
         const rect = elsTimelineBar.getBoundingClientRect();
         const dir = document.documentElement.dir;
@@ -2340,6 +1933,8 @@ const elsPlaceholder = document.getElementById('placeholder');
          hideScrubPreview();
       });
 
+      }
+      async function initTimelineKeyboard() {
       // Timeline keyboard support
        elsTimelineBar.addEventListener('keydown', async (e) => {
          if (!duration) return;
@@ -2363,11 +1958,13 @@ const elsPlaceholder = document.getElementById('placeholder');
          hideScrubPreview();
        });
 
+      }
+      async function initTimelineDrag() {
       // Timeline drag
       let dragStartX = 0;
       let dragStartPct = 0;
       let dragCurrentPct = 0;
-      let dragActive = false;
+      dragActive = false;
 
       const startDrag = (clientX) => {
         if (!duration) return;
@@ -2450,7 +2047,6 @@ const elsPlaceholder = document.getElementById('placeholder');
         startDrag(e.clientX);
         doDrag(e.clientX);
       });
-      let mouseHideTimer;
       window.addEventListener('mousemove', (e) => {
         if (dragActive) doDrag(e.clientX);
         clearTimeout(mouseHideTimer);
@@ -2472,12 +2068,11 @@ const elsPlaceholder = document.getElementById('placeholder');
       }, { passive: false });
       window.addEventListener('touchend', endDrag);
 
+      }
+      async function initTimelineHover() {
       // Hover time readout on the timeline bar
-      const elsTimelineHoverTooltip = document.getElementById('timeline-hover-tooltip');
-      const elsTimelineHoverLine = document.getElementById('timeline-hover-line');
-      const elsTimelineRoot = document.getElementById('timeline');
 
-      function moveTimelineHover(clientX) {
+      moveTimelineHover = function moveTimelineHover(clientX) {
         if (!duration || !elsTimelineHoverTooltip || !elsTimelineHoverLine || !elsTimelineRoot) return;
         const barRect = elsTimelineBar.getBoundingClientRect();
         if (barRect.width <= 0) return;
@@ -2507,7 +2102,7 @@ const elsPlaceholder = document.getElementById('placeholder');
         elsTimelineHoverTooltip.style.top = `${Math.max(2, barTop - tooltipHeight - 2)}px`;
       }
 
-      function hideTimelineHover() {
+      hideTimelineHover = function hideTimelineHover() {
         if (elsTimelineHoverLine) elsTimelineHoverLine.classList.remove('visible');
         if (elsTimelineHoverTooltip) {
           elsTimelineHoverTooltip.classList.remove('visible');
@@ -2522,6 +2117,8 @@ const elsPlaceholder = document.getElementById('placeholder');
         if (!dragActive) hideTimelineHover();
       });
 
+      }
+      async function initExportButtons() {
       // Export buttons
       document.getElementById('btn-export').addEventListener('click', doExport);
       document.getElementById('btn-open-empty')?.addEventListener('click', () => document.getElementById('btn-open')?.click());
@@ -2531,7 +2128,6 @@ const elsPlaceholder = document.getElementById('placeholder');
       document.getElementById('btn-load-project')?.addEventListener('click', loadProject);
 
       // Abort an in-flight export.
-      const elsExportCancel = document.getElementById('export-cancel-btn');
       if (elsExportCancel) {
         elsExportCancel.addEventListener('click', async () => {
           try {
@@ -2545,15 +2141,16 @@ const elsPlaceholder = document.getElementById('placeholder');
         });
       }
 
+      }
+      async function initFullscreen() {
       // Fullscreen
-      const elsFullscreen = document.getElementById('btn-fullscreen');
-      const hideCursor = () => {
+      hideCursor = () => {
         const app = document.getElementById('app');
         if (app.classList.contains('is-fullscreen')) {
           app.classList.add('cursor-hidden');
         }
       };
-      const showCursor = () => {
+      showCursor = () => {
         document.getElementById('app').classList.remove('cursor-hidden');
       };
       
@@ -2575,8 +2172,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         }
       });
 
+      }
+      async function initDiagnosticsButton() {
       // Diagnostics
-      const elsDiagnosticsBtn = document.getElementById('btn-diagnostics');
       elsDiagnosticsBtn.addEventListener('click', async () => {
         try { await showDiagnostics(); }
         catch (e) { reportInvokeError('showDiagnostics', e); }
@@ -2596,8 +2194,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         catch (e) { reportInvokeError('player_play_pause', e); }
       });
 
+      }
+      async function initPlayOverlay() {
       // Play overlay click
-      const elsPlayOverlay = document.getElementById('play-overlay');
       elsPlayOverlay.addEventListener('click', async () => {
         try { await invoke('player_play_pause'); await refreshState(); }
         catch (e) { reportInvokeError('player_play_pause', e); }
@@ -2610,8 +2209,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         }
       });
 
+      }
+      async function initVideoProgressClick() {
       // Click on in-video progress bar to seek
-      const elsVideoProgress = document.getElementById('video-progress-bar');
       if (elsVideoProgress) {
         elsVideoProgress.addEventListener('click', async (e) => {
           if (!duration || duration <= 0) return;
@@ -2634,12 +2234,14 @@ const elsPlaceholder = document.getElementById('placeholder');
            elsVideoProgress.setAttribute('aria-valuenow', Math.round(pct * 100));
            currentDisplayTime = seconds;
            acquireSeekLock(seconds);
-           await (seekChain = seekChain.then(() => invoke('player_seek', { seconds })).catch(e => { console.error('player_seek failed', e); }));
+           await (seekChain = seekChain.then(() => invoke('player_seek', { seconds })).catch(e => reportInvokeError('player_seek', e)));
            await refreshState();
            updateTimeline();
         });
       }
 
+      }
+      async function initKeyboardShortcuts() {
       // Keyboard shortcuts
       document.addEventListener('keydown', async (e) => {
         // Don't trigger shortcuts if a button has focus (Space would trigger both click + play)
@@ -2713,6 +2315,8 @@ const elsPlaceholder = document.getElementById('placeholder');
         }
       });
 
+      }
+      async function initProjectPanel() {
       // Project panel tabs
       const panelTabs = Array.from(document.querySelectorAll('.panel-tab'));
       panelTabs.forEach((tab, idx) => {
@@ -2744,9 +2348,24 @@ const elsPlaceholder = document.getElementById('placeholder');
         sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'clips');
       });
 
-      // Skip the IPC poll while hidden (half-second state churn for nobody);
-      // refresh immediately when the window becomes visible again.
-      setInterval(() => { if (!document.hidden) refreshState(); }, 500);
+      }
+      async function initPollingAndVisibility() {
+      // Primary live updates arrive via player://property events (mpv
+      // property observation, ~10/s for time-pos); the poll below is only
+      // a slow safety net for seek-lock expiry and uncovered state.
+      // Skip the poll while hidden; refresh immediately when visible again.
+      setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+      (async () => {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          await listen('player://property', (e) => {
+            const p = e && e.payload;
+            if (p && typeof p.name === 'string') onPlayerProperty(p.name, p.value);
+          });
+        } catch (err) {
+          reportInvokeError('player property events unavailable (polling fallback active)', err);
+        }
+      })();
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) refreshState();
       });
@@ -2757,6 +2376,8 @@ const elsPlaceholder = document.getElementById('placeholder');
       initDragDrop();
       await updateCompatibility();
 
+      }
+      async function initResizeHandling() {
       // Handle window resize — throttled via scheduleSync (requestAnimationFrame).
       window.addEventListener('resize', scheduleSync);
 
@@ -2799,6 +2420,33 @@ const elsPlaceholder = document.getElementById('placeholder');
           }
         }, 100));
       }
+      }
+      await initLocaleDropdown();
+      await initThemeToggle();
+      await initArabicDigitsToggle();
+      await initOpenFile();
+      await initPlayPause();
+      await initScrubPrev();
+      await initScrubNext();
+      await initSpeed();
+      await initVolume();
+      await initSubtitles();
+      await initAvSyncPanel();
+      await initMuteToggle();
+      await initTimeEdit();
+      await initTimelineClick();
+      await initTimelineKeyboard();
+      await initTimelineDrag();
+      await initTimelineHover();
+      await initExportButtons();
+      await initFullscreen();
+      await initDiagnosticsButton();
+      await initPlayOverlay();
+      await initVideoProgressClick();
+      await initKeyboardShortcuts();
+      await initProjectPanel();
+      await initPollingAndVisibility();
+      await initResizeHandling();
     }
 
     // ---- Dropdown viewport boundary detection (auto flip) ----
@@ -2978,22 +2626,8 @@ const elsPlaceholder = document.getElementById('placeholder');
     const delRangesList = document.getElementById('delete-ranges-list');
     const delExportBtn = document.getElementById('btn-export-deleted');
 
-    function formatSeconds(sec) {
-      const h = Math.floor(sec / 3600);
-      const m = Math.floor((sec % 3600) / 60);
-      const s = sec % 60;
-      const whole = Math.floor(s);
-      const ms = Math.round((s - whole) * 1000);
-      return toArabicDigits(`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(whole).padStart(2,'0')}.${String(ms).padStart(3,'0')}`);
-    }
+    function formatSeconds(sec) { return formatDuration(sec, useArabicDigits); }
 
-    function parseSeconds(str) {
-      if (!str) return 0;
-      const parts = str.split(':').map(p => parseFloat(p) || 0);
-      if (parts.length === 3) return parts[0]*3600 + parts[1]*60 + parts[2];
-      if (parts.length === 2) return parts[0]*60 + parts[1];
-      return parts[0];
-    }
 
     // Visualize deleted ranges on the timeline bar: hatched blocks in the
     // overlay layer plus edge ticks in the markers layer. Positions are
@@ -3124,7 +2758,7 @@ const elsPlaceholder = document.getElementById('placeholder');
     const btnAroundCut = document.getElementById('btn-preview-around-cut');
     if (btnAroundCut) {
       btnAroundCut.addEventListener('click', async () => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => { console.error("player_seek failed", e); }); return; }
+        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); return; }
         if (!currentFile || !duration) { toast(t('msg.no-video')); return; }
         // Merge overlapping delete ranges so preview reflects actual final cuts.
         const sortedRanges = [...deleteRanges].sort((a, b) => (a.start || 0) - (b.start || 0));
@@ -3198,7 +2832,7 @@ const elsPlaceholder = document.getElementById('placeholder');
         toast(t('msg.previewing-cuts'));
         try {
           if (!isPlaying) {
-            await invoke('player_play_pause').catch(e => { console.error("player_play_pause failed", e); });
+            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
             isPlaying = true;
           }
           for (const seg of segments) {
@@ -3238,13 +2872,13 @@ const elsPlaceholder = document.getElementById('placeholder');
           toast(t('msg.export-failed', { error: e }));
         } finally {
           if (isPlaying) {
-            await invoke('player_play_pause').catch(e => { console.error("player_play_pause failed", e); });
+            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
             isPlaying = false;
           }
           aroundCutRunning = false;
           aroundCutCancel = false;
           btnAroundCut.classList.remove('active');
-          await invoke('player_clear_window').catch(e => { console.error("player_seek failed", e); });
+          await invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
           await refreshState();
         }
       });
@@ -3360,15 +2994,12 @@ const elsPlaceholder = document.getElementById('placeholder');
         path: c.path,
         segments: [{ start: 0, end: c.duration || 0 }],
       }));
-      const edl = {
-        version: 1,
+      const edl = buildEdl({
         clips,
-        tracks: [
-          { kind: 'video', enabled: true, index: 0 },
-          { kind: 'audio', enabled: true, index: 1 },
-        ],
-        export: { mode: (encoderPref === 'copy' ? 'stream-copy' : 'reencode'), preset: qualityPreset, container: 'mp4', destination: path },
-      };
+        mode: encoderPref === 'copy' ? 'stream-copy' : 'reencode',
+        preset: qualityPreset,
+        destination: path,
+      });
       try {
         setExportBusy(true);
         startExportPoll();
@@ -3431,4 +3062,4 @@ const elsPlaceholder = document.getElementById('placeholder');
       }
     });
 
-    init().catch((e) => console.error('init failed', e));
+    init().catch((e) => { console.error('init failed', e); reportInvokeError('init', e); });
