@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capabilities for the main FrameForge window. The frontend uses only core Tauri APIs (event listen/unlisten for player notifications) plus the application's own commands, which are not permission-gated. No plugin permissions are granted beyond the core defaults.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

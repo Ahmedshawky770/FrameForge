@@ -64,14 +64,28 @@ fn load_store(app: &AppHandle) -> SyncStore {
         .unwrap_or_default()
 }
 
-fn save_store(app: &AppHandle, store: &SyncStore) {
-    let path = store_path(app);
+/// Persist `store` to `path`, creating parent directories as needed.
+/// Every failure (directory creation, serialization, write) is returned
+/// with context so callers can surface it instead of reporting success
+/// for a sync offset that was never saved. Mirrors `save_prefs_to_path`
+/// in `locale_theme`.
+fn save_store_to_path(path: &std::path::Path, store: &SyncStore) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create audio-sync directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
-    if let Ok(json) = serde_json::to_string(store) {
-        let _ = std::fs::write(path, json);
-    }
+    let json = serde_json::to_string(store)
+        .map_err(|e| format!("cannot serialize audio-sync store: {e}"))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("cannot write audio-sync store to {}: {e}", path.display()))
+}
+
+fn save_store(app: &AppHandle, store: &SyncStore) -> Result<(), String> {
+    save_store_to_path(&store_path(app), store)
 }
 
 fn signature(path: &str) -> Option<FileSignature> {
@@ -92,12 +106,6 @@ fn key(path: &str, sig: &FileSignature) -> String {
     format!("{}|{}|{}", path, sig.size, sig.mtime_nanos)
 }
 
-/// Return the file's identity (size + mtime) so a changed file is treated as new.
-#[command]
-pub async fn media_file_signature(path: String) -> Option<FileSignature> {
-    signature(&path)
-}
-
 /// Load the saved sync state (global offset + range offsets) for a file.
 /// Returns a default (zero) state when nothing is saved.
 #[command]
@@ -112,7 +120,41 @@ pub async fn audio_sync_get(app: AppHandle, path: String) -> FileSync {
         .unwrap_or_default()
 }
 
+fn validate_sync(global: f64, ranges: &[SyncRegion]) -> Result<(), String> {
+    if !global.is_finite() {
+        return Err(format!("global audio delay must be finite, got {global}"));
+    }
+    let mut sorted: Vec<&SyncRegion> = ranges.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (i, r) in sorted.iter().enumerate() {
+        if !r.start.is_finite() || !r.end.is_finite() || !r.offset.is_finite() {
+            return Err("sync range bounds and offset must be finite".into());
+        }
+        if r.start < 0.0 || r.end <= r.start {
+            return Err(format!(
+                "sync range must satisfy 0 <= start < end, got [{}, {})",
+                r.start, r.end
+            ));
+        }
+        if let Some(prev) = sorted.get(i.wrapping_sub(1)).filter(|_| i > 0) {
+            if r.start < prev.end {
+                return Err(format!(
+                    "sync ranges must not overlap: [{}, {}) overlaps [{}, {})",
+                    prev.start, prev.end, r.start, r.end
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Persist the sync state (global offset + range offsets) for a file.
+/// Save failures are propagated: reporting success for an offset that was
+/// never written would silently lose the user's A/V correction on restart.
 #[command]
 pub async fn audio_sync_set(
     app: AppHandle,
@@ -120,12 +162,17 @@ pub async fn audio_sync_set(
     global: f64,
     ranges: Vec<SyncRegion>,
 ) -> Result<(), String> {
+    validate_sync(global, &ranges)?;
     let sig = signature(&path).ok_or_else(|| format!("cannot stat file: {path}"))?;
     let mut store = load_store(&app);
+    // Prune stale signatures for the same path (file changed size/mtime):
+    // only the current signature's entry is meaningful.
+    let stale_prefix = format!("{path}|");
+    store.entries.retain(|k, _| !k.starts_with(&stale_prefix));
     store
         .entries
         .insert(key(&path, &sig), FileSync { global, ranges });
-    save_store(&app, &store);
+    save_store(&app, &store)?;
     Ok(())
 }
 
@@ -136,18 +183,13 @@ pub async fn player_set_audio_delay(
     handle: State<'_, Arc<Mutex<MpvPlayer>>>,
     seconds: f64,
 ) -> Result<(), String> {
+    if !seconds.is_finite() {
+        return Err(format!("audio delay must be finite, got {seconds}"));
+    }
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    let _ = frameforge_tauri_plugin_player::player_set_audio_delay_inner(&mut p, seconds);
+    frameforge_tauri_plugin_player::player_set_audio_delay_inner(&mut p, seconds)
+        .map_err(|e| format!("failed to apply audio delay: {e}"))?;
     Ok(())
-}
-
-/// Get the live player's current A/V sync offset (seconds).
-#[command]
-pub async fn player_get_audio_delay(
-    handle: State<'_, Arc<Mutex<MpvPlayer>>>,
-) -> Result<Option<f64>, String> {
-    let p = handle.lock().map_err(|e| e.to_string())?;
-    Ok(frameforge_tauri_plugin_player::player_get_audio_delay_inner(&p))
 }
 
 /// Suggest an A/V sync offset (seconds) from the container's stream start
@@ -162,3 +204,104 @@ pub async fn media_detect_av_offset(path: String) -> Option<f64> {
 }
 
 use std::sync::Arc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("frameforge_audiosync_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn save_store_to_path_writes_serialized_store() {
+        let dir = temp_store_dir("ok");
+        let path = dir.join("nested").join("audio_sync.json");
+        let mut store = SyncStore::default();
+        store.entries.insert(
+            "clip.mp4|10|20".to_string(),
+            FileSync {
+                global: 0.25,
+                ranges: vec![SyncRegion {
+                    start: 1.0,
+                    end: 2.0,
+                    offset: -0.1,
+                }],
+            },
+        );
+        save_store_to_path(&path, &store).expect("save must succeed");
+        let text = std::fs::read_to_string(&path).expect("store file must exist");
+        let loaded: SyncStore = serde_json::from_str(&text).expect("store must parse");
+        assert_eq!(loaded.entries["clip.mp4|10|20"].global, 0.25);
+        assert_eq!(loaded.entries["clip.mp4|10|20"].ranges.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_store_to_path_parent_is_file_errors() {
+        let dir = temp_store_dir("blocker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("audio_sync.json");
+        let err = save_store_to_path(&path, &SyncStore::default())
+            .expect_err("parent path is a file: directory creation must fail");
+        assert!(
+            err.contains("cannot create audio-sync directory"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_sync_rejects_non_finite_and_overlap() {
+        assert!(validate_sync(f64::NAN, &[]).is_err());
+        assert!(validate_sync(f64::INFINITY, &[]).is_err());
+        assert!(validate_sync(
+            0.0,
+            &[SyncRegion {
+                start: 2.0,
+                end: 1.0,
+                offset: 0.1
+            }]
+        )
+        .is_err());
+        assert!(validate_sync(
+            0.0,
+            &[
+                SyncRegion {
+                    start: 0.0,
+                    end: 5.0,
+                    offset: 0.1
+                },
+                SyncRegion {
+                    start: 4.0,
+                    end: 6.0,
+                    offset: 0.2
+                },
+            ]
+        )
+        .is_err());
+        assert!(validate_sync(
+            0.1,
+            &[SyncRegion {
+                start: 1.0,
+                end: 2.0,
+                offset: f64::NAN
+            }]
+        )
+        .is_err());
+        assert!(validate_sync(
+            0.1,
+            &[SyncRegion {
+                start: 1.0,
+                end: 2.0,
+                offset: 0.2
+            }]
+        )
+        .is_ok());
+    }
+}

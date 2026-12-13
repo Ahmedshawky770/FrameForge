@@ -99,15 +99,6 @@ pub async fn player_set_muted(
 }
 
 #[command]
-pub async fn player_step_frame(
-    handle: State<'_, Arc<Mutex<MpvPlayer>>>,
-) -> Result<PlayerState, String> {
-    let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_step_frame_inner(&mut p);
-    Ok(PlayerState::from_mpv(&p))
-}
-
-#[command]
 pub async fn player_toggle_fullscreen(window: State<'_, WebviewWindow>) -> Result<bool, String> {
     let current = window.is_fullscreen().unwrap_or(false);
     let next = !current;
@@ -173,22 +164,6 @@ pub async fn player_get_vo(
 ) -> Result<Option<String>, String> {
     let p = handle.lock().map_err(|e| e.to_string())?;
     Ok(frameforge_tauri_plugin_player::player_get_vo(&p))
-}
-
-#[command]
-pub async fn player_get_volume(
-    handle: State<'_, Arc<Mutex<MpvPlayer>>>,
-) -> Result<Option<f64>, String> {
-    let p = handle.lock().map_err(|e| e.to_string())?;
-    Ok(frameforge_tauri_plugin_player::player_get_volume(&p))
-}
-
-#[command]
-pub async fn player_get_speed(
-    handle: State<'_, Arc<Mutex<MpvPlayer>>>,
-) -> Result<Option<f64>, String> {
-    let p = handle.lock().map_err(|e| e.to_string())?;
-    Ok(frameforge_tauri_plugin_player::player_get_speed(&p))
 }
 
 /// Resize/move the mpv child X11 window to match #video-surface bounds.

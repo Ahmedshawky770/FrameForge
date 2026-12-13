@@ -9,6 +9,7 @@ frameforge-core-types = { path = "../core-types" }
 libmpv = { workspace = true }
 tauri = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 
 [lib]

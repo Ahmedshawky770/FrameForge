@@ -110,6 +110,13 @@ impl MpvPlayer {
         // handle it borrows from.
         let event_ctx_inner = inner.create_event_context();
         let _ = event_ctx_inner.enable_event(libmpv::events::mpv_event_id::EndFile);
+        // Observe live playback properties so the frontend can render from
+        // "player://property" events instead of polling player_state at
+        // 2 Hz. Best-effort like the other option sets: EndFile handling
+        // above does not depend on these succeeding.
+        let _ = event_ctx_inner.observe_property("time-pos", libmpv::Format::Double, 1001);
+        let _ = event_ctx_inner.observe_property("pause", libmpv::Format::Flag, 1002);
+        let _ = event_ctx_inner.observe_property("duration", libmpv::Format::Double, 1003);
         let event_ctx_inner = unsafe {
             std::mem::transmute::<
                 libmpv::events::EventContext<'_>,
@@ -134,6 +141,10 @@ impl MpvPlayer {
         let app_t = app_handle.clone();
         let event_thread = std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
+            use std::time::{Duration, Instant};
+            // time-pos property changes fire per frame; coalesce emits to
+            // at most 10/s (still 5x fresher than the old 500 ms poll).
+            let mut last_timepos_emit = Instant::now() - Duration::from_secs(1);
             loop {
                 if stop_t.load(Ordering::SeqCst) {
                     break;
@@ -151,6 +162,38 @@ impl MpvPlayer {
                 };
                 let stop_after_wait = stop_t.load(Ordering::SeqCst);
                 match ev.wait_event(0.5) {
+                    Some(Ok(libmpv::events::Event::PropertyChange { name, change, .. })) => {
+                        let name = name.to_string();
+                        let value = match &change {
+                            libmpv::events::PropertyData::Double(v) => serde_json::json!(*v),
+                            libmpv::events::PropertyData::Flag(b) => serde_json::json!(*b),
+                            _ => serde_json::Value::Null,
+                        };
+                        drop(guard);
+                        if name == "time-pos" {
+                            let now = Instant::now();
+                            if now.duration_since(last_timepos_emit) < Duration::from_millis(100) {
+                                // Coalesced: the next change emits again.
+                            } else {
+                                last_timepos_emit = now;
+                                if let Some(app) =
+                                    app_t.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                                {
+                                    let _ = app.emit(
+                                        "player://property",
+                                        serde_json::json!({ "name": name, "value": value }),
+                                    );
+                                }
+                            }
+                        } else if let Some(app) =
+                            app_t.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            let _ = app.emit(
+                                "player://property",
+                                serde_json::json!({ "name": name, "value": value }),
+                            );
+                        }
+                    }
                     Some(Ok(libmpv::events::Event::EndFile(reason))) => {
                         drop(guard);
                         if reason == 0 && active_t.load(Ordering::SeqCst) {

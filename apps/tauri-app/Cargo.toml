@@ -23,10 +23,9 @@ raw-window-handle = "0.6"
 rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
 # Base64 encoding for scrub frame data URLs
 base64 = "0.22"
-# MPRIS D-Bus integration
-zbus = { version = "6", features = ["tokio", "default"] }
-zbus_macros = { version = "6", features = ["default"] }
-futures = "0.3"
+# NOTE: MPRIS D-Bus integration is planned but NOT implemented; the zbus
+# dependencies were removed because nothing referenced them. Re-add them
+# together with the implementation.
 url = "2"
 
 [build-dependencies]

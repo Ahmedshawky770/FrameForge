@@ -1,14 +1,40 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use frameforge_mpv_adapter::MpvPlayer;
-use frameforge_tauri_app::commands::{audio_sync, locale_theme, player, project, scrub, subtitle};
+use frameforge_tauri_app::commands::{
+    audio_sync, cli_args, locale_theme, player, project, scrub, subtitle,
+};
 use frameforge_tauri_app::setup;
 use frameforge_tauri_app::state::{
-    ExportState, LocaleState, ScrubState, ThemeState, WaylandState, WindowXidState,
+    CliArgsState, ExportState, LocaleState, ScrubState, ThemeState, WaylandState, WindowXidState,
 };
 use std::sync::{Arc, Mutex};
 
 fn main() {
+    // Desktop-entry / shell launch arguments. The .desktop actions use
+    // --new-project and --open-file %F; a bare positional path (e.g. from a
+    // file manager or `frameforge video.mp4`) opens that file. Consumed
+    // once by the frontend via cli_take_pending.
+    let mut cli_args_state = CliArgsState::default();
+    let mut argv = std::env::args().skip(1);
+    while let Some(arg) = argv.next() {
+        match arg.as_str() {
+            "--new-project" => cli_args_state.new_project = true,
+            "--open-file" => {
+                if let Some(p) = argv.next() {
+                    cli_args_state.open_path = Some(p);
+                }
+            }
+            s if s.starts_with("--open-file=") => {
+                cli_args_state.open_path = Some(s.trim_start_matches("--open-file=").to_string());
+            }
+            s if !s.starts_with('-') && cli_args_state.open_path.is_none() => {
+                cli_args_state.open_path = Some(s.to_string());
+            }
+            _ => {}
+        }
+    }
+
     let player = Arc::new(Mutex::new(
         MpvPlayer::new().expect("failed to create mpv player"),
     ));
@@ -21,10 +47,11 @@ fn main() {
         .manage(player)
         .manage(Mutex::new(LocaleState::default()))
         .manage(Mutex::new(ThemeState::default()))
-        .manage(Mutex::new(ScrubState::default()))
+        .manage(Arc::new(Mutex::new(ScrubState::default())))
         .manage(Mutex::new(WindowXidState::default()))
         .manage(Mutex::new(WaylandState::default()))
         .manage(export_state)
+        .manage(Mutex::new(cli_args_state))
         .invoke_handler(tauri::generate_handler![
             // i18n
             locale_theme::locale_get,
@@ -46,9 +73,6 @@ fn main() {
             player::player_clear_window,
             player::player_set_speed,
             player::player_set_volume,
-            player::player_get_volume,
-            player::player_get_speed,
-            player::player_step_frame,
             player::player_set_muted,
             player::player_toggle_fullscreen,
             player::player_state,
@@ -85,17 +109,16 @@ fn main() {
             project::load_project_dialog,
             project::open_file_dialog,
             project::open_video_files_dialog,
-            project::project_delete_ranges,
             project::project_export_delete_ranges,
             project::split_video,
             project::media_probe_duration,
             // A/V sync (audio-delay) + per-file persistence
-            audio_sync::media_file_signature,
             audio_sync::audio_sync_get,
             audio_sync::audio_sync_set,
             audio_sync::player_set_audio_delay,
-            audio_sync::player_get_audio_delay,
             audio_sync::media_detect_av_offset,
+            // desktop-entry launch arguments (consumed once at startup)
+            cli_args::cli_take_pending,
         ])
         .setup(|app| tauri::async_runtime::block_on(async move { setup::setup(app).await }))
         .run(tauri::generate_context!())

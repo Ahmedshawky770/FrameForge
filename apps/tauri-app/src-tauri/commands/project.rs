@@ -273,7 +273,20 @@ pub async fn project_export(
     // 1. Parse EDL using the import DTO (accepts f64 seconds from the frontend).
     let import_edl: ImportEdl =
         from_str(&edl_json).map_err(|e| format!("edl parse failed: {e}"))?;
-    let edl = import_edl.into_edl()?;
+    let mut edl = import_edl.into_edl()?;
+    // Sync preset/container/destination with the values actually applied by
+    // the executors (command parameters / destination extension) so
+    // plan_export never sees settings the export would ignore.
+    edl.export.preset = quality_preset.clone();
+    edl.export.destination = PathBuf::from(&output_path);
+    if let Some(c) = Container::from_extension(
+        PathBuf::from(&output_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(""),
+    ) {
+        edl.export.container = c;
+    }
 
     // 2. Validate the EDL (non-overlapping segments, monotonic times).
     validate_edl(&edl).map_err(|e| e.to_string())?;
@@ -494,7 +507,20 @@ pub async fn project_export_with_sync(
 ) -> Result<(), String> {
     let import_edl: ImportEdl =
         from_str(&edl_json).map_err(|e| format!("edl parse failed: {e}"))?;
-    let edl = import_edl.into_edl()?;
+    let mut edl = import_edl.into_edl()?;
+    // Sync preset/container/destination with the values actually applied by
+    // the executors (command parameters / destination extension) so
+    // plan_export never sees settings the export would ignore.
+    edl.export.preset = quality_preset.clone();
+    edl.export.destination = PathBuf::from(&output_path);
+    if let Some(c) = Container::from_extension(
+        PathBuf::from(&output_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(""),
+    ) {
+        edl.export.container = c;
+    }
     validate_edl(&edl).map_err(|e| e.to_string())?;
 
     let mut dest = PathBuf::from(&output_path);
@@ -790,114 +816,6 @@ pub async fn media_probe_duration(path: String) -> Result<Option<f64>, String> {
     .map_err(|e| format!("probe task failed: {e}"))?
 }
 
-/// Delete ranges from a single video: given the source path, the full duration,
-/// and a list of [start, end) ranges to remove, returns an EDL JSON string
-/// whose single clip contains the remaining (non-deleted) segments.
-#[command]
-pub async fn project_delete_ranges(
-    source_path: Option<String>,
-    duration: f64,
-    delete_ranges: Vec<(f64, f64)>,
-) -> Result<String, String> {
-    let source_path =
-        source_path.ok_or_else(|| "source_path is required — load a video first".to_string())?;
-    if source_path.is_empty() {
-        return Err("source_path is empty — load a video first".into());
-    }
-    if duration <= 0.0 {
-        return Err("duration must be greater than zero".into());
-    }
-    // Sort and merge overlapping delete ranges
-    let mut ranges: Vec<(f64, f64)> = delete_ranges
-        .iter()
-        .filter(|(s, e)| e > s && *s >= 0.0 && *e <= duration)
-        .cloned()
-        .collect();
-    ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Merge overlapping ranges
-    let mut merged: Vec<(f64, f64)> = Vec::new();
-    for (s, e) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-
-    // Build remaining segments
-    let mut segments: Vec<ImportSegment> = Vec::new();
-    let mut cursor = 0.0f64;
-    for (s, e) in &merged {
-        if *s > cursor {
-            segments.push(ImportSegment {
-                start: cursor,
-                end: *s,
-            });
-        }
-        cursor = cursor.max(*e);
-    }
-    if cursor < duration {
-        segments.push(ImportSegment {
-            start: cursor,
-            end: duration,
-        });
-    }
-
-    // If everything was deleted, return a clear error instead of letting
-    // validate_edl surface a generic "No enabled items in any track".
-    if segments.is_empty() {
-        return Err("Export failed: all ranges deleted — nothing remains to export".into());
-    }
-
-    let edl = ImportEdl {
-        version: 1,
-        clips: vec![ImportClip {
-            id: 1,
-            path: source_path,
-            segments,
-        }],
-        tracks: vec![
-            ImportTrack {
-                kind: "video".into(),
-                enabled: true,
-                index: Some(0),
-            },
-            ImportTrack {
-                kind: "audio".into(),
-                enabled: true,
-                index: Some(1),
-            },
-        ],
-        export: ImportExportSettings {
-            mode: "reencode".into(),
-            preset: "fast".into(),
-            container: "mp4".into(),
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps_num: None,
-            fps_den: None,
-            audio_sample_rate: None,
-            audio_channels: None,
-            destination: String::new(),
-        },
-    };
-
-    serde_json::to_string(&edl).map_err(|e| format!("serialize edl: {e}"))
-}
-
-/// Export a video with deleted ranges removed.
-///
-/// Builds an EDL whose single clip carries the keep-intervals as segments
-/// and runs the same engine path as `project_export`, so the encoder
-/// preference, quality preset, progress reporting and cancellation all
-/// apply. (The previous implementation shelled out to `ffmpeg -f concat
-/// -c copy`, silently ignoring encoder/preset selection, reporting no
-/// progress and offering no cancellation.)
 #[command]
 #[allow(clippy::too_many_arguments)]
 pub async fn project_export_delete_ranges(
@@ -994,7 +912,13 @@ pub async fn project_export_delete_ranges(
         export: ExportSettings {
             mode: ExportMode::Reencode,
             preset: quality_preset.clone(),
-            container: Container::Mp4,
+            container: Container::from_extension(
+                PathBuf::from(&output_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(""),
+            )
+            .unwrap_or(Container::Mp4),
             vcodec: None,
             acodec: None,
             width: None,

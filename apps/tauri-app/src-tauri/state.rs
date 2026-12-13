@@ -150,8 +150,16 @@ pub fn percentile(samples: &[u64], p: u64) -> Option<u64> {
 #[derive(Debug, Default)]
 pub struct ScrubState {
     pub latency: LatencySamples,
-    pub last_frame: Option<ScrubFrameResult>,
     pub session: Option<frameforge_scrub_engine::ScrubSession>,
+}
+
+/// Launch arguments handed over from the desktop entry / shell
+/// (`--new-project`, `--open-file <path>`, or a positional path). Consumed
+/// once by the frontend via `cli_take_pending` during startup.
+#[derive(Debug, Default)]
+pub struct CliArgsState {
+    pub open_path: Option<String>,
+    pub new_project: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
