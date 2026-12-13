@@ -20,7 +20,7 @@ combinations are marked as "Experimental".
 | 10 | COSMIC | Wayland | AMD | VAAPI | VAAPI | VAAPI | ? | ? | Experimental |
 | 11 | COSMIC | X11 | NVIDIA | NVDEC | NVDEC | NVENC | ? | ? | Experimental |
 | 12 | COSMIC | Wayland | NVIDIA | NVDEC | NVDEC | NVENC | ? | ? | Experimental |
-| 13 | Pop!_OS 22.04 (GNOME 42) | X11 | AMD Radeon HD 8670 (Oland/SI, radeonsi) | VAAPI: unsupported on SI | SW fallback (verified) | SW fallback (verified, explicit reason) | ✓ Launches, X11 child window embeds (repeated incl. `--open-file`/positional launches) | ✓ Real display session interaction | **Verified (this entry only)** |
+| 13 | Pop!_OS 22.04 (GNOME 42) | X11 | AMD Radeon R5 340 / HD 8670 (Oland/SI, radeonsi, Mesa 25.1.5) | VAAPI 1.14: H.264 VLD only (no EncodeSlice) | **VAAPI ✓** (vainfo VLD profiles; `diagnose-hw` decoder=`vaapi:h264,h264,h264`; ffmpeg `-hwaccel vaapi` decodes to wrapped_avframe/nv12) | N/A on this GPU (no encode profile) → SW fallback verified with explicit reason (`hardware_encoders` test passes via libx264) | ✓ Launches, X11 child window embeds (repeated incl. `--open-file`/positional launches) | ✓ Real display session interaction | **Verified (this entry only)** |
 
 ## Test Procedure
 
