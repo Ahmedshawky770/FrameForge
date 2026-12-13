@@ -1,42 +1,71 @@
-# FrameForge Flatpak manifest (EVALUATION — not yet built in CI).
+# FrameForge Flatpak manifest.
 #
-# Blockers to a working build (see FLATPAK.md next to this file):
-#   1. WebKitGTK 4.1 (GTK3) is not in the GNOME/Platform runtimes, which
-#      ship webkitgtk-6.0 (GTK4). Building webkitgtk-4.1 from source as a
-#      module takes hours and large memory; required before this builds.
-#   2. libmpv + FFmpeg sonames must match the runtime; the ffmpeg-full
-#      extension provides FFmpeg, mpv is built from source below.
-# Until (1) is solved the AppImage remains the primary portable channel.
+# Status: sources pinned + download-verified; full build is a manual CI job
+# (.github/workflows/flatpak.yml, workflow_dispatch) because WebKitGTK 4.1
+# must be compiled from source (no runtime ships it) and that build takes
+# hours. See FLATPAK.md in this directory for the full picture.
+#
+# Rust dependencies must be vendored before building (Flatpak builds have
+# no network):  cargo vendor packaging/flatpak/vendor
+# and a .cargo/config.toml pointing at it (the manual CI job does this).
 app-id: org.frameforge.FrameForge
 runtime: org.gnome.Platform
 runtime-version: '47'
-base: org.freedesktop.Platform
-base-version: '23.08'
 sdk: org.gnome.Sdk
-sdk-extensions:
-  - org.freedesktop.Platform.ffmpeg-full
 command: frameforge-tauri-app
 finish-args:
   - --share=ipc
   - --socket=fallback-x11
   - --socket=wayland
   - --device=dri
-  - --share=network
   - --filesystem=home
 modules:
+  # WebKitGTK 4.1 (GTK3) — required by Tauri 2/wry as locked in Cargo.lock;
+  # GNOME 47 ships only webkitgtk-6.0 (GTK4).
+  - name: webkitgtk
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DENABLE_MINIBROWSER=OFF
+      - -DENABLE_WEBDRIVER=OFF
+      - -DUSE_OPENGL_OR_ES=ON
+      - -DENABLE_X11_TARGET=ON
+      - -DENABLE_WAYLAND_TARGET=ON
+    sources:
+      - type: archive
+        url: https://webkitgtk.org/releases/webkitgtk-2.46.5.tar.xz
+        sha256: bad4020bb0cfb3e740df3082c2d9cbf67cf4095596588a56aecdde6702137805
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dlua=disabled
+      - -Djavascript=disabled
+      - -Dvapoursynth=disabled
+      - -Dfreetype=system
+      - -Dlibass=system
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz
+        sha256: ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209
   - name: frameforge
     buildsystem: simple
     build-commands:
-      - cargo build --release --locked --bin frameforge-tauri-app --bin frameforge-cli
+      - mkdir -p .cargo
+      - printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "packaging/flatpak/vendor"\n' > .cargo/config.toml
+      - cargo build --release --locked --offline --bin frameforge-tauri-app --bin frameforge-cli
       - install -Dm755 target/release/frameforge-tauri-app /app/bin/frameforge-tauri-app
       - install -Dm755 target/release/frameforge-cli /app/bin/frameforge-cli
       - install -Dm644 debian/frameforge.desktop /app/share/applications/org.frameforge.FrameForge.desktop
+      - install -Dm644 packaging/flatpak/org.frameforge.FrameForge.metainfo.xml /app/share/metainfo/org.frameforge.FrameForge.metainfo.xml
+      - install -Dm644 apps/tauri-app/src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/org.frameforge.FrameForge.png
+      - install -Dm644 apps/tauri-app/src-tauri/icons/64x64.png /app/share/icons/hicolor/64x64/apps/org.frameforge.FrameForge.png
       - install -Dm644 apps/tauri-app/src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.frameforge.FrameForge.png
+      - install -Dm644 apps/tauri-app/src-tauri/icons/icon.png /app/share/icons/hicolor/256x256/apps/org.frameforge.FrameForge.png
     sources:
+      # Whole-tree dir source so the locally vendored crates
+      # (packaging/flatpak/vendor, generated before building — see
+      # FLATPAK.md) are part of the build. Reproducibility is pinned by
+      # the git ref checked out by the builder (tag/branch), not here.
       - type: dir
         path: ../..
-    # TODO(blocker 1): no webkitgtk-4.1 module yet — GNOME 47 ships only
-    # webkitgtk-6.0 (GTK4). Add a webkitgtk 4.1 module (or a GNOME Platform
-    # base with 4.1) before this manifest can build.
-    # TODO(blocker 2): libmpv must be provided (module from mpv.io sources
-    # pinned by commit + sha256) matching the runtime's FFmpeg.

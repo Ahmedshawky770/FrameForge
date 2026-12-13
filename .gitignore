@@ -19,3 +19,7 @@ semgrep-*.rules
 .kilo/
 .codacy/*.json
 logo1.jpg
+
+# Flatpak vendored crates (generated locally, never committed)
+packaging/flatpak/vendor/
+build-dir/

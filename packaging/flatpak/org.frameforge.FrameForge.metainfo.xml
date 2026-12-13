@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.frameforge.FrameForge</id>
+  <name>FrameForge</name>
+  <summary>Video player and lightweight editor</summary>
+  <description>
+    <p>FrameForge is a Linux-first video player and cutting tool. Play media,
+    trim and merge segments on a timeline with stream-copy when possible,
+    correct A/V sync offsets, and export without re-encoding when the cuts
+    align to keyframes.</p>
+  </description>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer_name>FrameForge contributors</developer_name>
+  <url type="homepage">https://github.com/Ahmedshawky770/FrameForge</url>
+  <launchable type="desktop-id">org.frameforge.FrameForge.desktop</launchable>
+  <provides>
+    <binary>frameforge-tauri-app</binary>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>AudioVideoEditing</category>
+    <category>Player</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2026-12-13">
+      <description>
+        <p>First tagged release: desktop app, headless CLI, AppImage and
+        per-release .deb packages.</p>
+      </description>
+    </release>
+  </releases>
+</component>
