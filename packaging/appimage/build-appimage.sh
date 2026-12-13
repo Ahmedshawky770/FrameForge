@@ -155,6 +155,16 @@ if command -v ldd >/dev/null 2>&1; then
     is_system_lib() {
         case "$1" in
             libc.so* | libm.so* | libdl.so* | libpthread.so* | librt.so* | ld-linux* | libgcc_s.so* | libstdc++.so*) return 0 ;;
+            # Host-coherence exclusions: the GL/display stack must come from
+            # the host, matching its Mesa/driver versions. Bundling distro-
+            # era copies of these (pulled in transitively via libmpv) breaks
+            # WebKitGTK's DMABUF renderer against a newer host Mesa
+            # ("did not find extension DRI_Mesa version 1" + segfault).
+            libEGL.so* | libGL.so* | libGLX.so* | libGLdispatch.so* | libOpenGL.so* | \
+            libgbm.so* | libdrm.so* | libglapi.so* | libepoxy.so* | \
+            libwayland-*.so* | libva.so* | libva-*.so* | \
+            libX11.so* | libX11-xcb.so* | libXext.so* | libXfixes.so* | libXrandr.so* | \
+            libXrender.so* | libXcursor.so* | libXi.so* | libxcb*.so* | libxkbcommon.so*) return 0 ;;
             *) return 1 ;;
         esac
     }
@@ -248,5 +258,5 @@ echo "Output: ${OUTPUT}"
 echo ""
 echo "Notes:"
 echo "  - Bundled: libmpv + FFmpeg (libav*) libraries under usr/lib."
-echo "  - Host-provided: GTK 3, WebKitGTK 4.1, GL/GPU drivers (VAAPI/NVENC)."
+echo "  - Host-provided: GTK 3, WebKitGTK 4.1, GL/EGL/GBM + GPU drivers (VAAPI/NVENC) — intentionally not bundled (host Mesa coherence)."
 echo "  - AppRun verifies library resolution at startup and reports missing libs."
