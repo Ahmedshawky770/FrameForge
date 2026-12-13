@@ -95,7 +95,7 @@ Acceptance:
 - Web component renders in WebKitGTK tier 1/2/3; tier 4 message shows for unsupported.
 - .deb builds for Pop!_OS/Ubuntu 22.04 and 24.04 in CI and in the tag-driven release workflow. (Install/run verification on real 24.04 hardware is still manual.)
 - CI green: build, test, smoke, .deb.
-**Status: IN PROGRESS** (A/V sync and subtitles implemented; **web component NOT implemented** — no `<media-player>` package exists; **MPRIS NOT implemented**; packaging implemented: per-release .deb builds (22.04 + 24.04) with soname alternation, AppImage fixed desktop Exec, tag-driven signed release workflow)
+**Status: IN PROGRESS** (A/V sync and subtitles implemented; **web component NOT implemented** — no `<media-player>` package exists; **MPRIS NOT implemented**; packaging implemented and **executed: v0.1.0 published 2026-12-13 via `.github/workflows/release.yml` (run 49101024992)** — AppImage + per-release .debs (22.04/24.04) + CLI, SHA256SUMS, GPG-signed .debs (key `8BB5F3AC…470E`, see `packaging/release-signing-pubkey.asc`), and signed build-provenance attestation; Flatpak manifest complete with pinned sources, full build via manual CI job)
 
 ## Long-term (post-v1, out of scope)
 - ~~Smart cut (boundary-GOP re-encode)~~ — implemented in v1 as `SmartRenderExecutor` (GOP stream-copy + boundary re-encode); see `crates/export-engine/src/smart.rs` and spec 13 §13.6.
