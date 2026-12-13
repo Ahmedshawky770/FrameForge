@@ -111,11 +111,16 @@ jobs:
       - name: Generate coverage report
         run: cargo tarpaulin --locked -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --out xml --fail-under 65
 
+      # Upload is best-effort: the tarpaulin --fail-under gate above is the
+      # enforced check. Codecov requires a token on protected branches
+      # (CODECOV_TOKEN secret); without it the upload is skipped over
+      # rather than failing an otherwise-green coverage gate.
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
         with:
           file: ./cobertura.xml
-          fail_ci_if_error: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
   # Build and smoke test: full build with C dependencies, run the app and CLI.
   build-and-smoke:

@@ -222,10 +222,14 @@ impl ScrubSession {
                 codec_id
             ))
         })?;
+        // NOTE: threading::Config.safe exists only without the ffmpeg_6_0
+        // feature (FFmpeg >= 6, e.g. Ubuntu 24.04, drops the field), so the
+        // literal cannot name it unconditionally. ..Default keeps this
+        // compiling on both library generations.
         ctx.set_threading(threading::Config {
             kind: threading::Type::Frame,
             count: 0,
-            safe: true,
+            ..Default::default()
         });
         // .video() finds the right decoder and opens it in one call (avcodec_open2 with codec).
         let decoder = ctx.decoder().video().map_err(|e| {
