@@ -45,6 +45,9 @@ modules:
       - -DUSE_OPENGL_OR_ES=ON
       - -DENABLE_X11_TARGET=ON
       - -DENABLE_WAYLAND_TARGET=ON
+      # /app/bin is not guaranteed on PATH during later module builds;
+      # point CMake's FindUnifdef at the exact binary from the unifdef module.
+      - -DUNIFDEF_EXECUTABLE=/app/bin/unifdef
     sources:
       - type: archive
         url: https://webkitgtk.org/releases/webkitgtk-2.46.5.tar.xz
