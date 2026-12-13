@@ -99,7 +99,8 @@ jobs:
           sudo apt-get install -y -qq \
             pkg-config build-essential libssl-dev \
             libavcodec-dev libavformat-dev libavutil-dev \
-            libswscale-dev libswresample-dev libavfilter-dev
+            libswscale-dev libswresample-dev libavfilter-dev \
+            ffmpeg
 
       - name: Install cargo-tarpaulin
         run: |
@@ -212,8 +213,8 @@ jobs:
           # alive: `timeout` exits 124 only when it had to kill the app,
           # i.e. the app did not crash/exit on its own during startup
           # (window creation, WebView init, mpv setup). dbus-run-session
-          // provides the session bus Tauri/GTK expect; the software GL
-          // flags keep WebKitGTK happy on render-less CI runners.
+          # provides the session bus Tauri/GTK expect; the software GL
+          # flags keep WebKitGTK happy on render-less CI runners.
           echo "Launching frameforge-tauri-app under Xvfb (expect: killed by timeout)..."
           set +e
           dbus-run-session -- timeout 25 env \
