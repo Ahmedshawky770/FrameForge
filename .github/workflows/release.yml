@@ -204,6 +204,9 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot infer the repo from a
+          # git remote; name it explicitly.
+          GH_REPO: ${{ github.repository }}
         run: |
           ARGS=(--title "FrameForge ${GITHUB_REF_NAME}" --generate-notes)
           case "$GITHUB_REF_NAME" in
