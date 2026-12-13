@@ -14,9 +14,11 @@ export PATH="${APPDIR}/usr/bin:${PATH}"
 export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-}"
 export XDG_CONFIG_DIRS="${APPDIR}/usr/share:${XDG_CONFIG_DIRS:-}"
 export GIO_EXTRA_MODULES="${APPDIR}/usr/lib/x86_64-linux-gnu/gio/modules:${GIO_EXTRA_MODULES:-}"
-export GTK_EXE_PREFIX="${APPDIR}/usr"
-export GTK_DATA_PREFIX="${APPDIR}/usr"
-export GDK_PIXBUF_MODULE_FILE="${APPDIR}/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+# NOTE: GTK3/WebKitGTK are host-provided, so GTK_EXE_PREFIX/GTK_DATA_PREFIX
+# and GDK_PIXBUF_MODULE_FILE are deliberately NOT set: pointing them at
+# ${APPDIR}/usr (which contains no GTK modules or pixbuf cache) made GTK
+# ignore the host's module directory ("Failed to load module
+# canberra-gtk-module" on every launch).
 
 # VAAPI/VDPAU driver selection is left to the host environment
 # (LIBVA_DRIVER_NAME / VDPAU_DRIVER pass through untouched).
