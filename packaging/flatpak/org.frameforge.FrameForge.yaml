@@ -25,9 +25,10 @@ modules:
     buildsystem: simple
     build-commands:
       - make
-      # PREFIX=/app (no DESTDIR): installs to /app/bin, which is on PATH for
-      # later modules. DESTDIR=/app PREFIX=/usr would land in /app/usr/bin.
-      - make install PREFIX=/app
+      # This Makefile uses lowercase `prefix` (default ${HOME}); the variable
+      # must be exactly `prefix=/app` so the binary lands in /app/bin where
+      # later modules (and the UNIFDEF_EXECUTABLE cache var) expect it.
+      - make install prefix=/app
     sources:
       - type: archive
         url: https://deb.debian.org/debian/pool/main/u/unifdef/unifdef_2.12.orig.tar.gz
