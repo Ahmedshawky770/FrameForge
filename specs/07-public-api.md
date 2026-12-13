@@ -544,13 +544,14 @@ export interface PlayerBackend {
   setLocale(locale: string): void;
 }
 
+// PLANNED — not implemented in v1: no MediaPlayerElement exists in this repo.
 export class MediaPlayerElement extends HTMLElement implements PlayerBackend { /* ... */ }
 customElements.define('media-player', MediaPlayerElement);
 ```
 
 ## 7.4 Usage examples
 
-### (a) Website — playback only
+### (a) Website — playback only (PLANNED — not implemented in v1; there is no `@frameforge/media-player` package)
 ```html
 <media-player src="clip.mp4" locale="ar"></media-player>
 <script>

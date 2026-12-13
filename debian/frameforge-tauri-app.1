@@ -1,0 +1,43 @@
+.TH FRAMEFORGE-TAURI-APP 1 "2026" "FrameForge" "User Commands"
+.SH NAME
+frameforge-tauri-app \- FrameForge desktop video player/editor
+.SH SYNOPSIS
+.BI frameforge-tauri-app " [" \-\-new-project "] [" \-\-open-file " path" " | " path "]"
+.SH DESCRIPTION
+.B frameforge-tauri-app
+is the FrameForge desktop application: a Linux-first video player and
+cutting tool built on Tauri 2, libmpv and FFmpeg. It plays media, cuts and
+merges segments on a timeline without re-encoding when possible, corrects
+audio/video sync offsets, and exports EDL projects.
+.PP
+The same binary is shipped as
+.B frameforge
+inside the AppImage package.
+.SH OPTIONS
+.TP
+.B \-\-new-project
+Start with an empty project. This is the desktop-entry
+.RI \[lq]New\ Project\[rq]
+action.
+.TP
+.BI \-\-open-file= path
+or
+.BI \-\-open-file\  path
+Open the media file at
+.I path
+on startup. This is the desktop-entry
+.RI \[lq]Open\ File\[rq]
+action and accepts the file passed by the file manager (%F).
+.TP
+.I path
+A positional path argument opens that media file on startup, e.g.
+.BR "frameforge-tauri-app ~/Videos/clip.mp4" .
+.SH FILES
+.TP
+.I ~/.config/frameforge/
+Per-user configuration and saved preferences (theme, locale, A/V sync
+offsets).
+.SH SEE ALSO
+.BR frameforge-cli (1)
+.SH AUTHORS
+FrameForge contributors.

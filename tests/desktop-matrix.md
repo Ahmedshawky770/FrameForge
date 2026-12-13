@@ -57,7 +57,7 @@ For each matrix entry:
 3. Export using re-encode (non-keyframe cuts)
 4. Verify output plays correctly with A/V sync
 
-### Web Component Test
+### Web Component Test (NOT IMPLEMENTED in v1 — no `<media-player>` package exists; skip until the component ships)
 1. Open `<media-player>` in a browser
 2. Verify native `<video>` playback for MP4
 3. Verify tier fallback for unsupported formats
@@ -89,5 +89,5 @@ For each matrix entry:
 - Scrub p95 latency < 100 ms on 1080p
 - Stream-copy export produces bit-identical segments
 - Re-encode export maintains A/V sync within 1 frame
-- MPRIS controls work from system media indicator
+- MPRIS controls work from system media indicator (NOT IMPLEMENTED in v1 — no MPRIS interface exists yet)
 - Arabic RTL renders correctly on all tested DEs

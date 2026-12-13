@@ -71,15 +71,17 @@ For each corpus file: 10 seeks, measure input->frame-displayed latency. Report p
 - Reduced-motion: respect `prefers-reduced-motion`; disable timeline animations.
 - Focus visible indicator in both themes.
 
-## 9.8 CI regression gate
-- `cargo clippy --all-targets -- -D warnings`
-- `cargo fmt --check`
-- `cargo test --workspace` (headless crates)
-- Golden-frame test pass/fail
-- Scrub latency p95 < threshold (fail CI if regression > 20%)
-- Merge matrix: all expected outcomes
-- `.deb` build success (GitHub Actions Linux)
-- Smoke test: app launches, plays `test-video.mp4` for 30s without crash (headless Xvfb or nested Wayland)
+## 9.8 CI regression gate (as implemented in `.github/workflows/ci.yml`)
+- `cargo fmt --all --check`
+- `cargo clippy -p <headless crates> -- -D warnings` (the libmpv/WebKit crates are compiled in the build job but not clippy-gated in `check`)
+- `cargo test -p <headless crates>` — unit **and** integration tests (`crates/*/tests/`, including the export-engine phase suites, A/V-sync export tests, merge-compatibility tests, and the scrub-engine golden-frame tests, which are hermetic synthetic-video tests: no external corpus, no `--ignored`)
+- `cargo deny --locked check` and `cargo audit` (supply-chain job; `deny.toml` is the policy)
+- Code coverage via tarpaulin + Codecov, gated at `--fail-under 65` (measured 73.11% on 2026-12-13 for the headless crates)
+- Frontend: `npm run lint` (ESLint, errors fail) + `npm test` (node:test suites for `src/lib/time.js`, `src/lib/edl.js`, `src/lib/i18n.js`) + `npm run build`
+- `.deb` build success on Ubuntu 22.04 **and** 24.04 (matrix; per-release sonames)
+- Tag pushes additionally run `.github/workflows/release.yml`: AppImage + per-release .debs + CLI, `SHA256SUMS`, and a signed build-provenance attestation
+- Smoke test (`build-and-smoke` job, headless Xvfb): CLI `probe` + `build-index` + stream-copy `export` with a duration assertion on the output, then the real `frameforge-tauri-app` binary is launched and must stay alive for 25 s (killed by `timeout`) instead of exiting early
+- Not (yet) in CI, despite earlier drafts of this section: scrub-latency p95 regression gating, a 30 s continuous-playback soak, Wayland/GPU runners, and frontend (JS) tests
 
 ## 9.9 CLI tests
 - `probe`, `build-index`, `diagnose-hw`, `validate-edl`, `save-edl`, `load-edl`, `disk-space`, `export` commands work end-to-end.

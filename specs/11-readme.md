@@ -1,5 +1,7 @@
 # FrameForge — Developer Quick Reference
 
+> **Archived snapshot.** This document is kept for history and has not been kept in sync with the code. The canonical, current document is `README.md` at the repository root; where this file and the README/code disagree (commands, flags, features such as MPRIS or the `<media-player>` web component), the README and the code win.
+
 This document is a condensed reference for developers working on FrameForge. See `specs/` for full specifications.
 
 ## Quick Commands
@@ -14,7 +16,7 @@ cargo tauri build
 
 # Run headless CLI
 cargo run --bin frameforge-cli -- probe input.mp4
-cargo run --bin frameforge-cli -- export --input in.mp4 --out out.mp4 --segments "0,5 10,15"
+cargo run --bin frameforge-cli -- export --input in.mp4 --output out.mp4 --segments "0,5 10,15"
 ```
 
 ### Test
@@ -52,10 +54,10 @@ crates/ (headless, no GUI)
 apps/tauri-app/ (Tauri 2 GUI)
   src-tauri/commands/  → Tauri #[command] handlers
   src-tauri/setup.rs   → Wayland detect, X11 child window
-  src-tauri/mpris.rs   → MPRIS D-Bus (zbus)
+  src-tauri/mpris.rs   → MPRIS D-Bus (zbus) [planned — does not exist]
   index.html           → UI (all CSS/JS inline); dist/ → Vite build output
 
-packages/media-player/ (npm web component)
+packages/media-player/ (npm web component) [planned — does not exist]
   src/index.ts      → <media-player> custom element
   src/tiers.ts      → Tier 1-4 playback implementations
   src/capability-detect.ts → browser capability detection
@@ -198,8 +200,8 @@ let seconds = ts.to_seconds();
 | Cut/merge | `crates/edit-engine/src/lib.rs`, `apps/tauri-app/src-tauri/commands/project.rs` |
 | Export | `crates/export-engine/src/lib.rs` |
 | i18n/RTL | `apps/tauri-app/src-tauri/commands/locale_theme.rs`, frontend CSS |
-| MPRIS | `apps/tauri-app/src-tauri/mpris.rs` |
-| Web component | `packages/media-player/src/` |
+| MPRIS | `apps/tauri-app/src-tauri/mpris.rs` [planned — does not exist] |
+| Web component | `packages/media-player/src/` [planned — does not exist] |
 
 ## Environment Variables
 

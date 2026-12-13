@@ -1,19 +1,19 @@
 # FrameForge
 
-Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + libmpv + FFmpeg libav* bindings) for Pop!_OS/Ubuntu, with a playback-only `<media-player>` web component.
+Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + libmpv + FFmpeg libav* bindings) for Pop!_OS/Ubuntu.
 
 ## For whom
 - You want a video cutter/merger on Linux (Pop!_OS primary) and couldn't find one you like.
 - You want a reusable Rust core (headless-usable crates) to embed in your own desktop app.
-- You want a playback-only web component for your site (no cut/merge in browser).
+- You want the same core usable headlessly from your own app or scripts.
 
 ## Scope (v1)
-**In:** playback, precision scrubbing, multi-segment cut (keep/remove), split at playhead, delete-ranges, ordered merge, preview edited/original + around-cut, undo/redo, lossless stream-copy or re-encode export, encoder selection (Copy/x264/x265/SVT-AV1/VAAPI/NVENC) + quality presets, EDL JSON projects, keyboard shortcuts, theme toggle, diagnostics, Arabic/RTL UI, `<media-player>` web component (playback only), MPRIS D-Bus integration, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass, A/V sync (audio-lead correction: global + per-range offsets, playback and export).
-**Out:** effects/transitions/color grading, DRM, streaming service, library management, Windows/macOS in v1, zero-copy across WebView boundary.
+**In:** playback, precision scrubbing, multi-segment cut (keep/remove), split at playhead, delete-ranges, ordered merge, preview edited/original + around-cut, undo/redo, lossless stream-copy or re-encode export, encoder selection (Copy/x264/x265/SVT-AV1/VAAPI/NVENC) + quality presets, EDL JSON projects, keyboard shortcuts, theme toggle, diagnostics, Arabic/RTL UI, hardware decode/encode (VAAPI/NVDEC/NVENC), subtitle support via libass, A/V sync (audio-lead correction: global + per-range offsets, playback and export).
+**Out:** effects/transitions/color grading, DRM, streaming service, library management, Windows/macOS in v1, zero-copy across WebView boundary. **Planned, not implemented:** `<media-player>` web component (playback-only, for websites) and MPRIS D-Bus integration — neither exists in v1; do not depend on them.
 
 ## Honest limitations
 - Lossless cuts are keyframe-only; frame-accurate cuts require re-encode. Actual cut points are shown to the user.
-- Web component is playback only; a normal web page cannot call native Rust/libmpv.
+- The `<media-player>` web component and MPRIS integration are planned, not implemented in v1 (a normal web page cannot call native Rust/libmpv regardless).
 - Lossless merge requires all inputs to share codec/profile/res/fps/timebase/pixfmt/audio.
 - Behavior is not guaranteed identical across desktop environments; see platform matrix.
 - VAAPI/NVENC availability depends on host drivers; software fallback provided.
@@ -37,8 +37,6 @@ Status key: Tested = verified on CI; Experimental = not yet validated; Not Suppo
   mpv-adapter | hw-diagnostics | tauri-plugin-player | cli
        |
 [ Tauri 2 app ] WebKitGTK UI (vanilla JS + Vite), en + ar RTL
-       |
-[ <media-player> web component ] playback only, tiered strategy
 ```
 
 Memory-copy rule: every copy crossing the WebView process boundary is labeled "low-copy"; zero-copy is not claimed there.
@@ -49,7 +47,7 @@ Memory-copy rule: every copy crossing the WebView process boundary is labeled "l
 ```bash
 sudo apt update
 sudo apt install -y libmpv-dev libavcodec-dev libavformat-dev libswscale-dev \
-  libswresample-dev libavfilter-dev libavutil-dev libwebkit2gtk-4.0-dev \
+  libswresample-dev libavfilter-dev libavutil-dev libwebkit2gtk-4.1-dev \
   libgtk-3-dev libssl-dev pkg-config build-essential
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo install cargo-tauri
@@ -57,8 +55,8 @@ cargo install cargo-tauri
 
 ### Build & run the desktop app
 ```bash
-git clone <repo> FrameForge && cd FrameForge
-cargo tauri build   # or cargo tauri dev for dev mode
+git clone <repo> FrameForge && cd FrameForge/apps/tauri-app
+cargo tauri build   # or cargo tauri dev for dev mode (tauri.conf.json lives here)
 ```
 
 ### Headless CLI
@@ -69,16 +67,10 @@ cargo run --bin frameforge-cli diagnose-hw
 ```
 
 ### Website — `<media-player>`
-```bash
-npm install @frameforge/media-player   # placeholder, TBD
-```
-```html
-<media-player src="clip.mp4" locale="ar"></media-player>
-<script>
-  const p = document.querySelector('media-player');
-  await p.play();
-</script>
-```
+Not implemented. There is no `@frameforge/media-player` package and no web
+component in v1; the desktop app and the Rust crates/CLI above are the
+supported surfaces. A playback-only web component is planned for a later
+release.
 
 ### Third-party desktop app (Rust)
 ```rust
@@ -89,7 +81,8 @@ use frameforge_mpv_adapter::MpvPlayer;
 
 let mut mpv = MpvPlayer::new()?;
 mpv.load(std::path::Path::new("video.mp4"))?;
-mpv.play();
+// Playback control is via mpv-adapter methods such as play_pause() (toggle),
+// seek(), set_volume(), etc. — there is no separate play() call.
 
 // plan an export
 let edl: Edl = serde_json::from_str(&project_json)?;
@@ -98,10 +91,16 @@ if !plan.merge_plan.lossless {
     println!("re-encode needed: {:?}", plan.merge_plan.reasons);
 }
 
+let dest = std::path::PathBuf::from("out.mp4");
 let mut exec: Box<dyn ExportExecutor> = if plan.merge_plan.lossless {
-    Box::new(StreamCopyExecutor::new())
+    Box::new(StreamCopyExecutor::new(edl.clips.clone(), dest.clone()))
 } else {
-    Box::new(ReencodeExecutor::new())
+    Box::new(ReencodeExecutor::new(
+        edl.clips.clone(),
+        dest.clone(),
+        "x264".to_string(),
+        "fast".to_string(),
+    ))
 };
 exec.run(&plan, |p| println!("{:.1}%", p), cancel_token)?;
 ```
@@ -120,7 +119,7 @@ exec.run(&plan, |p| println!("{:.1}%", p), cancel_token)?;
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / Redo |
 | Double-click time display | Edit time |
 
-## ## Supported formats (container/codec, via libav)
+## Supported formats (container/codec, via libav)
 MKV, MP4, MPEG-TS, WebM, MOV, AVI. Codecs: H.264, H.265/HEVC, VP8, VP9, AV1, MPEG-2, MPEG-4 Part 2; audio AAC, MP3, Opus, Vorbis, FLAC, PCM. Subtitles via libass. Actual support depends on FFmpeg build (system FFmpeg 4.4.2 on Ubuntu 22.04).
 
 ## License

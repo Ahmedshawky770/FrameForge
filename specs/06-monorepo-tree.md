@@ -14,7 +14,7 @@ FrameForge/
 ├── README.md                       # Deliverable 11
 ├── LICENSE                         # GPL-3.0-or-later with LGPL exceptions
 ├── CONTRIBUTING.md                 # Contribution guidelines
-├── specs/                          # The 12 deliverable specs (this folder)
+├── specs/                          # The 13 specs (this folder)
 │   ├── 01-executive-summary.md
 │   ├── 02-feasibility-table.md
 │   ├── 03-phase0-spike-adr.md
@@ -46,12 +46,12 @@ FrameForge/
 │   │   └── src/lib.rs              # StreamCopyExecutor, ReencodeExecutor, CancelToken, ExportExecutor, disk_space_free, atomic_write, output_format_from_extension
 │   ├── mpv-adapter/                # libmpv bindings wrapper
 │   │   ├── Cargo.toml
-│   │   └── src/lib.rs              # MpvPlayer, hwdec, subtitles, tracks, Wayland mode, X11 wid, MPRIS-ready
+│   │   └── src/lib.rs              # MpvPlayer, hwdec, subtitles, tracks, Wayland mode, X11 wid
 │   ├── hw-diagnostics/             # VAAPI/NVENC detect + diagnostics report
 │   │   ├── Cargo.toml
 │   │   └── src/lib.rs              # probe_hw, Diagnostics (decoder, encoder, interop, copy_back, hw_rejected_reason)
 │   └── tauri-plugin-player/        # Tauri plugin exposing player to WebView (inner functions, no #[command])
-│       ├── Cargo.toml
+│       ├── (no Cargo.toml here — the app crate manifest is apps/tauri-app/Cargo.toml above)
 │       └── src/lib.rs              # PlayerState, TrackInfo, player_load_inner, player_*_inner functions
 │
 ├── apps/
@@ -59,8 +59,8 @@ FrameForge/
 │       ├── Cargo.toml              # Tauri app manifest (depends on crates/*)
 │       ├── src-tauri/
 │       │   ├── Cargo.toml
-│       │   ├── lib.rs              # module exports: state, commands, setup, mpris
-│       │   ├── main.rs             # Tauri app entry, state management, command registration, MPRIS setup
+│       │   ├── lib.rs              # module exports: state, commands, setup
+│       │   ├── main.rs             # Tauri app entry, state management, command registration
 │       │   ├── commands/
 │       │   │   ├── mod.rs
 │       │   │   ├── locale_theme.rs # locale_get/set, theme_get/set
@@ -70,15 +70,15 @@ FrameForge/
 │       │   │   └── project.rs      # project_compatibility, project_save, project_load, project_export, project_export_cancel, project_export_progress, project_export_encoder, save_file_dialog, save_project_dialog, load_project_dialog, open_file_dialog, open_video_files_dialog, project_delete_ranges, project_export_delete_ranges, split_video, media_probe_duration
 │       │   ├── setup.rs            # Wayland detection, X11 XID extraction, X11 child window creation (XCreateSimpleWindow)
 │       │   ├── state.rs            # WindowXidState, WaylandState, LocaleState, ThemeState, ScrubState, LatencySamples, ExportState, TrackInfoResponse, CompatibilityInfo
-│       │   ├── mpris.rs            # MPRIS D-Bus (org.mpris.MediaPlayer2) via zbus: Root, Player, TrackList interfaces
-│       │   └── capabilities.json   # Tauri capabilities (auto-generated)
-│       ├── index.html              # UI: video surface, transport controls, timeline, track panel, export dialog (all CSS/JS inline; no src/ dir)
+│       │   ├── mpris.rs            # PLANNED (not implemented in v1): MPRIS D-Bus via zbus — no such file exists yet
+│       │   └── capabilities/       # Tauri capabilities (default.json: main window, core:event listen/unlisten only)
+│       ├── index.html              # UI: video surface, transport controls, timeline, track panel, export dialog (CSS/JS in src/main.js + src/styles.css under this directory)
 │       ├── assets/                 # logo-sm.png etc.
 │       ├── dist/                   # Vite build output (frontendDist)
 │       └── vite.config.js          # Vite config
 │
-├── packages/                       # npm workspace
-│   └── media-player/               # playback-only web component `<media-player>`
+├── packages/                       # npm workspace (PLANNED — directory is empty in v1; no package exists)
+│   └── media-player/               # playback-only web component `<media-player>` (planned — not present in v1)
 │       ├── package.json
 │       ├── rollup.config.js
 │       ├── tsconfig.json
@@ -96,12 +96,12 @@ FrameForge/
 │
 ├── bench/                          # benchmark harness
 │   ├── Cargo.toml
-│   └── src/main.rs                 # p50/p95 scrub latency, export throughput, RAM
+│   └── src/main.rs                 # keyframe binary-search + timestamp benchmarks
 │
 ├── test-media/                     # external/LFS (not committed in repo; corpus/checksums not present)
 │
 └── packaging/
-    ├── debian/                     # .deb packaging (control, rules, install)
+    ├── debian/                     # (unused placeholder — .deb packaging lives in repo-root debian/)
     ├── appimage/                   # AppImage recipe
     # (no flatpak/ directory in repo; evaluation only in packaging/README.md)
 ```
@@ -109,7 +109,7 @@ FrameForge/
 Folder conventions:
 - `crates/*` = library crates (no GUI, headless-safe).
 - `apps/tauri-app` = the Tauri GUI; only place with WebKitGTK/GTK dependence.
-- `packages/media-player` = npm-published web component.
+- `packages/media-player` = planned npm-published web component (not present in v1).
 - `cli/` = headless Rust binary for tests and benchmarks.
 - `bench/` = regression-harness benchmarks.
 - `packaging/` = dist artifacts.

@@ -19,8 +19,8 @@ This project follows the [Contributor Covenant Code of Conduct](https://www.cont
 ## Getting Started
 
 ### Prerequisites
-- Rust 1.99+ (workspace; see `Cargo.toml`; no `rust-toolchain.toml` is pinned in this repo)
-- Node.js 20+ (for web component)
+- Rust 1.99+ (workspace; see `Cargo.toml`; the exact toolchain is pinned in `rust-toolchain.toml`)
+- Node.js 20+ (frontend build)
 - System dependencies (Pop!_OS/Ubuntu 22.04+):
   ```bash
   sudo apt install -y libmpv-dev libavcodec-dev libavformat-dev libswscale-dev \
@@ -30,7 +30,7 @@ This project follows the [Contributor Covenant Code of Conduct](https://www.cont
 
 ### Clone and Build
 ```bash
-git clone https://github.com/your-org/FrameForge.git
+git clone https://github.com/frameforge/frameforge.git
 cd FrameForge
 cargo tauri dev  # Development mode with hot reload
 ```
@@ -131,9 +131,9 @@ cargo test -p frameforge-edit-engine merge_overlapping_segments_rejected
 
 ### Documentation Files
 - `README.md` — Project overview, quick start
-- `specs/01-executive-summary.md` through `specs/12-risk-register.md` — Full specifications
+- `specs/01-executive-summary.md` through `specs/13-av-sync.md` — Full specifications
 - `specs/11-readme.md` — Developer quick reference
-- `packages/media-player/README.md` — Web component docs
+- `packages/media-player/README.md` — Web component docs (planned; the package does not exist yet in v1)
 - `packaging/README.md` — Packaging notes
 - Code comments — Public APIs must have `///` docs
 

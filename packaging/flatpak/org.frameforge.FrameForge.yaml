@@ -1,0 +1,42 @@
+# FrameForge Flatpak manifest (EVALUATION — not yet built in CI).
+#
+# Blockers to a working build (see FLATPAK.md next to this file):
+#   1. WebKitGTK 4.1 (GTK3) is not in the GNOME/Platform runtimes, which
+#      ship webkitgtk-6.0 (GTK4). Building webkitgtk-4.1 from source as a
+#      module takes hours and large memory; required before this builds.
+#   2. libmpv + FFmpeg sonames must match the runtime; the ffmpeg-full
+#      extension provides FFmpeg, mpv is built from source below.
+# Until (1) is solved the AppImage remains the primary portable channel.
+app-id: org.frameforge.FrameForge
+runtime: org.gnome.Platform
+runtime-version: '47'
+base: org.freedesktop.Platform
+base-version: '23.08'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Platform.ffmpeg-full
+command: frameforge-tauri-app
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --filesystem=home
+modules:
+  - name: frameforge
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked --bin frameforge-tauri-app --bin frameforge-cli
+      - install -Dm755 target/release/frameforge-tauri-app /app/bin/frameforge-tauri-app
+      - install -Dm755 target/release/frameforge-cli /app/bin/frameforge-cli
+      - install -Dm644 debian/frameforge.desktop /app/share/applications/org.frameforge.FrameForge.desktop
+      - install -Dm644 apps/tauri-app/src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.frameforge.FrameForge.png
+    sources:
+      - type: dir
+        path: ../..
+    # TODO(blocker 1): no webkitgtk-4.1 module yet — GNOME 47 ships only
+    # webkitgtk-6.0 (GTK4). Add a webkitgtk 4.1 module (or a GNOME Platform
+    # base with 4.1) before this manifest can build.
+    # TODO(blocker 2): libmpv must be provided (module from mpv.io sources
+    # pinned by commit + sha256) matching the runtime's FFmpeg.

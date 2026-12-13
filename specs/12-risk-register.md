@@ -15,7 +15,7 @@ Top 10 technical/legal/maintenance risks with mitigations. Status: identified (n
 | R9 | App crashes/corrupt output on cancellation or low disk. | Medium | Medium | Atomic output (temp + rename), disk-space precheck, cancellation tokens, latest-wins abort, tests for cancel-corruption. |
 | R10 | Core crates accumulate UI/Tauri dependence, breaking headless reuse. | Medium | Low | Enforce dependency direction in CI (`ui depends on core, never reverse`); headless CLI smoke test each CI run. |
 | R11 | X11 child window resize race — video surface misaligned with #video-surface. | Medium | Medium | Frontend calls `player_resize_child_window` after load and on window resize; mpv `panscan=1.0` fills child window. |
-| R12 | MPRIS D-Bus registration fails on headless CI (no session bus). | Low | High | MPRIS start is non-blocking; gracefully handle connection failure; skip on CI or use dbus-daemon. |
+| R12 | MPRIS D-Bus registration fails on headless CI (no session bus). | Low | High | Planned feature (not implemented in v1). When implemented: MPRIS start must be non-blocking; gracefully handle connection failure; skip on CI or use dbus-daemon. |
 
 ## Assumptions in this register
 - Pop!_OS 22.04 baseline; newer FFmpeg/libmpv may arrive via backports/PPA. (Assumption)

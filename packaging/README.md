@@ -23,9 +23,11 @@ and installs:
 ```
 
 Runtime dependencies (see `debian/control`): libmpv, FFmpeg libav*,
-`libwebkit2gtk-4.1-0`, GTK3, libssl3, libgl1, libglib2.0-0. The versioned
-libav* sonames in `Depends` still reflect the Ubuntu 22.04-era libraries;
-refresh them for the target release before publishing.
+`libwebkit2gtk-4.1-0`, GTK3, libssl3, libgl1, libglib2.0-0. The libav*
+`Depends` entries use alternation so the same .deb metadata installs on
+both Ubuntu 22.04 (libavcodec58-era FFmpeg 4.4) and 24.04 (libavcodec60-era
+FFmpeg 6); CI builds one .deb per release on matching runners (see the
+`deb-package` matrix job) because the binary links the build host's sonames.
 
 ### License considerations
 - libmpv: LGPL; FFmpeg libav*: LGPL (depending on build configuration)
@@ -44,9 +46,34 @@ under `usr/share/`) and runs `appimagetool`. Output defaults to
 bash packaging/appimage/build-appimage.sh
 ```
 
-The AppImage relies on host GTK/WebKitGTK/libmpv/FFmpeg libraries and host
+The AppImage bundles the libmpv/FFmpeg (libav*) libraries it needs
+(fixpoint bundling in the script) but relies on host GTK/WebKitGTK and host
 GPU drivers (VAAPI/NVENC); `AppRun` leaves `LIBVA_DRIVER_NAME` to the host
 environment.
+
+## Releases (tag-driven)
+
+Push a tag `vX.Y.Z` matching the workspace version in `Cargo.toml`
+(`[workspace.package]`) and the `debian/changelog` version, and
+`.github/workflows/release.yml` builds and publishes a GitHub Release:
+
+- **AppImage** (`FrameForge-X.Y.Z-x86_64.AppImage`) — primary channel
+- **.deb per Ubuntu release** (`frameforge_X.Y.Z-1_amd64-ubuntu22.04.deb`
+  and `-ubuntu24.04.deb` — pick the one matching your release)
+- **`frameforge-cli-x86_64`** binary
+- **`SHA256SUMS`** for all assets, plus a signed GitHub build-provenance
+  attestation for the asset set
+
+Verify a download before running it:
+
+```bash
+sha256sum -c SHA256SUMS
+gh attestation verify <file> --repo <owner>/FrameForge
+```
+
+The .deb is built unsigned (`-us -uc`); integrity comes from SHA256SUMS +
+the attestation above. GPG-signing the .deb requires a maintainer key
+configured as CI secrets and is not yet wired up.
 
 ## Platform support
 - Pop!_OS 22.04 LTS (primary), Ubuntu 22.04/24.04 LTS

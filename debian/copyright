@@ -1,0 +1,25 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: FrameForge
+Upstream-Contact: FrameForge Team <team@frameforge.org>
+Source: https://github.com/frameforge/frameforge
+
+Files: *
+Copyright: 2026 Ahmedshawky77
+License: GPL-3.0-or-later
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 is available in /usr/share/common-licenses/GPL-3.
+ .
+ The copyright holders additionally grant the dynamic-linking exception
+ documented in the upstream LICENSE file: FrameForge may be linked with
+ the LGPL-licensed libraries it uses (libmpv, FFmpeg libav*, GTK3,
+ WebKitGTK; all dynamically linked) and the resulting combination may be
+ distributed under terms of your choice, provided the LGPL libraries
+ remain dynamically linked and replaceable by the end user.
+
+Files: apps/tauri-app/public/fonts/*
+Copyright: The Noto Project Authors (https://github.com/notofonts)
+License: OFL-1.1
+ The bundled Noto Sans Arabic font files are licensed under the SIL Open
+ Font License 1.1. On Debian systems, the complete text is available in
+ /usr/share/doc/fonts-noto-core/copyright or from
+ https://openfontlicense.org .

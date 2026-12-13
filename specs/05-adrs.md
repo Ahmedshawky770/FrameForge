@@ -2,7 +2,7 @@
 
 ## ADR-1: libmpv vs custom playback (libav + custom renderer)
 **Decision:** Use libmpv (libmpv2 crate, dynamic linking) as the playback engine.
-**Rationale:** libmpv already solves A/V sync, PipeWire/PulseAudio output, hwdec (VAAPI/NVDEC), subtitle rendering via libass (Arabic shaping + RTL), track selection, seek semantics, frame step, and MPRIS integration. Building a custom libav renderer would reimplement years of sync/edge-case work.
+**Rationale:** libmpv already solves A/V sync, PipeWire/PulseAudio output, hwdec (VAAPI/NVDEC), subtitle rendering via libass (Arabic shaping + RTL), track selection, seek semantics, and frame step. (libmpv's own scripted MPRIS support is not used by FrameForge; a FrameForge MPRIS D-Bus interface is planned, not implemented in v1.) Building a custom libav renderer would reimplement years of sync/edge-case work.
 **Trade-offs:** LGPL (libmpv) + GPL implications if linked against x264/x265 via mpv; NVIDIA/Wayland interop quirks; mpv version pinning needed (0.34.x on Pop!_OS 22.04).
 **Alternatives considered:** Custom libav renderer (rejected — too much sync work), GStreamer (rejected — larger dependency surface, Arabic/RTL subtitle handling less direct).
 **Verification needed:** libmpv X11 child window embedding under WebKitGTK on X11; Wayland native window via gpu-next (Phase 0).
@@ -34,11 +34,13 @@
 **Rationale:** Fluent is mature, supports complex plural/gender, and runtime locale switching. ICU4X is lighter but smaller ecosystem; choose based on bundle-size measurement.
 **Alternatives considered:** gettext (rejected — weak plural/runtime switching), fluent-rs bindings.
 **Verification needed:** Arabic font stack + line-height on Pop!_OS; RTL screenshot tests.
+**Outcome (implemented in v1):** Neither Fluent nor ICU4X was adopted. The UI ships a hand-rolled string table (`STRINGS` in `apps/tauri-app/src/lib/i18n.js`) with `{param}` substitution, a runtime en/ar toggle, RTL mirroring, and an Arabic-Indic digits option. There are no `.ftl` files, and Arabic's six plural forms are **not** handled (strings are written to avoid plural-sensitive phrasing). Revisit Fluent/ICU4X only if pluralization or externalized-string tooling becomes a hard requirement.
 
 ## ADR-7: Packaging
 **Decision:** Primary .deb for Pop!_OS/Ubuntu 22.04 and 24.04 (exact deps: libwebkit2gtk, libmpv, libav*). AppImage as secondary (document WebKitGTK bundling pitfalls + GPU/VAAPI driver assumptions). Flatpak as evaluation only.
 **Rationale:** .deb integrates with Pop!_OS apt and gives exact dependency control. AppImage gives portability but bundles WebKitGTK (large) and depends on host drivers. Flatpak sandboxing complicates VAAPI/NVENC device access.
 **Alternatives considered:** Snap (rejected — not preferred on Pop!_OS ecosystem), source-only (rejected — poor UX).
+**Update (implemented):** The tag-driven release workflow (`.github/workflows/release.yml`) publishes the **AppImage as the primary portable channel** plus per-release .debs (Ubuntu 22.04 and 24.04, soname-alternation in `debian/control`), with `SHA256SUMS` and a signed GitHub build-provenance attestation; exact-host-package users still get the .deb. The AppImage does **not** bundle WebKitGTK (host-provided; documented in `packaging/README.md`); Flatpak remains evaluation-only (see `packaging/flatpak/FLATPAK.md`).
 
 ## ADR-8: Frontend framework (vanilla JS + Vite)
 **Decision:** Use vanilla JavaScript with Vite for the Tauri app frontend (no Svelte/Preact/React).

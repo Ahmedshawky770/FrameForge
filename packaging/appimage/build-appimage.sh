@@ -3,6 +3,10 @@
 #
 # Prerequisites: cargo/rustc, node+npm (frontend build), appimagetool
 # (set APPIMAGETOOL to its path, put it on PATH, or place it at the repo root).
+# Use a pinned, checksum-verified appimagetool — e.g. 1.9.1 from
+# https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+# (SHA-256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0);
+# never run an unverified "continuous" download.
 # Optional but recommended: patchelf (bakes an $ORIGIN-relative RUNPATH into
 # the binary so bundled libraries resolve even without LD_LIBRARY_PATH)
 # and ldd (used to discover the FFmpeg/mpv libraries to bundle).
@@ -132,6 +136,13 @@ chmod +x "${APPDIR}/AppRun"
 # .desktop file at the AppDir root (required by AppImage spec) and in usr/share.
 cp "${PROJECT_DIR}/debian/frameforge.desktop" "${APPDIR}/frameforge.desktop"
 cp "${PROJECT_DIR}/debian/frameforge.desktop" "${APPDIR}/usr/share/applications/frameforge.desktop"
+# The debian/ desktop file targets the .deb layout (/usr/bin/frameforge-tauri-app),
+# but the AppImage binary is named usr/bin/frameforge (see AppRun). Rewrite every
+# Exec= line (including Desktop Actions) to the AppImage binary name, otherwise
+# desktop integration launches a nonexistent command.
+sed -i 's/^Exec=frameforge-tauri-app/Exec=frameforge/' \
+    "${APPDIR}/frameforge.desktop" \
+    "${APPDIR}/usr/share/applications/frameforge.desktop"
 
 # Icon at the AppDir root and in the hicolor theme.
 cp "${PROJECT_DIR}/apps/tauri-app/src-tauri/icons/128x128.png" "${APPDIR}/frameforge.png"

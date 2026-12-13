@@ -19,5 +19,5 @@ Icon=frameforge
 
 [Desktop Action OpenFile]
 Name=Open File
-Exec=frameforge-tauri-app --open-file
+Exec=frameforge-tauri-app --open-file %F
 Icon=frameforge

@@ -15,7 +15,7 @@ Every arrow crossing a process boundary is a memory copy and is labeled "low-cop
    |                               custom URI    |  (separate process)
    |                               protocol      |
    |                                           +---------------------+
-   |                                           | <media-player> UI   |
+   |                                           | <media-player> UI   |  (planned — not implemented in v1)
    |                                           | (vanilla JS + Vite) |
    |                                           +---------------------+
    |                                                     |
@@ -41,7 +41,7 @@ Every arrow crossing a process boundary is a memory copy and is labeled "low-cop
    |  - audio/video sync -> PipeWire/Pulse
    |  - hwdec: VAAPI / NVDEC (frames on GPU)
    |  - libass subtitles (Arabic shaping + RTL)
-   |  - MPRIS D-Bus (org.mpris.MediaPlayer2)
+   |  - MPRIS D-Bus (org.mpris.MediaPlayer2)  [planned — not implemented in v1]
    |                                                     [ X11 child window ]
    |                                                     [ or Wayland native ]
    |                                                     (video surface)
@@ -68,7 +68,9 @@ Copy points (desktop):
 Process boundary: Tauri host <-> WebView (only copy 3). All other copies are in-process.
 ```
 
-## Web path (`<media-player>` component)
+## Web path (`<media-player>` component) — PLANNED, NOT IMPLEMENTED IN V1
+
+The design below is a proposal only; there is no `<media-player>` package or custom element in the repository.
 
 ```
 +-----------------------------------------------------------------------+

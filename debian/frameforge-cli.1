@@ -1,0 +1,51 @@
+.TH FRAMEFORGE-CLI 1 "2026" "FrameForge" "User Commands"
+.SH NAME
+frameforge-cli \- FrameForge headless command-line tool
+.SH SYNOPSIS
+.BI "frameforge-cli " command " [" options "]"
+.SH DESCRIPTION
+.B frameforge-cli
+is the headless companion of the FrameForge desktop app. It probes media
+files, builds keyframe indexes, validates and converts EDL (edit decision
+list) JSON files, reports hardware capabilities, and exports trimmed
+segments by stream copy.
+.SH COMMANDS
+.TP
+.BI probe " path"
+Probe a media file and print stream/format information.
+.TP
+.BI build-index " path"
+Build a keyframe index for a media file.
+.TP
+.B diagnose-hw
+Print hardware diagnostics (hardware decode/encode support).
+.TP
+.BI validate-edl " path"
+Validate an EDL JSON file.
+.TP
+.BI save-edl\  --input\ \fIINPUT\fR\  --output\ \fIOUTPUT\fR\  --segments\ \fISEGMENTS\fR
+Save an EDL to a JSON file. Segments are
+.IR "start,end"
+seconds pairs separated by spaces, e.g. \fB"0,5 10,15"\fR.
+.TP
+.BI load-edl " path"
+Load an EDL JSON file and print a summary.
+.TP
+.BI disk-space " path"
+Check free disk space at a path.
+.TP
+.BI export\  --input\ \fIINPUT\fR\  --output\ \fIOUTPUT\fR
+[\fB--segments\fR \fISEGMENTS\fR | \fB--edl\fR \fIPATH\fR]
+Export the selected segments of
+.I INPUT
+to
+.IR OUTPUT
+by stream copy (no re-encode beyond the source codecs).
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print help for the tool or for a subcommand.
+.SH SEE ALSO
+.BR frameforge-tauri-app (1)
+.SH AUTHORS
+FrameForge contributors.

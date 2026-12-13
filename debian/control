@@ -13,13 +13,14 @@ Package: frameforge
 Section: video
 Priority: optional
 Architecture: amd64
-Depends: libmpv2 (>= 0.34), libavcodec58 (>= 7:4.4), libavformat58 (>= 7:4.4), libavutil56 (>= 7:4.4), libswscale5 (>= 7:4.4), libswresample3 (>= 7:4.4), libavfilter7 (>= 7:4.4), libwebkit2gtk-4.1-0 (>= 2.30), libgtk-3-0 (>= 3.24), libssl3, libgl1, libglib2.0-0
+Depends: libmpv2 (>= 0.34), libavcodec60 (>= 7:6.0) | libavcodec58 (>= 7:4.4), libavformat60 (>= 7:6.0) | libavformat58 (>= 7:4.4), libavutil58 (>= 7:6.0) | libavutil56 (>= 7:4.4), libswscale7 (>= 7:6.0) | libswscale5 (>= 7:4.4), libswresample4 (>= 7:6.0) | libswresample3 (>= 7:4.4), libavfilter9 (>= 7:6.0) | libavfilter7 (>= 7:4.4), libwebkit2gtk-4.1-0 (>= 2.30), libgtk-3-0 (>= 3.24), libssl3, libgl1, libglib2.0-0
 Description: Linux-first video player/editing core library and desktop app
  FrameForge is a reusable, Linux-first video player/editing core library
  plus a Tauri 2 desktop application. It supports playback, precision
  scrubbing, multi-segment cut, ordered merge, and export with a
- lossless-vs-re-encode decision engine. It ships a playback-only
- <media-player> web component for websites and a headless CLI.
+ lossless-vs-re-encode decision engine, plus a headless CLI.
+ (A playback-only <media-player> web component is planned for a later
+ release; it is not part of this package.)
  .
  Platform: Linux (Pop!_OS 22.04+, GNOME/COSMIC, X11/Wayland,
  NVIDIA/AMD/Intel GPUs).
