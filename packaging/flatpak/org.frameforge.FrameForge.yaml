@@ -48,6 +48,9 @@ modules:
       # /app/bin is not guaranteed on PATH during later module builds;
       # point CMake's FindUnifdef at the exact binary from the unifdef module.
       - -DUNIFDEF_EXECUTABLE=/app/bin/unifdef
+      # libbacktrace is not in the GNOME SDK; disabling only loses symbolized
+      # crash-log backtraces (cleaner than vendoring all of GCC for one lib).
+      - -DUSE_LIBBACKTRACE=OFF
     sources:
       - type: archive
         url: https://webkitgtk.org/releases/webkitgtk-2.46.5.tar.xz
