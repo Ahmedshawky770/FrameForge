@@ -345,7 +345,10 @@ fn run(cmd: Commands) -> Result<(), FrameForgeError> {
                     export: ExportSettings {
                         mode: ExportMode::StreamCopy,
                         preset: "fast".into(),
-                        container: Container::Mp4,
+                        container: Container::from_extension(
+                            output.extension().and_then(|e| e.to_str()).unwrap_or(""),
+                        )
+                        .unwrap_or(Container::Mp4),
                         vcodec: None,
                         acodec: None,
                         width: None,

@@ -23,6 +23,17 @@ pub use ui::{estimate_export_seconds, export_reason, lossless_badge_visible, Exp
 
 pub type ProgressCallback = dyn Fn(f32) + Send + Sync;
 
+/// Whether a decoder/encoder `receive_*` error simply means "nothing more
+/// available right now" (`EAGAIN`) or "stream finished" (`EOF`). Every other
+/// error (e.g. `InvalidData` from a corrupt packet) must abort the export:
+/// collapsing it into a drain-end would silently truncate the output while
+/// still reporting success. Mirrors `receive_one` in scrub-engine.
+pub(crate) fn is_drain_end(e: &ffmpeg_next::util::error::Error) -> bool {
+    use ffmpeg_next::util::error::Error as FfmpegError;
+    matches!(e, FfmpegError::Eof)
+        || matches!(e, FfmpegError::Other { errno } if *errno == libc::EAGAIN)
+}
+
 /// Description of the video encoder that actually ran.
 ///
 /// Hardware preferences can silently degrade to software when the runtime lacks
@@ -1076,7 +1087,15 @@ fn reencode_multiple_files(
     macro_rules! write_reencode_audio_packets {
         ($t:expr, $octx:expr) => {{
             let mut out_pkt = packet::Packet::empty();
-            while $t.encoder.receive_packet(&mut out_pkt).is_ok() {
+            while match $t.encoder.receive_packet(&mut out_pkt) {
+                Ok(()) => true,
+                Err(e) if is_drain_end(&e) => false,
+                Err(e) => {
+                    return Err(FrameForgeError::Export(format!(
+                        "audio encoder receive failed: {e}"
+                    )))
+                }
+            } {
                 let oi = $t.ost_index;
                 out_pkt.set_stream(oi);
                 out_pkt.set_position(-1);
@@ -1100,6 +1119,13 @@ fn reencode_multiple_files(
             }
         }};
     }
+
+    // Base offsets of the most recently processed segment. The shared
+    // encoders are flushed once after all segments, and their delayed
+    // packets carry timestamps relative to the last segment fed, so the
+    // flush loop needs that segment's base.
+    let mut last_seg_base_pts: Vec<i64> = vec![0; base_offsets.len()];
+    let mut last_seg_base_dts: Vec<i64> = vec![0; base_dts_offsets.len()];
 
     // Process each segment in timeline order
     for (seg_idx, segment) in plan.segments.iter().enumerate() {
@@ -1172,6 +1198,8 @@ fn reencode_multiple_files(
         // the segment and the output is a concatenation of the kept ranges.
         let seg_base_pts: Vec<i64> = base_offsets.clone();
         let seg_base_dts: Vec<i64> = base_dts_offsets.clone();
+        last_seg_base_pts.clone_from(&seg_base_pts);
+        last_seg_base_dts.clone_from(&seg_base_dts);
         let mut local_frame_pts: Vec<i64> = vec![0; input_streams.len()];
 
         // Process packets for this segment
@@ -1181,6 +1209,18 @@ fn reencode_multiple_files(
             }
 
             let ist_index = stream.index();
+            // stream_mapping (and the transcoder/timebase vectors indexed by
+            // ist_index below) are sized from the FIRST clip. A later clip
+            // with more streams must fail loudly here instead of panicking
+            // on an out-of-range index mid-export.
+            if ist_index >= stream_mapping.len() {
+                return Err(FrameForgeError::Export(format!(
+                    "clip stream index {ist_index} out of range for the first \
+                     clip's stream mapping ({} streams); clip stream layouts \
+                     differ between clips",
+                    stream_mapping.len()
+                )));
+            }
             let ost_index = stream_mapping[ist_index];
             if ost_index < 0 {
                 continue;
@@ -1195,9 +1235,13 @@ fn reencode_multiple_files(
             // frames (keyframes) are available; those frames are discarded below
             // instead of being encoded. Skipping them here would leave the
             // decoder without its reference and produce blocky output.
-            // End boundary is exclusive: stop once a packet reaches (or is
-            // within floating-point epsilon of) the segment end.
-            if pkt_seconds + 1e-9 >= seg_end_seconds {
+            // End boundary: feed packets a bounded grace window past seg_end
+            // (mirrors smart render's packet_cutoff). In decode order the
+            // first packet at/past seg_end is typically a P-frame whose
+            // following B-frames still belong to this segment; breaking here
+            // would silently drop that tail. Frames at/past seg_end are
+            // discarded by the frame filters below.
+            if pkt_seconds + 1e-9 >= seg_end_seconds + 1.0 {
                 break;
             }
 
@@ -1210,7 +1254,15 @@ fn reencode_multiple_files(
                     })?;
                     let frame_time_base = stream.time_base();
                     let mut frame = ffmpeg_next::util::frame::Video::empty();
-                    while t.decoder.receive_frame(&mut frame).is_ok() {
+                    while match t.decoder.receive_frame(&mut frame) {
+                        Ok(()) => true,
+                        Err(e) if is_drain_end(&e) => false,
+                        Err(e) => {
+                            return Err(FrameForgeError::Export(format!(
+                                "decoder receive failed: {e}"
+                            )))
+                        }
+                    } {
                         // Decode-and-discard: keep reference frames before the
                         // cut (needed for correct decoding) but only encode
                         // frames that fall inside the requested range.
@@ -1257,7 +1309,15 @@ fn reencode_multiple_files(
                             })?;
                         }
                         let mut out_pkt = packet::Packet::empty();
-                        while t.encoder.receive_packet(&mut out_pkt).is_ok() {
+                        while match t.encoder.receive_packet(&mut out_pkt) {
+                            Ok(()) => true,
+                            Err(e) if is_drain_end(&e) => false,
+                            Err(e) => {
+                                return Err(FrameForgeError::Export(format!(
+                                    "encoder receive failed: {e}"
+                                )))
+                            }
+                        } {
                             out_pkt.set_stream(t.ost_index);
                             out_pkt.set_position(-1);
                             // Rescale the encoder timestamp into the output
@@ -1298,7 +1358,15 @@ fn reencode_multiple_files(
                     })?;
                     let frame_time_base = stream.time_base();
                     let mut frame = ffmpeg_next::util::frame::Audio::empty();
-                    while t.decoder.receive_frame(&mut frame).is_ok() {
+                    while match t.decoder.receive_frame(&mut frame) {
+                        Ok(()) => true,
+                        Err(e) if is_drain_end(&e) => false,
+                        Err(e) => {
+                            return Err(FrameForgeError::Export(format!(
+                                "decoder receive failed: {e}"
+                            )))
+                        }
+                    } {
                         // Decode-and-discard: only encode audio frames inside
                         // the requested range; reference frames before the cut
                         // are still fed to the decoder above.
@@ -1402,18 +1470,43 @@ fn reencode_multiple_files(
             .send_eof()
             .map_err(|e| FrameForgeError::Export(format!("video encoder send_eof failed: {e}")))?;
         let mut out_pkt = packet::Packet::empty();
-        while t.encoder.receive_packet(&mut out_pkt).is_ok() {
+        while match t.encoder.receive_packet(&mut out_pkt) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "encoder receive failed: {e}"
+                )))
+            }
+        } {
             out_pkt.set_stream(t.ost_index);
             out_pkt.set_position(-1);
-            // Flush frames: continue the output timeline monotonically.
-            let new_pts = base_offsets[t.ost_index] + 1;
-            let new_dts = base_dts_offsets[t.ost_index] + 1;
+            // Flush frames: preserve the encoder's own timestamps (already
+            // in the output timebase), rebased by the segment base, exactly
+            // like the non-flush path and the smart renderer. Overwriting
+            // every flushed packet with base+1 collapsed the delayed
+            // B-frame tail to 1-tick durations.
+            let enc_pts = out_pkt.pts().unwrap_or(0);
+            let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
+            let mut new_pts = enc_pts + last_seg_base_pts[t.ost_index];
+            let mut new_dts = enc_dts + last_seg_base_dts[t.ost_index];
+            if new_dts < last_seg_base_dts[t.ost_index] {
+                new_dts = last_seg_base_dts[t.ost_index];
+            }
+            if new_dts <= base_dts_offsets[t.ost_index] {
+                new_dts = base_dts_offsets[t.ost_index] + 1;
+            }
+            if new_pts < new_dts {
+                new_pts = new_dts;
+            }
+            if new_pts < base_offsets[t.ost_index] {
+                new_pts = base_offsets[t.ost_index];
+                if new_pts < new_dts {
+                    new_pts = new_dts;
+                }
+            }
             out_pkt.set_pts(Some(new_pts));
             out_pkt.set_dts(Some(new_dts));
-            out_pkt.rescale_ts(
-                octx.stream(t.ost_index).unwrap().time_base(),
-                octx.stream(t.ost_index).unwrap().time_base(),
-            );
             base_offsets[t.ost_index] = new_pts;
             base_dts_offsets[t.ost_index] = new_dts;
             out_pkt
@@ -1502,18 +1595,33 @@ fn reencode_multiple_files(
             .send_eof()
             .map_err(|e| FrameForgeError::Export(format!("audio encoder send_eof failed: {e}")))?;
         let mut out_pkt = packet::Packet::empty();
-        while t.encoder.receive_packet(&mut out_pkt).is_ok() {
+        while match t.encoder.receive_packet(&mut out_pkt) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "encoder receive failed: {e}"
+                )))
+            }
+        } {
             out_pkt.set_stream(t.ost_index);
             out_pkt.set_position(-1);
-            // Flush frames: continue the output timeline monotonically.
-            let new_pts = base_offsets[t.ost_index] + 1;
-            let new_dts = base_dts_offsets[t.ost_index] + 1;
+            // Flush frames: preserve the encoder's timestamps, rescaled
+            // from the encoder timebase into the output timebase (the same
+            // transform as the audio packet macro), with only a minimal
+            // monotonic bump on collision.
+            let out_tb = octx.stream(t.ost_index).unwrap().time_base();
+            out_pkt.rescale_ts(t.time_base, out_tb);
+            let mut new_pts = out_pkt.pts().unwrap_or(0);
+            let mut new_dts = out_pkt.dts().unwrap_or(new_pts);
+            if new_pts <= base_offsets[t.ost_index] {
+                new_pts = base_offsets[t.ost_index] + 1;
+            }
+            if new_dts <= base_dts_offsets[t.ost_index] {
+                new_dts = base_dts_offsets[t.ost_index] + 1;
+            }
             out_pkt.set_pts(Some(new_pts));
             out_pkt.set_dts(Some(new_dts));
-            out_pkt.rescale_ts(
-                octx.stream(t.ost_index).unwrap().time_base(),
-                octx.stream(t.ost_index).unwrap().time_base(),
-            );
             base_offsets[t.ost_index] = new_pts;
             base_dts_offsets[t.ost_index] = new_dts;
             out_pkt
@@ -2182,11 +2290,14 @@ where
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp = destination.with_file_name(format!(
-        ".{}.{}.tmp",
-        destination.file_name().unwrap().to_string_lossy(),
-        unique
-    ));
+    let file_name = destination.file_name().ok_or_else(|| {
+        FrameForgeError::Export(format!(
+            "destination has no file name component: {}",
+            destination.display()
+        ))
+    })?;
+    let temp =
+        destination.with_file_name(format!(".{}.{}.tmp", file_name.to_string_lossy(), unique));
 
     // RAII guard: removes the temp file on any failure, cancel, or panic.
     struct TempGuard {

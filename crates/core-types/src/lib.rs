@@ -379,6 +379,20 @@ pub enum Container {
     Ts,
 }
 
+impl Container {
+    /// Map a file extension (without the dot, case-insensitive) to the
+    /// container the exporters mux for that extension, or `None` when the
+    /// extension is unknown / not container-determining.
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_lowercase().as_str() {
+            "mp4" | "m4v" | "mov" => Some(Container::Mp4),
+            "mkv" => Some(Container::Mkv),
+            "ts" | "m2ts" | "mts" => Some(Container::Ts),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExportSettings {
     pub mode: ExportMode,
@@ -403,8 +417,11 @@ impl Default for ExportSettings {
             container: Container::Mp4,
             vcodec: None,
             acodec: None,
-            width: Some(1920),
-            height: Some(1080),
+            // `None` = keep source dimensions. The exporters never scale,
+            // so a `Some` here would be silently ignored; `plan_export`
+            // rejects it instead (see edit-engine).
+            width: None,
+            height: None,
             fps_num: None,
             fps_den: None,
             audio_sample_rate: None,

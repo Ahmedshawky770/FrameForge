@@ -152,11 +152,16 @@ impl VaapiFrames {
 
         (*hw).pts = sw.pts().unwrap_or(0);
 
-        let video = frame::video::Video::wrap(hw);
+        // `Video::wrap` is non-owning (`_own: false`), but ffmpeg-next 9's
+        // `Drop for Frame` calls `av_frame_free` unconditionally — dropping
+        // the wrapper AND calling `av_frame_free(&mut hw)` here would free
+        // the same AVFrame twice (double-free / use-after-free). Suppress
+        // the wrapper's Drop with ManuallyDrop so the frame is freed
+        // exactly once, by the explicit call below. `send_frame` takes its
+        // own reference on the frame, so freeing our reference afterwards
+        // is correct.
+        let video = std::mem::ManuallyDrop::new(frame::video::Video::wrap(hw));
         let sent = encoder.send_frame(&video);
-        // `send_frame` takes its own reference, so the non-owning wrapper can
-        // be dropped and the frame freed below.
-        drop(video);
         av_frame_free(&mut hw);
 
         sent.map_err(|e| format!("encoder send_frame failed: {e}"))

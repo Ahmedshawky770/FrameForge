@@ -26,10 +26,11 @@
 //!   AAC priming/padding gaps at every cut.
 
 use crate::{
-    atomic_write, normalize_video_frame, open_video_encoder, output_format_from_extension,
-    parse_pixel_format, pick_supported_sample_format, resolve_video_encoder, select_audio_encoder,
-    set_last_encoder_report, software_h264, AudioFifo, CancelToken, EncoderReport, ExportExecutor,
-    ProgressCallback, SyncPlan, VideoEncoderParams, VideoEncoderSpec,
+    atomic_write, is_drain_end, normalize_video_frame, open_video_encoder,
+    output_format_from_extension, parse_pixel_format, pick_supported_sample_format,
+    resolve_video_encoder, select_audio_encoder, set_last_encoder_report, software_h264, AudioFifo,
+    CancelToken, EncoderReport, ExportExecutor, ProgressCallback, SyncPlan, VideoEncoderParams,
+    VideoEncoderSpec,
 };
 use ffmpeg_next::{codec, encoder, format, media, packet, Codec, Dictionary};
 use frameforge_core_types::{Clip, FrameForgeError, PathBuf, Result, SourceId};
@@ -463,6 +464,9 @@ fn annexb_to_avcc(data: &[u8]) -> Vec<u8> {
 
 #[allow(dead_code)]
 fn parse_pps_debug(pps: &[u8]) -> (u32, u32, u32, u32, u32) {
+    if pps.len() < 2 {
+        return (0, 0, 0, 0, 0);
+    }
     let rbsp = nal_rbsp(&pps[1..]);
     let mut r = BitReader::new(&rbsp);
     let pps_id = r.ue().unwrap_or(0);
@@ -1084,13 +1088,11 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
                 // Use in-band SPS/PPS (avc3) so copied and re-encoded GOPs
                 // can carry different parameter sets without corrupting decode.
             } else {
-                eprintln!("SMART COPY: SPS/PPS differ; falling back to full re-encode");
                 force_reencode = true;
             }
         }
     } else if !force_reencode {
         // TS/MKV: do not require SPS/PPS equality.
-        eprintln!("SMART COPY (ts/mkv): skipping SPS/PPS equality check");
         compat = true;
     }
     let use_avc3 = !force_reencode && render_is_mp4 && !compat && allow_avc3;
@@ -1711,7 +1713,7 @@ fn smart_render_multiple_files(
         // Copy MP2 audio streams (when targeting .ts).
         for k in 0..audio_copy_streams.len() {
             let (ist_idx, ost_idx) = audio_copy_streams[k];
-            if let Err(e) = copy_audio_stream(
+            copy_audio_stream(
                 &mut ictx,
                 &mut octx,
                 ist_idx,
@@ -1724,9 +1726,13 @@ fn smart_render_multiple_files(
                 &mut audio_copy_last_pts[k],
                 &mut audio_copy_last_dts[k],
                 cancel,
-            ) {
-                eprintln!("audio copy failed ({e}); continuing");
-            }
+            )
+            .map_err(|e| {
+                FrameForgeError::Export(format!(
+                    "audio stream copy failed; aborting export instead of \
+                     silently dropping the audio track: {e}"
+                ))
+            })?;
         }
 
         // Audio for the whole kept range of this segment.
@@ -1794,7 +1800,15 @@ fn smart_render_multiple_files(
             .map_err(|e| FrameForgeError::Export(format!("audio send_eof failed: {e}")))?;
         let out_tb = octx.stream(t.ost_index).unwrap().time_base();
         let mut out_pkt = packet::Packet::empty();
-        while t.encoder.receive_packet(&mut out_pkt).is_ok() {
+        while match t.encoder.receive_packet(&mut out_pkt) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "audio encoder receive failed: {e}"
+                )))
+            }
+        } {
             out_pkt.rescale_ts(t.time_base, out_tb);
             if out_pkt.pts().is_none() {
                 out_pkt.set_pts(Some(t.next_pts));
@@ -1815,8 +1829,11 @@ fn smart_render_multiple_files(
     drop(octx);
 
     if render_path != output_path {
-        remux_copy(&render_path, output_path, fmt, Some(video_ist_tb.1 as i64))?;
-        std::fs::remove_file(&render_path).ok();
+        let remuxed = remux_copy(&render_path, output_path, fmt, Some(video_ist_tb.1 as i64));
+        // Best-effort cleanup on both paths so a failed remux does not leak
+        // the intermediate; the remux error (if any) is the one reported.
+        let _ = std::fs::remove_file(&render_path);
+        remuxed?;
     }
 
     progress(1.0);
@@ -1992,6 +2009,12 @@ fn copy_part(
         wrote = true;
     }
 
+    if !wrote {
+        return Err(FrameForgeError::Export(format!(
+            "no video packets written for part [{:.3}..{:.3}]; clip stream              layout likely differs from the first clip",
+            part.start, part.end
+        )));
+    }
     advance_timeline(
         part,
         out_tb,
@@ -2034,7 +2057,12 @@ fn copy_audio_stream(
     // presentation information that must survive into the output.
     let seek_target_seconds = video_start_offset_seconds + seg_start;
     let seek_pts = (seek_target_seconds * 1_000_000.0) as i64;
-    ictx.seek(seek_pts, i64::MIN..seek_pts).ok();
+    ictx.seek(seek_pts, i64::MIN..seek_pts).map_err(|e| {
+        FrameForgeError::Export(format!(
+            "audio copy seek to {seek_pts} failed; aborting instead of \
+             copying audio from wherever the input happens to be: {e}"
+        ))
+    })?;
 
     // Input-tick origin of the segment start on this stream. Rebasing
     // against it (rather than against the first packet) keeps a late
@@ -2213,7 +2241,15 @@ fn reencode_part(
 
         dec.send_packet(&pkt)
             .map_err(|e| FrameForgeError::Export(format!("decoder send_packet failed: {e}")))?;
-        while dec.receive_frame(&mut frame).is_ok() {
+        while match dec.receive_frame(&mut frame) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "decoder receive failed: {e}"
+                )))
+            }
+        } {
             let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - start_offset_seconds;
             if frame_seconds < part.start - EPS || frame_seconds + EPS >= part.end {
                 continue;
@@ -2241,7 +2277,15 @@ fn reencode_part(
             }
 
             let mut out_pkt = packet::Packet::empty();
-            while enc.receive_packet(&mut out_pkt).is_ok() {
+            while match enc.receive_packet(&mut out_pkt) {
+                Ok(()) => true,
+                Err(e) if is_drain_end(&e) => false,
+                Err(e) => {
+                    return Err(FrameForgeError::Export(format!(
+                        "encoder receive failed: {e}"
+                    )))
+                }
+            } {
                 out_pkt.rescale_ts(ist_tb, out_tb);
                 let enc_pts = out_pkt.pts().unwrap_or(0);
                 let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
@@ -2307,7 +2351,15 @@ fn reencode_part(
     enc.send_eof()
         .map_err(|e| FrameForgeError::Export(format!("encoder send_eof failed: {e}")))?;
     let mut out_pkt = packet::Packet::empty();
-    while enc.receive_packet(&mut out_pkt).is_ok() {
+    while match enc.receive_packet(&mut out_pkt) {
+        Ok(()) => true,
+        Err(e) if is_drain_end(&e) => false,
+        Err(e) => {
+            return Err(FrameForgeError::Export(format!(
+                "encoder receive failed: {e}"
+            )))
+        }
+    } {
         out_pkt.rescale_ts(ist_tb, out_tb);
         let enc_pts = out_pkt.pts().unwrap_or(0);
         let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
@@ -2364,6 +2416,12 @@ fn reencode_part(
         wrote = true;
     }
 
+    if !wrote {
+        return Err(FrameForgeError::Export(format!(
+            "no video packets written for part [{:.3}..{:.3}] (boundary              re-encode produced no frames)",
+            part.start, part.end
+        )));
+    }
     advance_timeline(
         part,
         out_tb,
@@ -2463,7 +2521,15 @@ fn process_audio(
             FrameForgeError::Export(format!("audio decoder send_packet failed: {e}"))
         })?;
         let mut frame = ffmpeg_next::util::frame::Audio::empty();
-        while t.decoder.receive_frame(&mut frame).is_ok() {
+        while match t.decoder.receive_frame(&mut frame) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "audio decoder receive failed: {e}"
+                )))
+            }
+        } {
             // Decoded frame timestamps carry the *stream* timebase (the
             // demuxer/decoder stamps them from packet timestamps), e.g.
             // 1/90000 in MPEG-TS — verified empirically: successive MP2
@@ -2805,7 +2871,15 @@ fn flush_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output)
 
 fn write_audio_packets(t: &mut AudioTranscoder, octx: &mut format::context::Output) -> Result<()> {
     let mut out_pkt = packet::Packet::empty();
-    while t.encoder.receive_packet(&mut out_pkt).is_ok() {
+    while match t.encoder.receive_packet(&mut out_pkt) {
+        Ok(()) => true,
+        Err(e) if is_drain_end(&e) => false,
+        Err(e) => {
+            return Err(FrameForgeError::Export(format!(
+                "audio encoder receive failed: {e}"
+            )))
+        }
+    } {
         out_pkt.set_stream(t.ost_index);
         out_pkt.set_position(-1);
         let out_tb = octx.stream(t.ost_index).unwrap().time_base();
@@ -2951,7 +3025,9 @@ fn extract_parameter_sets(extradata: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>
             if i + len > extradata.len() {
                 return None;
             }
-            sps.push(extradata[i..i + len].to_vec());
+            if len > 0 {
+                sps.push(extradata[i..i + len].to_vec());
+            }
             i += len;
         }
         if i >= extradata.len() {
@@ -2968,7 +3044,9 @@ fn extract_parameter_sets(extradata: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>
             if i + len > extradata.len() {
                 return None;
             }
-            pps.push(extradata[i..i + len].to_vec());
+            if len > 0 {
+                pps.push(extradata[i..i + len].to_vec());
+            }
             i += len;
         }
     } else {
@@ -3154,6 +3232,9 @@ fn pps_compatible(a: &[u8], b: &[u8]) -> bool {
 /// compatible for decoding (the decoder can parse the slice headers).
 /// Parse SPS into a minimal set of decoded-frame properties.
 fn parse_sps_info(nal: &[u8]) -> Option<(u8, u8)> {
+    if nal.len() < 4 {
+        return None;
+    }
     let rbsp = nal_rbsp(&nal[1..]);
     let mut r = BitReader::new(&rbsp);
     let profile = r.u(8)? as u8;
@@ -3167,6 +3248,9 @@ fn sps_decode_compatible(a: &[u8], b: &[u8]) -> bool {
     // Parse both SPS into a minimal set of fields.
     #[allow(clippy::type_complexity)]
     fn parse(nal: &[u8]) -> Option<(u8, u8, u32, u32, u8, bool, bool, bool)> {
+        if nal.len() < 4 {
+            return None;
+        }
         let rbsp = nal_rbsp(&nal[1..]);
         let mut r = BitReader::new(&rbsp);
         let profile = r.u(8)? as u8;
@@ -3269,6 +3353,9 @@ fn sps_decode_compatible(a: &[u8], b: &[u8]) -> bool {
 /// Parse weighted_pred and weighted_bipred_idc from a PPS NAL unit.
 /// Returns (weightp, weightb, cabac) for x264.
 fn parse_pps_refs(pps: &[u8]) -> Option<usize> {
+    if pps.len() < 2 {
+        return None;
+    }
     let rbsp = nal_rbsp(&pps[1..]);
     let mut r = BitReader::new(&rbsp);
     r.ue(); // pps_id
@@ -3284,6 +3371,9 @@ fn parse_pps_refs(pps: &[u8]) -> Option<usize> {
 }
 
 fn parse_weighted_pred(pps: &[u8]) -> (u32, u32, bool) {
+    if pps.len() < 2 {
+        return (0, 0, false);
+    }
     let rbsp = nal_rbsp(&pps[1..]);
     let mut r = BitReader::new(&rbsp);
     r.ue(); // pps_id

@@ -143,9 +143,16 @@ impl StreamParams {
                 self.profile, other.profile
             ));
         }
-        if self.extradata.is_some()
-            && other.extradata.is_some()
-            && self.extradata != other.extradata
+        // Strict extradata rule: stream-copy writes the FIRST clip's
+        // extradata (SPS/PPS for H.264, AudioSpecificConfig for AAC, ...)
+        // for packets from every clip. If one side has extradata and the
+        // other does not (e.g. MP4 vs TS), or they differ, copied packets
+        // would be undecodable with the output's parameter sets — that is
+        // incompatible, not "unknown, assume equal".
+        if (self.extradata.is_some() != other.extradata.is_some())
+            || (self.extradata.is_some()
+                && other.extradata.is_some()
+                && self.extradata != other.extradata)
         {
             reasons.push("extradata (SPS/PPS) mismatch".into());
         }
@@ -243,11 +250,107 @@ fn track_items<'a>(track: &'a Track, clips: &'a [Clip]) -> Cow<'a, [TimelineItem
     Cow::Owned(v)
 }
 
+/// Reject EDL settings the export executors do not apply.
+///
+/// The executors iterate `ExportPlan.segments` with an encoder preference and
+/// dimensions taken from the source; several `ExportSettings` / `TimelineItem`
+/// / `Track` fields are carried through the EDL but never read by any
+/// executor. Exporting anyway would report success while silently ignoring
+/// the user's intent (a muted track exported audibly, a volume ≠ 1.0 exported
+/// at unity, an explicit codec/dimension request dropped). Failing loudly
+/// here forces callers to either drop those settings or implement them.
+///
+/// Note: `preset` and `container` are *applied* by the caller layer (the
+/// Tauri commands pass the UI preset to the executors and sync these fields
+/// from the command parameters / destination extension before planning), so
+/// they are only rejected when empty or mutually inconsistent.
+fn reject_unapplied_settings(edl: &Edl) -> Result<()> {
+    let mut unsupported: Vec<String> = Vec::new();
+    let x = &edl.export;
+    if let Some(v) = &x.vcodec {
+        unsupported.push(format!("export.vcodec ({v:?})"));
+    }
+    if let Some(v) = &x.acodec {
+        unsupported.push(format!("export.acodec ({v:?})"));
+    }
+    if let Some(w) = x.width {
+        unsupported.push(format!("export.width ({w})"));
+    }
+    if let Some(h) = x.height {
+        unsupported.push(format!("export.height ({h})"));
+    }
+    if x.fps_num.is_some() || x.fps_den.is_some() {
+        unsupported.push(format!("export.fps ({:?}/{:?})", x.fps_num, x.fps_den));
+    }
+    if let Some(r) = x.audio_sample_rate {
+        unsupported.push(format!("export.audio_sample_rate ({r})"));
+    }
+    if let Some(c) = x.audio_channels {
+        unsupported.push(format!("export.audio_channels ({c})"));
+    }
+    if x.preset.trim().is_empty() {
+        unsupported.push("export.preset (empty)".to_string());
+    }
+    if !x.destination.as_os_str().is_empty() {
+        let ext = x
+            .destination
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if let Some(want) = frameforge_core_types::Container::from_extension(ext) {
+            if want != x.container {
+                unsupported.push(format!(
+                    "export.container ({:?}) conflicts with destination extension ({ext:?})",
+                    x.container
+                ));
+            }
+        }
+    }
+    for track in &edl.tracks {
+        if !track.enabled {
+            continue;
+        }
+        if track.muted {
+            unsupported.push(format!("track '{}' muted", track.name));
+        }
+        if track.solo {
+            unsupported.push(format!("track '{}' solo", track.name));
+        }
+        for item in track_items(track, &edl.clips).iter() {
+            if !item.enabled {
+                continue;
+            }
+            if !item.volume.is_finite() || item.volume != 1.0 {
+                unsupported.push(format!("item {} volume ({})", item.id.0, item.volume));
+            }
+            if !item.opacity.is_finite() || item.opacity != 1.0 {
+                unsupported.push(format!("item {} opacity ({})", item.id.0, item.opacity));
+            }
+            if item.transition_in.is_some() {
+                unsupported.push(format!("item {} transition_in", item.id.0));
+            }
+            if item.transition_out.is_some() {
+                unsupported.push(format!("item {} transition_out", item.id.0));
+            }
+        }
+    }
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(FrameForgeError::InvalidEdl(format!(
+            "EDL requests settings the exporter does not apply (they would be \
+             silently ignored): {}; remove them or export without them",
+            unsupported.join(", ")
+        )))
+    }
+}
+
 /// Plan an export from an EDL with keyframe snapping for lossless mode.
 pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     if edl.tracks.is_empty() {
         return Err(FrameForgeError::InvalidEdl("EDL has no tracks".into()));
     }
+    reject_unapplied_settings(edl)?;
 
     let mut all_segments = Vec::new();
     let mut track_plans = Vec::new();
@@ -469,29 +572,91 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
         });
     }
 
-    // Probe every clip once and collect its video-stream params.
-    let mut probed: Vec<(PathBuf, StreamParams)> = Vec::with_capacity(unique.len());
+    // Probe every clip once and collect ALL mapped-stream params (video,
+    // audio, subtitle — the kinds the executors map from the first clip).
+    // Comparing only the first video stream (the previous behavior) missed
+    // audio parameter drift and stream-count/layout differences, which
+    // stream-copy/smart-render cannot handle: a later clip with more or
+    // differently ordered streams produced missing segments or index
+    // panics instead of a clean re-encode decision.
+    use frameforge_media_probe::StreamKind;
+    let mapped = |result: &frameforge_media_probe::ProbeResult| -> Vec<StreamParams> {
+        result
+            .streams
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    StreamKind::Video | StreamKind::Audio | StreamKind::Subtitle
+                )
+            })
+            .map(StreamParams::from_stream_info)
+            .collect()
+    };
+    let mapped_kinds = |result: &frameforge_media_probe::ProbeResult| -> Vec<StreamKind> {
+        result
+            .streams
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    StreamKind::Video | StreamKind::Audio | StreamKind::Subtitle
+                )
+            })
+            .map(|s| s.kind.clone())
+            .collect()
+    };
+
+    let mut probed: Vec<(PathBuf, Vec<StreamKind>, Vec<StreamParams>)> =
+        Vec::with_capacity(unique.len());
     for path in &unique {
         let result = probe(path)
             .map_err(|e| FrameForgeError::Probe(format!("{}: {}", path.display(), e)))?;
-        let video = result
+        if !result
             .streams
             .iter()
-            .find(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video))
-            .ok_or_else(|| {
-                FrameForgeError::Compatibility(format!("no video stream in {}", path.display()))
-            })?;
-        probed.push((path.clone(), StreamParams::from_stream_info(video)));
+            .any(|s| matches!(s.kind, StreamKind::Video))
+        {
+            return Err(FrameForgeError::Compatibility(format!(
+                "no video stream in {}",
+                path.display()
+            )));
+        }
+        let kinds = mapped_kinds(&result);
+        let params = mapped(&result);
+        probed.push((path.clone(), kinds, params));
     }
 
-    // Use the first clip as the reference.
-    let ref_params = &probed[0].1;
+    // Use the first clip as the reference for stream layout + parameters.
+    let (_, ref_kinds, ref_params) = &probed[0];
 
     let mut reasons = Vec::new();
-    for (path, params) in &probed[1..] {
-        let item_reasons = ref_params.compatible_with(params);
-        if !item_reasons.is_empty() {
-            reasons.push(format!("{}: {}", path.display(), item_reasons.join(", ")));
+    for (path, kinds, params) in &probed[1..] {
+        if kinds.len() != ref_kinds.len() {
+            reasons.push(format!(
+                "{}: mapped stream count mismatch: {} vs {} in first clip",
+                path.display(),
+                kinds.len(),
+                ref_kinds.len()
+            ));
+            continue;
+        }
+        for (i, (ref_kind, kind)) in ref_kinds.iter().zip(kinds.iter()).enumerate() {
+            if ref_kind != kind {
+                reasons.push(format!(
+                    "{}: stream {i} kind mismatch: {kind:?} vs {ref_kind:?} in first clip",
+                    path.display()
+                ));
+                continue;
+            }
+            let item_reasons = ref_params[i].compatible_with(&params[i]);
+            if !item_reasons.is_empty() {
+                reasons.push(format!(
+                    "{}: stream {i} ({kind:?}): {}",
+                    path.display(),
+                    item_reasons.join(", ")
+                ));
+            }
         }
     }
 
@@ -793,5 +958,154 @@ mod tests {
 
         assert_eq!(track.items[0].timeline_start.to_seconds(), 2.0);
         assert_eq!(track.items[1].timeline_start.to_seconds(), 7.0);
+    }
+
+    fn base_edl() -> Edl {
+        let mut track = Track::new(TrackKind::Video, 0, "V1".into());
+        track.items = vec![TimelineItem {
+            id: ItemId::new(),
+            source_id: SourceId(1),
+            name: "Clip 1".into(),
+            path: "a.mp4".into(),
+            source_range: TimeRange::new(Timestamp::new(0, tb()), Timestamp::new(5000, tb())),
+            timeline_start: Timestamp::new(0, tb()),
+            track_index: 0,
+            transition_in: None,
+            transition_out: None,
+            volume: 1.0,
+            opacity: 1.0,
+            enabled: true,
+            locked: false,
+        }];
+        Edl {
+            version: 1,
+            clips: vec![],
+            tracks: vec![track],
+            export: ExportSettings {
+                mode: ExportMode::StreamCopy,
+                preset: "fast".into(),
+                container: Container::Mp4,
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: None,
+                fps_num: None,
+                fps_den: None,
+                audio_sample_rate: None,
+                audio_channels: None,
+                destination: std::path::PathBuf::from("out.mp4"),
+            },
+        }
+    }
+
+    #[test]
+    fn reject_unapplied_accepts_plain_edl() {
+        assert!(reject_unapplied_settings(&base_edl()).is_ok());
+    }
+
+    #[test]
+    fn reject_unapplied_rejects_dead_export_settings() {
+        let mut edl = base_edl();
+        edl.export.vcodec = Some("libx265".into());
+        let err = reject_unapplied_settings(&edl).expect_err("vcodec must be rejected");
+        assert!(
+            err.to_string().contains("vcodec"),
+            "unexpected error: {err}"
+        );
+
+        let mut edl = base_edl();
+        edl.export.width = Some(1280);
+        let err = reject_unapplied_settings(&edl).expect_err("width must be rejected");
+        assert!(err.to_string().contains("width"), "unexpected error: {err}");
+
+        let mut edl = base_edl();
+        edl.export.audio_sample_rate = Some(48000);
+        let err = reject_unapplied_settings(&edl).expect_err("audio_sample_rate must be rejected");
+        assert!(
+            err.to_string().contains("audio_sample_rate"),
+            "unexpected error: {err}"
+        );
+
+        let mut edl = base_edl();
+        edl.export.container = Container::Mkv;
+        let err = reject_unapplied_settings(&edl).expect_err("container conflict must be rejected");
+        assert!(
+            err.to_string().contains("container"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn reject_unapplied_rejects_item_and_track_settings() {
+        let mut edl = base_edl();
+        edl.tracks[0].items[0].volume = 0.5;
+        let err = reject_unapplied_settings(&edl).expect_err("volume must be rejected");
+        assert!(
+            err.to_string().contains("volume"),
+            "unexpected error: {err}"
+        );
+
+        let mut edl = base_edl();
+        edl.tracks[0].items[0].opacity = 0.5;
+        assert!(reject_unapplied_settings(&edl).is_err());
+
+        let mut edl = base_edl();
+        edl.tracks[0].items[0].transition_in =
+            Some(frameforge_core_types::Transition::CrossDissolve { duration: 0.5 });
+        assert!(reject_unapplied_settings(&edl).is_err());
+
+        let mut edl = base_edl();
+        edl.tracks[0].muted = true;
+        let err = reject_unapplied_settings(&edl).expect_err("muted must be rejected");
+        assert!(err.to_string().contains("muted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn compatible_with_strict_extradata_rule() {
+        let a = StreamParams::from_stream_info(&frameforge_media_probe::StreamInfo {
+            index: 0,
+            kind: frameforge_media_probe::StreamKind::Video,
+            codec: "h264".into(),
+            codec_type: "video".into(),
+            profile: Some("high".into()),
+            extradata: Some(vec![1, 2, 3]),
+            width: Some(320),
+            height: Some(240),
+            fps_num: Some(30),
+            fps_den: Some(1),
+            timebase_num: 1,
+            timebase_den: 15360,
+            pix_fmt: Some("yuv420p".into()),
+            sample_rate: None,
+            channels: None,
+            start_time: None,
+        });
+        // Identical incl. extradata -> compatible.
+        assert!(a.compatible_with(&a.clone()).is_empty());
+        // One-sided extradata (MP4 vs TS shape) -> incompatible.
+        let mut b = a.clone();
+        b.extradata = None;
+        let reasons = a.compatible_with(&b);
+        assert!(
+            reasons.iter().any(|r| r.contains("extradata")),
+            "expected extradata reason, got {reasons:?}"
+        );
+        // Differing extradata -> incompatible.
+        let mut c = a.clone();
+        c.extradata = Some(vec![9, 9, 9]);
+        assert!(a
+            .compatible_with(&c)
+            .iter()
+            .any(|r| r.contains("extradata")));
+    }
+
+    #[test]
+    fn reject_unapplied_ignores_disabled_tracks_and_items() {
+        let mut edl = base_edl();
+        edl.tracks[0].items[0].volume = 0.5;
+        edl.tracks[0].items[0].enabled = false;
+        edl.tracks[0].muted = true;
+        edl.tracks[0].enabled = false;
+        assert!(reject_unapplied_settings(&edl).is_ok());
     }
 }
