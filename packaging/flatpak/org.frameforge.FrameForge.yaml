@@ -20,6 +20,16 @@ finish-args:
   - --device=dri
   - --filesystem=home
 modules:
+  # unifdef: WebKitGTK's cmake requires it and the GNOME SDK does not ship it.
+  - name: unifdef
+    buildsystem: simple
+    build-commands:
+      - make
+      - make install DESTDIR=/app PREFIX=/usr
+    sources:
+      - type: archive
+        url: https://deb.debian.org/debian/pool/main/u/unifdef/unifdef_2.12.orig.tar.gz
+        sha256: fba564a24db7b97ebe9329713ac970627b902e5e9e8b14e19e024eb6e278d10b
   # WebKitGTK 4.1 (GTK3) — required by Tauri 2/wry as locked in Cargo.lock;
   # GNOME 47 ships only webkitgtk-6.0 (GTK4).
   - name: webkitgtk
