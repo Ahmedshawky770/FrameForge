@@ -1,0 +1,57 @@
+# cargo-deny configuration: advisories, licenses, bans, and sources for the
+# whole workspace. Run in CI (`cargo deny check`) and locally with the same
+# file so supply-chain findings are reproducible, not job-specific.
+
+[advisories]
+# Vulnerability advisories always fail (cargo-deny >= 0.22 removed the
+# severity-threshold knob). Unmaintained/unsound advisories fail for direct
+# workspace dependencies ("workspace" scope); yanked versions warn.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
+
+[licenses]
+# `unused-allowed-license` is required by cargo-deny when an entry is kept
+# for future dependencies; every entry below is either in use or a deliberate
+# pre-approval for the platform crates this project needs (libmpv/FFmpeg
+# bindings, Tauri/WebKitGTK stack).
+unused-allowed-license = "allow"
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib",
+    # The project's own license and copyleft dependencies pulled in by the
+    # FFmpeg/x264 ecosystem. GPL code must stay clearly opted-in, not
+    # accidental: adding a GPL dependency requires adding it here on purpose.
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    # ffmpeg-next/libmpv binding crates declare these (libmpv uses the
+    # deprecated "LGPL-2.1" id, which cargo-deny maps to LGPL-2.1-only).
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-2.1",
+    "WTFPL",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

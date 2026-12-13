@@ -1,0 +1,212 @@
+name: Release
+
+# Tag-driven release: push a tag like v0.2.0 (matching the workspace version
+# in Cargo.toml [workspace.package] and the debian/changelog version) and this
+# workflow builds the assets, generates SHA256SUMS, records a signed GitHub
+# build-provenance attestation for them, and creates the GitHub Release.
+#
+# Channels:
+#   - AppImage (primary, arch-independent of distro libs for mpv/FFmpeg;
+#     GTK/WebKitGTK remain host-provided — see packaging/README.md)
+#   - .deb for Ubuntu 22.04 and 24.04 (separate artifacts per release)
+#   - frameforge-cli static-ish binary (dynamically linked like the app)
+#
+# Signing: SHA256SUMS + actions/attest-build-provenance (Sigstore-backed,
+# verifiable with `gh attestation verify`). The .deb itself is built unsigned
+# (-us -uc); GPG-signing the .deb additionally requires a maintainer key
+# secret and is intentionally not faked here.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Primary build host (Ubuntu 22.04): AppImage + .deb (22.04) + CLI binary.
+  build-primary:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Verify tag matches workspace and debian versions
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          ROOT_VER=$(sed -n '/\[workspace.package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | cut -d'"' -f2)
+          DEB_VER=$(head -n1 debian/changelog | sed -n 's/.*(\([^)]*\)).*/\1/p' | sed 's/-.*//')
+          echo "tag=$TAG workspace=$ROOT_VER debian=$DEB_VER"
+          test -n "$ROOT_VER" && test "$TAG" = "$ROOT_VER" && test "$TAG" = "$DEB_VER" || {
+            echo "::error::tag v$TAG does not match Cargo.toml ($ROOT_VER) / debian/changelog ($DEB_VER)"; exit 1; }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable branch 2026-12-10
+        with:
+          toolchain: "1.99.1"
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libmpv-dev libavcodec-dev libavformat-dev libswscale-dev \
+            libswresample-dev libavfilter-dev libavutil-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev pkg-config \
+            clang libclang-dev nasm patchelf \
+            dpkg-dev debhelper fakeroot
+          # Pinned appimagetool 1.9.1, SHA-256 verified before execution
+          # (same pin as the CI appimage job).
+          wget -q "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" -O appimagetool
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum -c -
+          chmod +x appimagetool
+          echo "${PWD}" >> $GITHUB_PATH
+
+      - name: Build AppImage (primary channel)
+        env:
+          ARCH: x86_64
+          APPIMAGETOOL_ARGS: --appimage-extract-and-run
+        run: ./packaging/appimage/build-appimage.sh
+
+      - name: Build .deb (Ubuntu 22.04)
+        run: |
+          chmod +x debian/rules
+          dpkg-buildpackage -b -us -uc -d
+
+      - name: Build CLI binary
+        run: cargo build --release --locked --bin frameforge-cli
+
+      - name: Stage release assets
+        run: |
+          mkdir -p release-assets
+          mv -v FrameForge-*.AppImage release-assets/
+          mv -v ../*.deb release-assets/
+          cp -v target/release/frameforge-cli release-assets/frameforge-cli-x86_64
+          ls -lh release-assets/
+
+      - name: Upload assets for publication
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: release-primary
+          path: release-assets/
+          retention-days: 7
+
+  # .deb built against Ubuntu 24.04 libraries (FFmpeg 6 sonames).
+  build-deb-2404:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable branch 2026-12-10
+        with:
+          toolchain: "1.99.1"
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev debhelper build-essential fakeroot \
+            libmpv-dev libavcodec-dev libavformat-dev libswscale-dev \
+            libswresample-dev libavfilter-dev libavutil-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev pkg-config \
+            clang libclang-dev nasm
+
+      - name: Build .deb (Ubuntu 24.04)
+        run: |
+          chmod +x debian/rules
+          dpkg-buildpackage -b -us -uc -d
+
+      - name: Stage release assets
+        run: |
+          mkdir -p release-assets
+          mv -v ../*.deb release-assets/
+          ls -lh release-assets/
+
+      - name: Upload assets for publication
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: release-deb-2404
+          path: release-assets/
+          retention-days: 7
+
+  # Assemble final assets, checksum + attest, and publish the GitHub Release.
+  publish:
+    needs: [build-primary, build-deb-2404]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write       # create the GitHub Release
+      id-token: write       # Sigstore attestation signing
+      attestations: write   # store the provenance attestation
+    steps:
+      - name: Download primary assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-primary
+          path: release-assets
+
+      - name: Download Ubuntu 24.04 .deb
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-deb-2404
+          path: release-assets/ubuntu2404
+
+      - name: Finalize asset names and checksums
+        run: |
+          # Both .debs share the dpkg filename pattern; disambiguate by the
+          # Ubuntu release they were built for so users pick the right one.
+          for f in release-assets/*.deb; do
+            mv -v "$f" "${f%.deb}-ubuntu22.04.deb"
+          done
+          for f in release-assets/ubuntu2404/*.deb; do
+            mv -v "$f" "release-assets/$(basename "${f%.deb}")-ubuntu24.04.deb"
+          done
+          rmdir release-assets/ubuntu2404
+          ls -lh release-assets/
+          (cd release-assets && sha256sum FrameForge-*.AppImage frameforge_*.deb frameforge-cli-x86_64 > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      # Optional GPG detached signatures for the .deb packages. Enable by
+      # configuring the DEB_GPG_PRIVATE_KEY secret (ASCII-armored private
+      # key); without it this step is a no-op and the release relies on
+      # SHA256SUMS + the attestation below.
+      - name: Sign .deb packages (optional)
+        env:
+          DEB_GPG_PRIVATE_KEY: ${{ secrets.DEB_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$DEB_GPG_PRIVATE_KEY" ]; then
+            echo "DEB_GPG_PRIVATE_KEY not configured; skipping .deb signing (checksums + attestation still apply)."
+            exit 0
+          fi
+          echo "$DEB_GPG_PRIVATE_KEY" | gpg --batch --import
+          for deb in release-assets/*.deb; do
+            gpg --batch --yes --armor --detach-sign --output "${deb}.asc" "$deb"
+          done
+          (cd release-assets && sha256sum *.deb.asc >> SHA256SUMS)
+          ls -lh release-assets/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARGS=(--title "FrameForge ${GITHUB_REF_NAME}" --generate-notes)
+          case "$GITHUB_REF_NAME" in
+            *-*) ARGS+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" release-assets/* "${ARGS[@]}"

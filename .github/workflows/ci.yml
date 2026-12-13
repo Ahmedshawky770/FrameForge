@@ -36,7 +36,8 @@ jobs:
           sudo apt-get install -y -qq \
             pkg-config build-essential libssl-dev \
             libavcodec-dev libavformat-dev libavutil-dev \
-            libswscale-dev libswresample-dev libavfilter-dev
+            libswscale-dev libswresample-dev libavfilter-dev \
+            ffmpeg
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -44,8 +45,38 @@ jobs:
       - name: Run clippy (crates without libmpv/WebKit dependencies)
         run: cargo clippy -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-cli -p frameforge-bench -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine -- -D warnings
 
-      - name: Run unit tests (crates without libmpv/WebKit dependencies)
-        run: cargo test -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --lib
+      # Unit AND integration tests: the export-engine integration suites
+      # (smart render, re-encode, A/V sync export, phases) and the
+      # scrub-engine golden-frame tests live in crates/*/tests/ and were
+      # previously excluded by `--lib`, so the export pipeline had no
+      # end-to-end coverage in CI at all.
+      - name: Run unit and integration tests (crates without libmpv/WebKit dependencies)
+        run: cargo test -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine
+
+  # Supply-chain audit: RustSec advisories (cargo audit) and the
+  # license/ban/source policy in deny.toml (cargo deny). Operates purely on
+  # Cargo.lock, so no system libraries are needed.
+  supply-chain:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable branch 2026-12-10
+        with:
+          toolchain: "1.99.1"
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Check dependencies (cargo deny)
+        run: cargo deny --locked check
+
+      - name: Audit dependencies (cargo audit)
+        run: cargo audit
 
   # Code coverage: measure test coverage of the crates that build without
   # libmpv/WebKit and upload the report. FFmpeg headers are required by the
@@ -74,8 +105,10 @@ jobs:
         run: |
           cargo install cargo-tarpaulin --version 0.27.0 --locked
 
+      # fail-under: measured 73.11% locally (2026-12-13); 65 leaves drift
+      # room while still failing the job if coverage actually collapses.
       - name: Generate coverage report
-        run: cargo tarpaulin --locked -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --out xml
+        run: cargo tarpaulin --locked -p frameforge-core-types -p frameforge-edit-engine -p frameforge-hw-diagnostics -p frameforge-media-probe -p frameforge-scrub-engine -p frameforge-export-engine --out xml --fail-under 65
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
@@ -117,16 +150,32 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev \
             libssl-dev pkg-config build-essential \
             clang libclang-dev nasm \
-            xvfb ffmpeg
+            xvfb ffmpeg dbus
 
-      - name: Build frontend
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Lint and test frontend
         working-directory: apps/tauri-app
         run: |
           npm ci
-          npm run build
+          npm run lint
+          npm test
+
+      - name: Build frontend
+        working-directory: apps/tauri-app
+        run: npm run build
 
       - name: Build release
         run: cargo build --release --locked --bin frameforge-tauri-app --bin frameforge-cli
+
+      # The GUI-adjacent crates are compiled above but were previously
+      # never tested in CI. Run their unit tests here, where libmpv and
+      # WebKitGTK are installed.
+      - name: Run Tauri/mpv/plugin tests
+        run: cargo test -p frameforge-tauri-app --lib -p frameforge-mpv-adapter -p frameforge-tauri-plugin-player
 
       - name: Run smoke test (headless X11)
         run: |
@@ -153,13 +202,42 @@ jobs:
             --output /tmp/smoke-out.mp4 \
             --segments "0,5"
 
-          # Verify output
-          ffprobe -v error -show_format /tmp/smoke-out.mp4
+          # Verify output duration is the requested 5s segment (not just
+          # that ffprobe can parse the file).
+          DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/smoke-out.mp4)
+          echo "smoke-out.mp4 duration: $DURATION"
+          python3 -c "import sys; d=float('$DURATION'); sys.exit(0 if 4.5 <= d <= 5.5 else 1)"
 
-  # .deb package build (Ubuntu 22.04)
+          # Launch the actual Tauri app under Xvfb and require it to stay
+          # alive: `timeout` exits 124 only when it had to kill the app,
+          # i.e. the app did not crash/exit on its own during startup
+          # (window creation, WebView init, mpv setup). dbus-run-session
+          // provides the session bus Tauri/GTK expect; the software GL
+          // flags keep WebKitGTK happy on render-less CI runners.
+          echo "Launching frameforge-tauri-app under Xvfb (expect: killed by timeout)..."
+          set +e
+          dbus-run-session -- timeout 25 env \
+            WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            ./target/release/frameforge-tauri-app > /tmp/app-smoke.log 2>&1
+          APP_EXIT=$?
+          set -e
+          echo "app exit code: $APP_EXIT (124 = stayed up, killed by timeout)"
+          cat /tmp/app-smoke.log
+          test "$APP_EXIT" -eq 124
+
+  # .deb package builds: one per supported Ubuntu release. Each runner
+  # links against its own FFmpeg sonames (22.04 = libavcodec58, 24.04 =
+  # libavcodec60); debian/control's Depends alternation lets each .deb
+  # install on either release, and the per-release artifacts are named
+  # accordingly (frameforge_<ver>_amd64.deb built on <os>).
   deb-package:
     needs: build-and-smoke
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
@@ -172,7 +250,7 @@ jobs:
       # explicitly instead of relying on the runner image (Ubuntu 22.04's
       # apt nodejs is v12, far too old for vite).
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "20"
 
@@ -193,6 +271,7 @@ jobs:
         run: |
           test -f debian/control
           test -f debian/changelog
+          test -f debian/copyright
           test -f debian/rules
           test -f debian/frameforge.desktop
           chmod +x debian/rules
@@ -211,12 +290,15 @@ jobs:
       # dpkg-buildpackage writes the .deb into the parent directory of the
       # source tree; move it into the workspace so the upload step finds it.
       - name: Collect .deb into workspace
-        run: mv -v ../*.deb .
+        run: |
+          mv -v ../*.deb .
+          # The package must ship the CLI, man pages, and hicolor icons.
+          dpkg-deb -c ./*.deb | grep -E "usr/bin/frameforge-cli|usr/share/man/man1/frameforge|usr/share/icons/hicolor/.*/apps/frameforge.png"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
         with:
-          name: frameforge-deb
+          name: frameforge-deb-${{ matrix.os }}
           path: |
             *.deb
           retention-days: 7
@@ -233,7 +315,7 @@ jobs:
         with:
           toolchain: "1.99.1"
 
-      - name: Install AppImageKit and build dependencies
+      - name: Install appimagetool and build dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -241,7 +323,12 @@ jobs:
             libswresample-dev libavfilter-dev libavutil-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev pkg-config \
             clang libclang-dev nasm patchelf
-          wget -q "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage" -O appimagetool
+          # Pinned appimagetool 1.9.1 (AppImage/appimagetool; the old
+          # AppImageKit "continuous" asset is marked obsolete upstream)
+          # with SHA-256 verified before execution — never run an
+          # unverified moving-target binary in CI.
+          wget -q "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" -O appimagetool
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           echo "${PWD}" >> $GITHUB_PATH
 
