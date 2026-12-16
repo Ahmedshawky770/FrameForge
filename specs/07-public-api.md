@@ -330,7 +330,9 @@ pub fn atomic_write<F>(destination: &Path, write: F) -> Result<()> where F: FnMu
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
-    pub index: u32,
+    pub index: u32, // positional index in mpv track-list (used for selection)
+    #[serde(default)]
+    pub id: u32, // real mpv track id (diagnostics; 0 for legacy JSON)
     pub kind: String, // "video", "audio", "subtitle"
     pub title: Option<String>,
     pub lang: Option<String>,
@@ -341,18 +343,14 @@ pub struct MpvPlayer { /* libmpv handle */ }
 impl MpvPlayer {
     pub fn new() -> Result<Self>;
     pub fn load(&mut self, path: &Path) -> Result<()>;
-    pub fn play_pause(&mut self);
-    pub fn seek(&mut self, t: Timestamp);
-    pub fn seek_relative(&mut self, seconds: f64);
-    pub fn seek_absolute(&mut self, seconds: f64);
-    pub fn set_speed(&mut self, f: f64);
-    pub fn set_volume(&mut self, f: f64); // 0.0-1.0
-    pub fn set_muted(&mut self, muted: bool);
-    pub fn step_frame(&mut self);
-    pub fn toggle_fullscreen(&mut self);
-    pub fn set_fullscreen(&mut self, fullscreen: bool);
-    pub fn set_geometry(&mut self, x: i32, y: i32, width: i32, height: i32);
-    pub fn center_video_in_window(&mut self, window_width: i32, window_height: i32);
+    pub fn play_pause(&mut self) -> Result<()>;
+    pub fn seek_absolute(&mut self, seconds: f64) -> Result<()>;
+    pub fn set_speed(&mut self, f: f64) -> Result<()>;
+    pub fn set_volume(&mut self, f: f64) -> Result<()>; // 0.0-1.0
+    pub fn set_muted(&mut self, muted: bool) -> Result<()>;
+    pub fn step_frame(&mut self) -> Result<()>;
+    pub fn toggle_fullscreen(&mut self) -> Result<()>;
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
     pub fn load_subtitle(&mut self, path: &Path) -> Result<()>;
     pub fn get_tracks(&self) -> Result<Vec<TrackInfo>>;
     pub fn select_track(&mut self, index: u32, selected: bool) -> Result<()>;
@@ -362,10 +360,8 @@ impl MpvPlayer {
     pub fn set_subtitle_delay(&mut self, seconds: f64) -> Result<()>;
     pub fn set_audio_delay(&mut self, seconds: f64) -> Result<()>; // + = audio later
     pub fn get_audio_delay(&self) -> Option<f64>;
-    pub fn set_wid(&mut self, wid: u64); // X11 embedding
-    pub fn set_wayland_mode(&mut self); // Wayland native window
-    pub fn get_mpv_window_id(&self) -> Option<u64>;
-    pub fn set_window_geometry(&mut self, x: i32, y: i32, width: u32, height: u32);
+    pub fn set_wid(&mut self, wid: u64) -> Result<()>; // X11 embedding
+    pub fn set_wayland_mode(&mut self) -> Result<()>; // Wayland native window
     pub fn time_position(&self) -> Option<f64>;
     pub fn duration(&self) -> Option<f64>;
     pub fn paused(&self) -> bool;
@@ -374,11 +370,10 @@ impl MpvPlayer {
     pub fn command(&mut self, name: &str, args: &[&str]) -> Result<()>;
     pub fn set_property<T: libmpv::SetData>(&mut self, name: &str, value: T) -> Result<()>;
     pub fn get_property<T: libmpv::GetData>(&self, name: &str) -> Result<T>;
-    pub fn set_hwdec(&mut self, mode: &str);
+    pub fn set_hwdec(&mut self, mode: &str) -> Result<()>;
     pub fn get_hwdec(&self) -> Option<String>;
-    pub fn set_vo(&mut self, vo: &str);
+    pub fn set_vo(&mut self, vo: &str) -> Result<()>;
     pub fn get_vo(&self) -> Option<String>;
-    pub fn is_running(&self) -> bool;
     pub fn last_error(&self) -> String;
 }
 ```
@@ -411,26 +406,26 @@ pub struct PlayerState {
 pub struct TrackInfo { /* same as mpv-adapter TrackInfo */ }
 
 pub fn player_load_inner(p: &mut MpvPlayer, src: &str, wid: Option<u64>, is_wayland: bool) -> Result<()>;
-pub fn player_play_pause_inner(p: &mut MpvPlayer);
-pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64);
-pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64);
-pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64);
-pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool);
-pub fn player_step_frame_inner(p: &mut MpvPlayer);
-pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer);
+pub fn player_play_pause_inner(p: &mut MpvPlayer) -> Result<()>;
+pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
+pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) -> Result<()>;
+pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) -> Result<()>;
+pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) -> Result<()>;
+pub fn player_step_frame_inner(p: &mut MpvPlayer) -> Result<()>;
+pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) -> Result<()>;
 pub fn player_get_tracks_inner(p: &MpvPlayer) -> Result<Vec<TrackInfo>>;
 pub fn player_select_track_inner(p: &mut MpvPlayer, index: u32, selected: bool) -> Result<()>;
 pub fn player_select_subtitle_track_inner(p: &mut MpvPlayer, index: u32) -> Result<()>;
 pub fn player_disable_subtitles_inner(p: &mut MpvPlayer) -> Result<()>;
 pub fn player_set_subtitle_visibility_inner(p: &mut MpvPlayer, visible: bool) -> Result<()>;
 pub fn player_set_subtitle_delay_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
-pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64);
+pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
 pub fn player_get_audio_delay_inner(p: &MpvPlayer) -> Option<f64>;
 pub fn player_load_subtitle_inner(p: &mut MpvPlayer, path: &str) -> Result<()>;
 pub fn player_last_error(p: &MpvPlayer) -> String;
-pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str);
+pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) -> Result<()>;
 pub fn player_get_hwdec(p: &MpvPlayer) -> Option<String>;
-pub fn player_set_vo(p: &mut MpvPlayer, vo: &str);
+pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) -> Result<()>;
 pub fn player_get_vo(p: &MpvPlayer) -> Option<String>;
 pub fn player_get_volume(p: &MpvPlayer) -> Option<f64>;
 pub fn player_get_speed(p: &MpvPlayer) -> Option<f64>;

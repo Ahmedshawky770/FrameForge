@@ -23,30 +23,53 @@ pub async fn player_load(
         .lock()
         .map_err(|e| e.to_string())?
         .is_wayland();
-    {
-        let mut p = handle.lock().map_err(|e| e.to_string())?;
-        // Prefer the dedicated child window so mpv video stays inside #video-surface.
-        let wid = child_xid.or(xid);
-        frameforge_tauri_plugin_player::player_load_inner(&mut p, &src, wid, is_wayland)
-            .map_err(|e| e.to_string())?;
-        p.set_fullscreen(false);
-    }
+    let wid = child_xid.or(xid);
 
-    // Small delay to let mpv start loading
+    let handle_arc = handle.inner().clone();
+    let src_owned = src.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut p = handle_arc.lock().map_err(|e| e.to_string())?;
+        frameforge_tauri_plugin_player::player_load_inner(&mut p, &src_owned, wid, is_wayland)
+            .map_err(|e| e.to_string())?;
+        let _ = p.set_fullscreen(false);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("player_load task failed: {e}"))??;
+
     sleep(Duration::from_millis(500)).await;
 
     let p = handle.lock().map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
+/// Set fullscreen on the app WINDOW (the same layer
+/// `player_toggle_fullscreen` enters fullscreen on).
+///
+/// This previously set only mpv's own `fullscreen` property. Entering
+/// fullscreen goes through the window toggle, so exiting via Esc / the
+/// overlay exit button / Merge / post-load reset only cleared the CSS
+/// class and mpv's property — the Tauri window itself stayed in
+/// borderless fullscreen (an F11-like state with normal UI inside it).
+/// Every JS caller invokes this with an explicit target (`false`), i.e.
+/// set-semantics, so drive the window idempotently here.
 #[command]
 pub async fn player_set_fullscreen(
+    window: State<'_, WebviewWindow>,
     handle: State<'_, Arc<Mutex<MpvPlayer>>>,
     fullscreen: bool,
-) -> Result<PlayerState, String> {
-    let mut p = handle.lock().map_err(|e| e.to_string())?;
-    p.set_fullscreen(fullscreen);
-    Ok(PlayerState::from_mpv(&p))
+) -> Result<bool, String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| e.to_string())?;
+    // Mirror to mpv's own fullscreen property (relevant when mpv renders
+    // in its own Wayland window): best-effort, so an mpv hiccup never
+    // masks the window result or fails an exit that already happened.
+    if let Ok(mut p) = handle.lock() {
+        let _ = p.set_fullscreen(fullscreen);
+    }
+    Ok(fullscreen)
 }
 
 #[command]
@@ -54,7 +77,7 @@ pub async fn player_play_pause(
     handle: State<'_, Arc<Mutex<MpvPlayer>>>,
 ) -> Result<PlayerState, String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_play_pause_inner(&mut p);
+    frameforge_tauri_plugin_player::player_play_pause_inner(&mut p).map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
@@ -64,7 +87,8 @@ pub async fn player_seek(
     seconds: f64,
 ) -> Result<PlayerState, String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_seek_inner(&mut p, seconds);
+    frameforge_tauri_plugin_player::player_seek_inner(&mut p, seconds)
+        .map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
@@ -74,7 +98,8 @@ pub async fn player_set_speed(
     rate: f64,
 ) -> Result<PlayerState, String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_speed_inner(&mut p, rate);
+    frameforge_tauri_plugin_player::player_set_speed_inner(&mut p, rate)
+        .map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
@@ -84,7 +109,8 @@ pub async fn player_set_volume(
     volume: f64,
 ) -> Result<PlayerState, String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_volume_inner(&mut p, volume);
+    frameforge_tauri_plugin_player::player_set_volume_inner(&mut p, volume)
+        .map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
@@ -94,7 +120,8 @@ pub async fn player_set_muted(
     muted: bool,
 ) -> Result<PlayerState, String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_muted_inner(&mut p, muted);
+    frameforge_tauri_plugin_player::player_set_muted_inner(&mut p, muted)
+        .map_err(|e| e.to_string())?;
     Ok(PlayerState::from_mpv(&p))
 }
 
@@ -136,7 +163,7 @@ pub async fn player_set_hwdec(
     mode: String,
 ) -> Result<(), String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_hwdec(&mut p, &mode);
+    frameforge_tauri_plugin_player::player_set_hwdec(&mut p, &mode).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -154,7 +181,7 @@ pub async fn player_set_vo(
     vo: String,
 ) -> Result<(), String> {
     let mut p = handle.lock().map_err(|e| e.to_string())?;
-    frameforge_tauri_plugin_player::player_set_vo(&mut p, &vo);
+    frameforge_tauri_plugin_player::player_set_vo(&mut p, &vo).map_err(|e| e.to_string())?;
     Ok(())
 }
 

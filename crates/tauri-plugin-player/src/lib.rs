@@ -60,9 +60,9 @@ pub fn player_load_inner(
     is_wayland: bool,
 ) -> std::result::Result<(), FrameForgeError> {
     if is_wayland {
-        p.set_wayland_mode();
+        p.set_wayland_mode()?;
     } else if let Some(w) = wid {
-        p.set_wid(w);
+        p.set_wid(w)?;
         // Force mpv to render into the provided child window (not the whole WebView).
         // These must be set AFTER set_wid() because set_wid() resets force-window to "no".
         let _ = p.set_property("force-window", "yes");
@@ -81,46 +81,46 @@ pub fn player_load_inner(
 }
 
 /// Toggle play/pause.
-pub fn player_play_pause_inner(p: &mut MpvPlayer) {
-    p.play_pause();
+pub fn player_play_pause_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.play_pause()
 }
 
 /// Seek to a position (seconds).
-pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) {
-    p.seek_absolute(seconds);
+pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) -> Result<(), FrameForgeError> {
+    p.seek_absolute(seconds)
 }
 
 /// Set playback speed. Non-finite rates are ignored; finite rates are
 /// clamped to a sane positive range (mpv-adapter re-validates as well).
-pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) {
+pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) -> Result<(), FrameForgeError> {
     if !rate.is_finite() {
-        return;
+        return Ok(());
     }
-    p.set_speed(rate.clamp(0.01, 100.0));
+    p.set_speed(rate.clamp(0.01, 100.0))
 }
 
 /// Set volume (0.0 - 1.0). Non-finite values are ignored; finite values
 /// are clamped to 0.0..=1.0 (mpv-adapter re-validates as well).
-pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) {
+pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) -> Result<(), FrameForgeError> {
     if !volume.is_finite() {
-        return;
+        return Ok(());
     }
-    p.set_volume(volume.clamp(0.0, 1.0));
+    p.set_volume(volume.clamp(0.0, 1.0))
 }
 
 /// Set muted.
-pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) {
-    p.set_muted(muted);
+pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) -> Result<(), FrameForgeError> {
+    p.set_muted(muted)
 }
 
 /// Step forward one frame.
-pub fn player_step_frame_inner(p: &mut MpvPlayer) {
-    p.step_frame();
+pub fn player_step_frame_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.step_frame()
 }
 
 /// Toggle fullscreen.
-pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) {
-    p.toggle_fullscreen();
+pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.toggle_fullscreen()
 }
 
 /// Load an external subtitle file (e.g. .srt, .ass).
@@ -193,8 +193,8 @@ pub fn player_last_error(p: &MpvPlayer) -> String {
 }
 
 /// Set hardware decoding mode
-pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) {
-    p.set_hwdec(mode);
+pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) -> Result<(), FrameForgeError> {
+    p.set_hwdec(mode)
 }
 
 /// Get current hardware decoding mode
@@ -213,8 +213,8 @@ pub fn player_get_speed(p: &MpvPlayer) -> Option<f64> {
 }
 
 /// Set video output driver
-pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) {
-    p.set_vo(vo);
+pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) -> Result<(), FrameForgeError> {
+    p.set_vo(vo)
 }
 
 /// Get current video output driver
