@@ -748,6 +748,7 @@ fn reencode_multiple_files(
             refs: None,
             gop_size: None,
             global_header: true,
+            crf_override: None,
         };
 
         let (opened_encoder, hw) = match open_video_encoder(
@@ -1846,6 +1847,12 @@ pub(crate) struct VideoEncoderParams {
     pub(crate) gop_size: Option<u32>,
     /// Emit container-level global header (avcC) instead of in-band SPS/PPS.
     pub(crate) global_header: bool,
+    /// CRF override (smart-render boundary parts only). libx264 writes the
+    /// PPS `pic_init_qp` from the CRF value, so matching the source's
+    /// `pic_init_qp` requires encoding boundary GOPs at that CRF; otherwise
+    /// copied and re-encoded GOPs in one avc1 stream disagree on the QP the
+    /// CABAC engine initializes with and macroblocks decode as garbage.
+    pub(crate) crf_override: Option<u32>,
 }
 
 /// Open a video encoder for one input stream.
@@ -1896,6 +1903,11 @@ pub(crate) fn open_video_encoder(
 
     let mut opts = video_encoder_options(spec, quality_preset);
     if !spec.hardware {
+        if let Some(crf) = params.crf_override {
+            // Replaces the preset CRF from `video_encoder_options` (an
+            // AVDictionary entry set twice keeps the last value).
+            opts.set("crf", &crf.to_string());
+        }
         if let Some(bf) = params.bframes {
             let bf = bf.to_string();
             opts.set("bf", &bf);

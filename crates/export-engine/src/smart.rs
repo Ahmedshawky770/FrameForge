@@ -900,7 +900,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         is_mp4,
         is_mkv,
         is_ts,
-        allow_avc3,
+        allow_avc3: _allow_avc3,
         render_is_mp4,
     } = config;
     // Probe decoder for pixel format / geometry when the caller did not
@@ -951,10 +951,37 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
     } else {
         None
     };
+    // Source parameter sets. Boundary GOPs are spliced into the same avc1
+    // stream as copied packets under the source's avcC, so the boundary
+    // encoder must replicate the source SPS/PPS in every slice-affecting
+    // field; the probe verification below proves it before any packet is
+    // written. These fields drive that replication.
+    let src_sets = if force_reencode {
+        None
+    } else {
+        unsafe { parameters_extradata(first_video.parameters().as_ptr()) }
+            .and_then(|e| extract_parameter_sets(&e))
+    };
+    let src_pps_fields = match &src_sets {
+        Some((sps, pps)) if sps.len() == 1 && pps.len() == 1 => parse_pps_fields(&pps[0]),
+        _ => None,
+    };
+    let src_poc_type = match &src_sets {
+        Some((sps, _)) if sps.len() == 1 => parse_sps_poc_type(&sps[0]),
+        _ => None,
+    };
     let src_bframes = if force_reencode {
         None
     } else {
-        Some(0) // bframes=0 for boundary re-encode to avoid DTS reordering
+        // libx264 derives SPS pic_order_cnt_type from the B-frame setting:
+        // bframes=0 -> poc_type 2, bframes>0 -> poc_type 0. The previous
+        // unconditional bframes=0 therefore produced poc_type=2 boundary
+        // GOPs under a poc_type=0 source avcC: the decoder read every
+        // following copied slice header with the wrong field widths
+        // ("illegal reordering_of_pic_nums_idc", "reference overflow",
+        // frozen picture). Match the source instead; poc_type 1 cannot be
+        // replicated by libx264 and fails probe verification below.
+        Some(if src_poc_type == Some(0) { 3 } else { 0 })
     };
     // Extract the source's GOP size (keyframe interval) for the encoder.
     let src_gop = if force_reencode {
@@ -1027,11 +1054,30 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
                 "weightp={}:weightb={}:cabac={}:open-gop=0:ref={}",
                 wp, wb, cabac_flag, src_refs
             );
-            if matches!(
-                src_profile.as_deref(),
-                Some("high") | Some("high10") | Some("high422") | Some("high444")
-            ) {
-                params = format!("{}:8x8dct=1", params);
+            // Replicate the source PPS fields below; each was verified
+            // empirically against libx264's SPS/PPS writing:
+            // - chroma_qp_index_offset: libx264 writes `-2 + value`.
+            // - 8x8dct: mirrors the source PPS transform_8x8_mode_flag
+            //   (falling back to the profile heuristic when unparseable).
+            // - bframes: also expressed here so the x264-params string
+            //   (applied last by the wrapper) agrees with the `bf` option.
+            if let Some(f) = &src_pps_fields {
+                params = format!(
+                    "{}:chroma-qp-offset={}",
+                    params,
+                    f.chroma_qp_index_offset + 2
+                );
+            }
+            let eight_by_eight = match src_pps_fields.as_ref().and_then(|f| f.transform_8x8_mode) {
+                Some(v) => v,
+                None => matches!(
+                    src_profile.as_deref(),
+                    Some("high") | Some("high10") | Some("high422") | Some("high444")
+                ),
+            };
+            params = format!("{}:8x8dct={}", params, eight_by_eight as u8);
+            if let Some(bf) = src_bframes {
+                params = format!("{}:bframes={}", params, bf);
             }
             if is_ts || is_mkv {
                 params = format!("{}:repeat-headers=1", params);
@@ -1040,67 +1086,124 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         },
         refs: Some(src_refs),
         gop_size: src_gop,
-        global_header: is_mp4,
+        // The probe encoder must carry extradata for the SPS/PPS
+        // verification below; the per-part value is adjusted afterwards.
+        global_header: is_mp4 || !force_reencode,
+        // libx264 derives PPS pic_init_qp from CRF, so boundary CRF must
+        // equal the source pic_init_qp or CABAC initializes with the wrong
+        // QP under the source avcC and macroblocks decode as garbage.
+        crf_override: if force_reencode {
+            None
+        } else {
+            src_pps_fields.as_ref().map(|f| f.pic_init_qp as u32)
+        },
     };
 
-    // Probe encoder: its extradata decides whether we need `avc3` in-band
-    // parameter sets.  Open it once, compare, then drop it; every re-encode
-    // part gets a fresh encoder so it starts with an IDR.
-    let (probe_encoder, _probe_hw, probe_spec) =
+    // Probe encoder: its extradata must replicate the source SPS/PPS in
+    // every slice-affecting field. Copied packets carry no in-band parameter
+    // sets and the output has a single avc1 configuration record (the
+    // source's), so boundary slices written against different SPS/PPS are
+    // decoded with the wrong field widths, QP and reference counts — the
+    // "frozen frame + decoder error flood" corruption. The previous check
+    // compared only profile/level (+ PPS bytes) and otherwise fell back to
+    // an `avc3` in-band switch that copied GOPs could never perform (no
+    // in-band sets to switch back with, and the tag was lost through the
+    // MKV intermediate). Verify the probe now, before any packet is
+    // written, and only splice when replication is proven.
+    let requested_spec = active_spec.clone();
+    let (mut probe_encoder, _probe_hw, probe_spec) =
         open_encoder_with_fallback(&active_spec, &encoder_params, quality_preset, encoder_pref)?;
     active_spec = probe_spec;
-    let mut compat = true;
-    if !force_reencode && is_mp4 {
-        let src = unsafe { parameters_extradata(first_video.parameters().as_ptr()) }.ok_or_else(
-            || FrameForgeError::SmartRenderUnsupported("source has no H.264 extradata".into()),
-        )?;
-        let enc = unsafe { codec_extradata(probe_encoder.as_ptr()) }.ok_or_else(|| {
-            FrameForgeError::SmartRenderUnsupported("encoder produced no H.264 extradata".into())
-        })?;
-        let src_sets = extract_parameter_sets(&src).ok_or_else(|| {
-            FrameForgeError::SmartRenderUnsupported("source has no H.264 SPS/PPS".into())
-        })?;
-        let enc_sets = extract_parameter_sets(&enc).ok_or_else(|| {
-            FrameForgeError::SmartRenderUnsupported("encoder produced no H.264 SPS/PPS".into())
-        })?;
-        let src_sps = src_sets.0.first();
-        let enc_sps = enc_sets.0.first();
-        let src_pps = src_sets.1.first();
-        let enc_pps = enc_sets.1.first();
-        let core_match = match (src_sps, enc_sps) {
-            (Some(a), Some(b)) => {
-                let src_info = parse_sps_info(a);
-                let enc_info = parse_sps_info(b);
-                src_info == enc_info
+    if !force_reencode {
+        let enc_extra = unsafe { codec_extradata(probe_encoder.as_ptr()) };
+        let verified = match (&src_sets, &enc_extra) {
+            (Some(src), Some(enc)) => probe_sets_match(src, enc),
+            _ => false,
+        };
+        if !verified {
+            // Only a steerable software encoder can replicate source
+            // SPS/PPS; hardware encoders ignore the matched parameters.
+            // Retry the probe with software H.264 before giving up on
+            // stream copy (boundary GOPs are short, so the cost is tiny
+            // next to a full re-encode).
+            let mut recovered = false;
+            if requested_spec.hardware || requested_spec.name != "libx264" {
+                if let Some(sw_codec) = software_h264() {
+                    let sw_spec = VideoEncoderSpec {
+                        codec: sw_codec,
+                        name: sw_codec.name().to_string(),
+                        hardware: false,
+                        fallback_reason: Some(
+                            "boundary GOPs must replicate source SPS/PPS; requested encoder cannot"
+                                .into(),
+                        ),
+                    };
+                    if let Ok((probe2, _hw2, spec2)) = open_encoder_with_fallback(
+                        &sw_spec,
+                        &encoder_params,
+                        quality_preset,
+                        encoder_pref,
+                    ) {
+                        let enc2 = unsafe { codec_extradata(probe2.as_ptr()) };
+                        let ok = match (&src_sets, &enc2) {
+                            (Some(src), Some(enc)) => probe_sets_match(src, enc),
+                            _ => false,
+                        };
+                        if ok {
+                            set_last_encoder_report(EncoderReport {
+                                requested: encoder_pref.to_string(),
+                                encoder: spec2.name.clone(),
+                                hardware: false,
+                                fallback_reason: spec2.fallback_reason.clone(),
+                            });
+                            probe_encoder = probe2;
+                            active_spec = spec2;
+                            recovered = true;
+                        }
+                    }
+                }
             }
-            _ => false,
-        };
-        // PPS must match byte-for-byte: the output container carries the
-        // source's PPS (avc1), so a re-encoded GOP whose PPS differs would
-        // be decoded with the wrong parameter set and corrupt the picture.
-        let pps_ok = match (src_pps, enc_pps) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
-        compat = core_match && pps_ok;
-        if !compat {
-            if allow_avc3 {
-                // Use in-band SPS/PPS (avc3) so copied and re-encoded GOPs
-                // can carry different parameter sets without corrupting decode.
-            } else {
+            if !recovered {
+                // Splicing unverified parameter sets silently corrupts the
+                // file, so the only safe option left is one consistent
+                // encode for the whole file. This is a last resort for
+                // sources whose SPS/PPS libx264 cannot replicate (exotic
+                // poc/scaling/slice-group syntax), never the primary path.
+                eprintln!(
+                    "smart render: boundary encoder cannot replicate source SPS/PPS; \
+                     falling back to full re-encode for this file"
+                );
                 force_reencode = true;
+                encoder_params.bframes = None;
+                encoder_params.x264_params = None;
+                encoder_params.gop_size = None;
+                encoder_params.crf_override = None;
+                encoder_params.global_header = true;
+                let (probe2, _hw2, spec2) = open_encoder_with_fallback(
+                    &requested_spec,
+                    &encoder_params,
+                    quality_preset,
+                    encoder_pref,
+                )?;
+                probe_encoder = probe2;
+                active_spec = spec2;
+                set_last_encoder_report(EncoderReport {
+                    requested: encoder_pref.to_string(),
+                    encoder: active_spec.name.clone(),
+                    hardware: active_spec.hardware,
+                    fallback_reason: Some(
+                        "source SPS/PPS cannot be replicated by boundary encoder; full re-encode"
+                            .into(),
+                    ),
+                });
             }
         }
-    } else if !force_reencode {
-        // TS/MKV: do not require SPS/PPS equality.
-        compat = true;
     }
-    let use_avc3 = !force_reencode && render_is_mp4 && !compat && allow_avc3;
-    if use_avc3 {
-        encoder_params.global_header = false;
-    } else {
-        encoder_params.global_header = render_is_mp4;
-    }
+    // Single-set stream: no avc3 switching. Per-part encoders emit in-band
+    // sets only where the container needs them (TS), and those sets are
+    // byte-identical to the source's by the verification above.
+    let use_avc3 = false;
+    encoder_params.global_header = render_is_mp4;
 
     Ok(SmartEncoderSetup {
         video_ist_index: first_video.index(),
@@ -3130,7 +3233,6 @@ fn nal_rbsp(nal: &[u8]) -> Vec<u8> {
 /// the VUI only carries display/timing hints and does not affect slice
 /// parsing.  This lets smart rendering use the encoder's `avcC` for copied
 /// packets whose SPS differs only in VUI.
-#[allow(dead_code)]
 fn sps_core_bits(nal: &[u8]) -> Option<Vec<u8>> {
     if nal.len() < 4 {
         return None;
@@ -3230,19 +3332,6 @@ fn pps_compatible(a: &[u8], b: &[u8]) -> bool {
 
 /// Compare SPS fields that affect decoding.  Returns true if the two SPS are
 /// compatible for decoding (the decoder can parse the slice headers).
-/// Parse SPS into a minimal set of decoded-frame properties.
-fn parse_sps_info(nal: &[u8]) -> Option<(u8, u8)> {
-    if nal.len() < 4 {
-        return None;
-    }
-    let rbsp = nal_rbsp(&nal[1..]);
-    let mut r = BitReader::new(&rbsp);
-    let profile = r.u(8)? as u8;
-    r.u(8)?; // constraint flags
-    let level = r.u(8)? as u8;
-    Some((profile, level))
-}
-
 #[allow(dead_code)]
 fn sps_decode_compatible(a: &[u8], b: &[u8]) -> bool {
     // Parse both SPS into a minimal set of fields.
@@ -3399,6 +3488,132 @@ fn parse_weighted_pred(pps: &[u8]) -> (u32, u32, bool) {
     };
     let weightb = if wbp == 2 { 1 } else { 0 };
     (weightp, weightb, entropy == 1)
+}
+
+/// Decode-relevant PPS fields needed to replicate the source parameter set
+/// in a boundary encoder. Every field here is written into slice headers or
+/// drives CABAC initialization, so a mismatch corrupts copied/re-encoded
+/// GOPs spliced into a single avc1 stream.
+#[derive(Debug, Clone, PartialEq)]
+struct PpsFields {
+    entropy_coding_mode: u32,
+    num_ref_idx_l0_default_minus1: u32,
+    weighted_pred: u32,
+    weighted_bipred_idc: u32,
+    pic_init_qp: i32,
+    chroma_qp_index_offset: i32,
+    deblocking_filter_control_present: bool,
+    redundant_pic_cnt_present: bool,
+    transform_8x8_mode: Option<bool>,
+}
+
+/// Parse the slice-affecting fields of a PPS NAL unit. Returns `None` for
+/// syntax this engine cannot replicate (slice groups) or truncated RBSP.
+fn parse_pps_fields(nal: &[u8]) -> Option<PpsFields> {
+    if nal.len() < 2 {
+        return None;
+    }
+    let rbsp = nal_rbsp(&nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    r.ue()?; // pps_id
+    r.ue()?; // sps_id
+    let entropy_coding_mode = r.u(1)?;
+    r.u(1)?; // bottom_field_pic_order_in_frame_present_flag
+    let num_slice_groups_minus1 = r.ue()?;
+    if num_slice_groups_minus1 > 0 {
+        return None; // libx264 always writes a single slice group
+    }
+    let num_ref_idx_l0_default_minus1 = r.ue()?;
+    r.ue()?; // num_ref_idx_l1_default_active_minus1
+    let weighted_pred = r.u(1)?;
+    let weighted_bipred_idc = r.u(2)?;
+    let pic_init_qp_minus26 = r.se()?;
+    r.se()?; // pic_init_qs_minus26 (CAVLC chroma QP init; libx264 writes 0)
+    let chroma_qp_index_offset = r.se()?;
+    let deblocking_filter_control_present = r.u(1)? == 1;
+    r.u(1)?; // constrained_intra_pred_flag
+    let redundant_pic_cnt_present = r.u(1)? == 1;
+    // PPS extension (`more_rbsp_data`): `transform_8x8_mode_flag`. Extension
+    // data is present iff the RBSP stop bit (highest set bit of the last
+    // non-zero byte) lies beyond the current position; otherwise the
+    // remaining bits are just the stop bit and alignment padding. Reading
+    // the padding as the flag would set 8x8dct=1 for baseline sources and
+    // silently promote the boundary encoder to High profile.
+    let transform_8x8_mode = if more_rbsp_data(&rbsp, r.bit) {
+        r.u(1).map(|v| v == 1)
+    } else {
+        None
+    };
+    Some(PpsFields {
+        entropy_coding_mode,
+        num_ref_idx_l0_default_minus1,
+        weighted_pred,
+        weighted_bipred_idc,
+        pic_init_qp: (26 + pic_init_qp_minus26).clamp(0, 51),
+        chroma_qp_index_offset,
+        deblocking_filter_control_present,
+        redundant_pic_cnt_present,
+        transform_8x8_mode,
+    })
+}
+
+/// H.264 `more_rbsp_data()`: true when bits beyond the RBSP trailing stop
+/// bit remain at `bitpos` (i.e. an extension follows). The stop bit is the
+/// highest set bit of the last non-zero byte.
+fn more_rbsp_data(rbsp: &[u8], bitpos: usize) -> bool {
+    let Some(last) = rbsp.iter().rposition(|&b| b != 0) else {
+        return false;
+    };
+    let stop_pos = last * 8 + rbsp[last].leading_zeros() as usize;
+    stop_pos > bitpos
+}
+
+/// Read `pic_order_cnt_type` from an SPS NAL unit. Returns `None` when the
+/// SPS carries scaling matrices (libx264 cannot be steered to replicate
+/// them) or the RBSP is truncated.
+fn parse_sps_poc_type(nal: &[u8]) -> Option<u32> {
+    if nal.len() < 4 {
+        return None;
+    }
+    let rbsp = nal_rbsp(&nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    let profile = r.u(8)?;
+    r.u(8)?; // constraint flags
+    r.u(8)?; // level
+    r.ue()?; // sps_id
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        r.ue()?; // chroma_format_idc
+        r.ue()?; // bit_depth_luma_minus8
+        r.ue()?; // bit_depth_chroma_minus8
+        r.u(1)?; // qpprime_y_zero_transform_bypass_flag
+        if r.u(1)? == 1 {
+            return None; // sequence scaling matrices present
+        }
+    }
+    r.ue()?; // log2_max_frame_num_minus4
+    r.ue() // pic_order_cnt_type
+}
+
+/// True when a probe encoder's extradata replicates the source parameter
+/// sets exactly enough for copied and boundary slices to share one avc1
+/// configuration record: SPS compared on decode-relevant core bits (VUI
+/// excluded), PPS compared byte-for-byte (it carries `pic_init_qp`, entropy
+/// mode, weighted prediction and default ref counts that slice headers are
+/// parsed against).
+fn probe_sets_match(src: &(Vec<Vec<u8>>, Vec<Vec<u8>>), enc_extradata: &[u8]) -> bool {
+    let Some(enc) = extract_parameter_sets(enc_extradata) else {
+        return false;
+    };
+    if src.0.len() != 1 || src.1.len() != 1 || enc.0.len() != 1 || enc.1.len() != 1 {
+        return false;
+    }
+    match (sps_core_bits(&src.0[0]), sps_core_bits(&enc.0[0])) {
+        (Some(a), Some(b)) if a == b => src.1[0] == enc.1[0],
+        _ => false,
+    }
 }
 
 fn profile_name(id: i32) -> Option<String> {
