@@ -17,7 +17,7 @@ Linux-first video player/editing core and desktop app. Built in Rust (Tauri 2 + 
 - Lossless merge requires all inputs to share codec/profile/res/fps/timebase/pixfmt/audio.
 - Behavior is not guaranteed identical across desktop environments; see platform matrix.
 - VAAPI/NVENC availability depends on host drivers; software fallback provided.
-- A/V sync correction is non-destructive: playback never modifies the source; "Export with sync" writes a corrected copy (forced re-encode). Auto-detection is a hint only and is never applied silently. Playback range switching is evaluated on the playhead poll (~0.5 s boundary latency). See `specs/13-av-sync.md`.
+- A/V sync correction is non-destructive: playback never modifies the source; "Export with sync" writes a corrected copy via the smart-render path (video stream-copied/remuxed, audio transcoded with the offsets applied) — it does not force a full re-encode. Auto-detection is a hint only and is never applied silently. Playback range switching is driven by mpv property events (~10/s) with a 2 s safety-poll fallback, so boundary switching is normally near the event rate but can lag up to ~2 s if a property event is missed. See `specs/13-av-sync.md`.
 
 ## Platform matrix (v1)
 | Session | Display | GPU | Decode | Encode | Status |
@@ -117,7 +117,10 @@ exec.run(&plan, |p| println!("{:.1}%", p), cancel_token)?;
 | F | Fullscreen toggle |
 | Esc | Exit fullscreen |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / Redo |
+| Home / End | Seek to start / end |
 | Double-click time display | Edit time |
+
+Transport shortcuts are inactive while focus is in a button, input, select, or slider (so Space/Enter/buttons keep native behavior); click the video surface or timeline first.
 
 ## Supported formats (container/codec, via libav)
 MKV, MP4, MPEG-TS, WebM, MOV, AVI. Codecs: H.264, H.265/HEVC, VP8, VP9, AV1, MPEG-2, MPEG-4 Part 2; audio AAC, MP3, Opus, Vorbis, FLAC, PCM. Subtitles via libass. Actual support depends on FFmpeg build (system FFmpeg 4.4.2 on Ubuntu 22.04).
