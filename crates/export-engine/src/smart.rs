@@ -3744,6 +3744,8 @@ mod tests {
         assert!(state.take_due(1000).is_empty());
     }
 
+    type SyncSimResult = (Vec<(i64, i64)>, Vec<(i64, i64)>, i64);
+
     /// Simulate `enqueue_audio_frame`'s sync bookkeeping over synthetic
     /// source frames: events are judged by source position and drops
     /// consume the incoming frame front. Returns (dropped source
@@ -3752,7 +3754,7 @@ mod tests {
         events: Vec<SyncEvent>,
         frame_len: i64,
         total_source: i64,
-    ) -> (Vec<(i64, i64)>, Vec<(i64, i64)>, i64) {
+    ) -> SyncSimResult {
         let mut state = SyncState::new(events);
         let mut dropped: Vec<(i64, i64)> = Vec::new();
         let mut silence: Vec<(i64, i64)> = Vec::new();
