@@ -728,23 +728,19 @@ pub async fn project_export_with_sync(
                     "smart render unsupported ({reason}); falling back to full re-encode with sync"
                 );
                 clear_last_encoder_report();
-                let mut fallback = SmartRenderExecutor::new(
-                    clips,
-                    dest.clone(),
-                    encoder_pref,
-                    quality_preset,
-                )
-                .with_normalization(
-                    target_width,
-                    target_height,
-                    target_fps_num,
-                    target_fps_den,
-                    None,
-                    target_audio_rate,
-                    target_audio_channels,
-                )
-                .with_force_reencode(true)
-                .with_audio_sync(Some(sync_plan));
+                let mut fallback =
+                    SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                        .with_normalization(
+                            target_width,
+                            target_height,
+                            target_fps_num,
+                            target_fps_den,
+                            None,
+                            target_audio_rate,
+                            target_audio_channels,
+                        )
+                        .with_force_reencode(true)
+                        .with_audio_sync(Some(sync_plan));
                 fallback
                     .run(&plan, &progress, &cancel_token)
                     .map_err(|e| e.to_string())?;
@@ -1067,13 +1063,9 @@ pub async fn project_export_delete_ranges(
                         "smart render unsupported ({reason}); falling back to full re-encode"
                     );
                     clear_last_encoder_report();
-                    let mut fallback = SmartRenderExecutor::new(
-                        clips,
-                        dest.clone(),
-                        encoder_pref,
-                        quality_preset,
-                    )
-                    .with_force_reencode(true);
+                    let mut fallback =
+                        SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                            .with_force_reencode(true);
                     fallback
                         .run(&plan, &progress, &cancel_token)
                         .map_err(|e| e.to_string())

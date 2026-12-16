@@ -3750,11 +3750,7 @@ mod tests {
     /// source frames: events are judged by source position and drops
     /// consume the incoming frame front. Returns (dropped source
     /// intervals, silence insertions as (source position, len), end shift).
-    fn simulate_sync(
-        events: Vec<SyncEvent>,
-        frame_len: i64,
-        total_source: i64,
-    ) -> SyncSimResult {
+    fn simulate_sync(events: Vec<SyncEvent>, frame_len: i64, total_source: i64) -> SyncSimResult {
         let mut state = SyncState::new(events);
         let mut dropped: Vec<(i64, i64)> = Vec::new();
         let mut silence: Vec<(i64, i64)> = Vec::new();
