@@ -29,6 +29,10 @@
             <span id="video-current-time" title="Double-click to edit time" data-i18n-title="title.doubleClickTime">0:00</span> / <span id="video-duration">0:00</span>
           </div>
         </div>
+        <!-- Shown only in fullscreen (the timeline's own fullscreen button
+             is hidden with #timeline in that mode); appears with the cursor
+             on mouse movement and hides after inactivity. -->
+        <button id="btn-fullscreen-exit" type="button" aria-label="Exit fullscreen" data-i18n-aria="btn.exitFullscreen" title="Exit fullscreen (Esc)" data-i18n-title="title.exitFullscreen"><span aria-hidden="true">✕</span><span data-i18n="btn.exitFullscreen">Exit fullscreen</span></button>
       </div>
       <div id="scrub-preview" aria-live="polite" aria-atomic="true">
         <img id="scrub-preview-img" alt="" aria-hidden="true" />
@@ -59,7 +63,7 @@
       </div>
       <div class="toolbar-divider" aria-hidden="true"></div>
       <div class="row time-row" id="time-row">
-        <label for="time-display" data-i18n="label.time">Time</label>
+        <label data-i18n="label.time">Time</label>
         <span id="time-display" title="Double-click to edit time" data-i18n-title="title.doubleClickTime">00:00 / 00:00</span>
       </div>
       <div class="latency-badge" id="latency-badge" title="Scrub latency p50/p95" aria-label="Scrub latency" data-i18n-title="title.scrubLatency">— ms</div>
@@ -67,7 +71,7 @@
      <div class="timeline-row timeline-row--secondary">
       <div class="row" id="speed-row">
         <label for="speed-select" data-i18n="label.speed">Speed</label>
-        <select id="speed-select" disabled aria-label="Playback speed">
+        <select id="speed-select" disabled data-i18n-aria="label.speed">
           <option value="0.25">0.25x</option>
           <option value="0.5">0.5x</option>
           <option value="1" selected>1x</option>
@@ -84,12 +88,12 @@
       <div class="toolbar-divider" aria-hidden="true"></div>
       <div class="row subtitle-row" id="subtitle-row">
         <label for="subtitle-select" data-i18n="label.subtitles">Subtitles</label>
-        <select id="subtitle-select" disabled aria-label="Subtitle track">
+        <select id="subtitle-select" disabled data-i18n-aria="label.subtitles">
           <option value="" data-i18n="label.subtitlesOff">Off</option>
         </select>
         <button id="btn-subtitle-load" class="secondary" disabled data-i18n="btn.loadSubtitle">Load…</button>
         <label class="check-label"><input type="checkbox" id="subtitle-visible" checked disabled /> <span data-i18n="label.subtitleVisible">Visible</span></label>
-        <input id="subtitle-delay" type="number" step="0.1" value="0" disabled aria-label="Subtitle delay in seconds" />
+        <input id="subtitle-delay" type="number" step="0.1" value="0" disabled data-i18n-aria="label.subtitleDelay" />
         <button id="btn-subtitle-delay" class="secondary" disabled data-i18n="btn.apply">Apply</button>
       </div>
       <div id="status" class="status" data-i18n="status.idle" aria-live="polite">Idle</div>
@@ -121,8 +125,8 @@
 
       <!-- Merge button -->
       <button id="btn-show-merge" class="secondary" data-i18n="btn.merge">Merge Videos</button>
-      <button id="btn-undo" class="secondary" data-i18n="btn.undo" title="Undo (Ctrl+Z)">Undo</button>
-      <button id="btn-redo" class="secondary" data-i18n="btn.redo" title="Redo (Ctrl+Y / Ctrl+Shift+Z)">Redo</button>
+      <button id="btn-undo" class="secondary" data-i18n="btn.undo" title="Undo (Ctrl+Z)" data-i18n-title="title.undo">Undo</button>
+      <button id="btn-redo" class="secondary" data-i18n="btn.redo" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="title.redo">Redo</button>
       <div class="panel-tabs" role="tablist" aria-label="Project sections" data-i18n-aria="tab.sections">
         <button class="panel-tab active" id="tab-clips" data-tab="clips" role="tab" aria-selected="true" aria-controls="panel-clips" data-i18n="tab.clips">Clips</button>
         <button class="panel-tab" id="tab-ranges" data-tab="ranges" role="tab" aria-selected="false" aria-controls="delete-ranges-section" data-i18n="tab.ranges">Ranges</button>
@@ -203,19 +207,14 @@
             <button id="btn-sync-add-range" class="primary sync-add" data-i18n="btn.addRange">Add Range</button>
           </div>
           <ul id="sync-ranges-list" role="list"></ul>
-          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching happens on seek and on the playhead poll, so a boundary can take up to ~0.5 s to apply.</div>
+          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching applies on seek and via player time-pos events; the periodic poll is only a safety fallback.</div>
         </div>
 
         <button id="btn-export-with-sync" class="primary sync-export" disabled data-i18n="btn.exportWithSync">Export with sync sound and video</button>
-        <label id="export-sync-apply-global-label" class="sync-export-global" style="display:inline-flex;align-items:center;gap:8px;margin-inline-start:14px;font-size:0.9rem;color:#888;cursor:pointer;">
+        <label id="export-sync-apply-global-label" class="sync-export-global" style="display:inline-flex;align-items:center;gap:8px;margin-inline-start:14px;font-size:0.9rem;color:var(--text-muted);cursor:pointer;">
           <input type="checkbox" id="export-sync-apply-global">
           <span data-i18n="label.applyGlobalToExport">Apply global offset to entire exported file</span>
         </label>
-        <div class="sync-notes" style="margin-top:8px;font-size:0.8rem;color:var(--text-muted);">
-          <span data-i18n="note.avsyncPlaybackOnly"></span>. 
-          <span data-i18n="note.boundaryLatency"></span>. 
-          <span style="display:none;" data-i18n="note.avsyncExportSmartRender"></span>
-        </div>
       </div>
 
       <!-- Clip list -->
@@ -243,7 +242,7 @@
       <!-- Export controls -->
       <div class="export-controls panel-section" data-tab-panel="export" role="tabpanel" id="panel-export" aria-labelledby="tab-export">
         <label for="export-encoder" data-i18n="label.encoder">Encoder</label>
-        <select id="export-encoder" aria-label="Export encoder">
+        <select id="export-encoder" data-i18n-aria="label.encoder">
           <option value="copy" data-i18n="encoder.copy">Copy (lossless stream copy)</option>
           <option value="x264" data-i18n="encoder.x264">x264 (H.264)</option>
           <option value="x265" data-i18n="encoder.x265">x265 (H.265/HEVC)</option>
@@ -253,7 +252,7 @@
         </select>
 
         <label for="export-preset" data-i18n="label.preset">Preset</label>
-        <select id="export-preset" aria-label="Export quality preset">
+        <select id="export-preset" data-i18n-aria="label.preset">
           <option value="fast" data-i18n="preset.fast">Fast</option>
           <option value="medium" data-i18n="preset.medium">Medium</option>
           <option value="slow" data-i18n="preset.slow">Slow</option>
@@ -272,7 +271,7 @@
       </div>
     </div>
 
-    <div id="keyboard-hint" role="status" aria-live="polite" data-i18n="hint.keys">Space: play/pause • ←/→: step • ↑/↓: volume • J/K/L: transport • O: open</div>
+    <div id="keyboard-hint" role="status" aria-live="polite" data-i18n="hint.keys">Space: play/pause • ←/→: step • ↑/↓: volume • J/K/L: transport • O: open • P: toggle preview • F: fullscreen • Esc: exit fullscreen • Ctrl+Z: undo • dbl-click time to edit</div>
     <div id="toast" role="alert" aria-live="assertive"></div>
 
     <!-- Drag & Drop indicator -->
@@ -293,7 +292,7 @@
       <pre id="diagnostics-output"></pre>
       <div class="row">
         <label for="diag-hwdec-select" data-i18n="label.hwdec">HW decoding (hwdec)</label>
-        <select id="diag-hwdec-select" aria-label="Hardware decoding">
+        <select id="diag-hwdec-select" data-i18n-aria="label.hwdec">
           <option value="auto">auto</option>
           <option value="no">no</option>
           <option value="vaapi">vaapi</option>
@@ -301,7 +300,7 @@
           <option value="vdpau">vdpau</option>
         </select>
         <label for="diag-vo-select" data-i18n="label.vo">Video output (vo)</label>
-        <select id="diag-vo-select" aria-label="Video output">
+        <select id="diag-vo-select" data-i18n-aria="label.vo">
           <option value="auto">auto</option>
           <option value="gpu">gpu</option>
           <option value="x11">x11</option>

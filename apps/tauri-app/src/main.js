@@ -47,12 +47,11 @@
       const scope = root || document;
       const els = [];
       if (scope.nodeType === 1) els.push(scope);
-      scope.querySelectorAll('[data-i18n],[data-i18n-aria],[data-i18n-title],[data-i18n-placeholder]').forEach(el => els.push(el));
+      scope.querySelectorAll('[data-i18n],[data-i18n-aria],[data-i18n-title]').forEach(el => els.push(el));
       els.forEach(el => {
         if (el.hasAttribute('data-i18n')) el.textContent = t(el.getAttribute('data-i18n'));
         if (el.hasAttribute('data-i18n-aria')) el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
         if (el.hasAttribute('data-i18n-title')) el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
-        if (el.hasAttribute('data-i18n-placeholder')) el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
       });
     }
 
@@ -169,6 +168,18 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
+    function on(id, ev, fn) {
+      const el = document.getElementById(id);
+      if (!el) { console.warn(`main.js: element #${id} missing for ${ev} listener`); return; }
+      el.addEventListener(ev, fn);
+    }
+
+    function sanitizeSegmentName(name) {
+      const base = String(name ?? '').trim().replace(/\\/g, '/').split('/').pop() || '';
+      if (!base || base === '.' || base === '..') return '';
+      return base;
+    }
+
     function fmtTime(s) { return formatTime(s, useArabicDigits); }
 
     function updateTimeline() {
@@ -203,7 +214,6 @@
     let currentFile = null;
     let currentDisplayTime = 0;
     let mpvTime = 0; // raw player time (logic only)
-    let seekTargetTime = null;
     let seekLockActive = false;
     let seekLockTarget = 0;
     let seekLockUntil = 0;
@@ -213,9 +223,7 @@
     let preSeekTime = 0;
     let prevIsPlaying = false;
     let seekChain = Promise.resolve();
-    const isSeekProtected = () => seekLockActive;
     let isScrubbing = false;
-    let scrubRequestId = 0;
 
     // Export progress / cancellation state.
     let exportInProgress = false;
@@ -397,17 +405,24 @@
     async function seekPlayer(seconds) {
       seekInvokeResolved = false;
       preSeekTime = mpvTime;
-      try {
-        await (seekChain = seekChain.then(async () => {
-          await invoke('player_seek', { seconds });
-          seekInvokeResolved = true;
-        }));
-        // Evaluate range switching at the seek destination immediately.
-        applyEffectiveDelay(seconds, true);
-      } catch (e) {
+      // The .catch() resets the chain to a resolved promise after a failed
+      // seek; without it one rejection would poison every later seek
+      // (each .then() on a rejected chain skips its callback and re-rejects).
+      let seekFailed = false;
+      await (seekChain = seekChain.then(async () => {
+        await invoke('player_seek', { seconds });
+        seekInvokeResolved = true;
+      }).catch((e) => {
+        seekFailed = true;
         reportInvokeError('player_seek', e);
         seekInvokeResolved = true;
-      }
+      }));
+      // Evaluate range switching at the seek destination immediately —
+      // but only when the seek actually happened. After a failed seek the
+      // playhead is still at the old position, and applying the delay for
+      // `seconds` would switch A/V sync to the wrong range until the next
+      // poll/property event corrected it.
+      if (!seekFailed) applyEffectiveDelay(seconds, true);
     }
 
     function getDisplayTime() {
@@ -428,18 +443,15 @@
       seekLockStableCount = 0;
       seekInvokeResolved = false;
       currentDisplayTime = target;
-      seekTargetTime = target;
     }
 
-    function releaseSeekLock(actualTime, notice) {
-      const hadLock = seekLockActive;
+    function releaseSeekLock(actualTime) {
       seekLockActive = false;
       if (Number.isFinite(actualTime)) currentDisplayTime = actualTime;
       seekLockTarget = 0;
       seekLockUntil = 0;
       seekLockLastMpv = null;
       seekLockStableCount = 0;
-      // notice suppressed (was blocking view)
     }
 
     function waitForSeekLockRelease() {
@@ -507,7 +519,7 @@
         if (!seekLockActive) {
           currentDisplayTime = value;
         } else if (seekInvokeResolved && Math.abs(mpvTime - seekLockTarget) <= 0.35) {
-          releaseSeekLock(mpvTime, null);
+          releaseSeekLock(mpvTime);
         }
         updateTimeDisplays();
         applyEffectiveDelay(mpvTime);
@@ -549,12 +561,10 @@
           if (now >= seekLockUntil) release = true;
           if (release) {
             const actual = valid ? mpvTime : seekLockTarget;
-            const diff = valid ? Math.abs(mpvTime - seekLockTarget) : 0;
-            releaseSeekLock(actual, null);
+            releaseSeekLock(actual);
           }
         } else {
           currentDisplayTime = Number.isFinite(mpvTime) ? mpvTime : currentDisplayTime;
-          seekTargetTime = null;
         }
 
         if (aroundCutRunning && !isPlaying && !aroundCutCancel) {
@@ -618,7 +628,6 @@
 
     // Throttled geometry sync via requestAnimationFrame to avoid flooding X11 calls.
     let syncRaf = 0;
-    let scrubRaf = 0;
     const scheduleSync = () => {
       cancelAnimationFrame(syncRaf);
       syncRaf = requestAnimationFrame(async () => {
@@ -626,54 +635,9 @@
         await syncChildWindowGeometry();
       });
     };
-    const scheduleScrubPreview = (t, clientX) => {
-      cancelAnimationFrame(scrubRaf);
-      scrubRaf = requestAnimationFrame(async () => {
-        scrubRaf = 0;
-        showScrubPreview(t, clientX);
-      });
-    };
 
-    async function showScrubPreview(seconds, clientX) {
-      if (!currentFile) return;
-      const reqId = ++scrubRequestId;
-      isScrubbing = true;
-      const start = performance.now();
-      try {
-        const result = await invoke('player_scrub_seek', { path: currentFile, seconds });
-        if (reqId !== scrubRequestId) return;
-        if (result.data_url) {
-          const elsTimelineScrubImg = document.getElementById('timeline-scrub-img');
-          const elsTimelineScrubPreview = document.getElementById('timeline-scrub-preview');
-          const elsScrubPreviewImg = document.getElementById('scrub-preview-img');
-          const elsScrubPreview = document.getElementById('scrub-preview');
-          if (elsTimelineScrubImg) elsTimelineScrubImg.src = result.data_url;
-          if (elsTimelineScrubPreview) {
-            elsTimelineScrubPreview.classList.add('show');
-            // Position preview near mouse cursor
-            if (clientX !== undefined) {
-              const maxWidth = window.innerWidth - 200;
-              let left = clientX - 90; // center under cursor
-              left = Math.max(10, Math.min(left, maxWidth));
-              elsTimelineScrubPreview.style.left = `${left}px`;
-            }
-          }
-          if (elsScrubPreviewImg) elsScrubPreviewImg.src = result.data_url;
-          if (elsScrubPreview) elsScrubPreview.style.display = 'flex';
-        }
-        const elapsed = performance.now() - start;
-        const latencyInfo = await invoke('scrub_latency');
-        const elsLatencyBadge = document.getElementById('latency-badge');
-        if (elsLatencyBadge) {
-          elsLatencyBadge.textContent = `p50: ${latencyInfo.p50_ms}ms p95: ${latencyInfo.p95_ms}ms (n=${latencyInfo.count})`;
-        }
-      } catch (e) {
-        if (reqId === scrubRequestId) setStatus(t('msg.scrub-error', { error: e }));
-      } finally {
-        if (reqId === scrubRequestId) isScrubbing = false;
-      }
-    }
-
+    // showScrubPreview / scheduleScrubPreview were dead code (never called,
+    // and scheduleScrubPreview was the only caller). Removed.
     async function hideScrubPreview() {
       const elsScrubPreview = document.getElementById('scrub-preview');
       const elsTimelineScrubPreview = document.getElementById('timeline-scrub-preview');
@@ -705,9 +669,9 @@
           <span class="clip-name"><bdi>${escHtml(clip.name)}</bdi></span>
           <div class="clip-trim">
             <label data-i18n="label.in">${t('label.in')}</label>:
-            <input type="text" class="trim-in" value="${fmtTime(clip.start)}" data-clip-index="${idx}" />
+            <input type="text" class="trim-in" value="${fmtTime(clip.start)}" data-clip-index="${idx}" aria-label="${t('label.in')}" data-i18n-aria="label.in" />
             <label data-i18n="label.out">${t('label.out')}</label>:
-            <input type="text" class="trim-out" value="${fmtTime(clip.end)}" data-clip-index="${idx}" />
+            <input type="text" class="trim-out" value="${fmtTime(clip.end)}" data-clip-index="${idx}" aria-label="${t('label.out')}" data-i18n-aria="label.out" />
             <button class="trim-apply" data-clip-index="${idx}" aria-label="${t('title.applyTrim')}" data-i18n-aria="title.applyTrim" title="${t('title.applyTrim')}" data-i18n-title="title.applyTrim"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             <button class="trim-reset" data-clip-index="${idx}" aria-label="${t('title.resetTrim')}" data-i18n-aria="title.resetTrim" title="${t('title.resetTrim')}" data-i18n-title="title.resetTrim"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg></button>
           </div>
@@ -946,7 +910,7 @@
     }
 
     // Trim event delegation
-    document.getElementById('clip-list').addEventListener('click', (e) => {
+    on('clip-list', 'click', (e) => {
       // Trim apply button
       const applyBtn = e.target.closest('.trim-apply');
       if (applyBtn) {
@@ -971,7 +935,7 @@
       }
     });
 
-    document.getElementById('clip-list').addEventListener('keydown', (e) => {
+    on('clip-list', 'keydown', (e) => {
       if (e.target.matches('.trim-in, .trim-out') && e.key === 'Enter') {
         const idx = parseInt(e.target.dataset.clipIndex, 10);
         applyTrim(idx);
@@ -1042,7 +1006,7 @@
     }
 
     // Event delegation for clip list (split / remove / select)
-    document.getElementById('clip-list').addEventListener('click', (e) => {
+    on('clip-list', 'click', (e) => {
       const moveUpBtn = e.target.closest('.btn-move-up');
       if (moveUpBtn) {
         const idx = parseInt(moveUpBtn.dataset.clipIndex, 10);
@@ -1115,6 +1079,12 @@
           preset: 'fast',
           destination: path,
         });
+        // NOTE: preserveSegments:true is effectively a no-op on the current
+        // round-trip — loadProject flattens splitSegments into individual
+        // project clips and never restores .segments records, so save emits
+        // one [start,end] segment per clip. To preserve multi-segment
+        // grouping across save/load, restore .segments on load instead of
+        // flattening (TODO: data-model change; do not destabilize save/load).
         // Full-fidelity project file: the EDL alone cannot carry the UI
         // state (delete ranges, A/V sync, merge list, split segments,
         // export prefs), which the old format silently dropped on save.
@@ -1204,7 +1174,7 @@
         if (Array.isArray(ui.splitSegments)) {
           splitSegments = ui.splitSegments
             .filter(sp => sp && Number.isFinite(sp.start) && Number.isFinite(sp.end))
-            .map(sp => ({ start: sp.start, end: sp.end, name: sp.name || '' }));
+            .map(sp => ({ start: sp.start, end: sp.end, name: sanitizeSegmentName(sp.name || '') }));
           renderSplitList();
         }
         if (typeof ui.previewEdited === 'boolean' && ui.previewEdited !== previewEdited) {
@@ -1293,7 +1263,7 @@
      */
     async function runExport(dest) {
       if (exportInProgress) return;
-      const encoder = document.getElementById('export-encoder').value || 'x264';
+      const _encoder = document.getElementById('export-encoder').value || 'x264';
       const preset = document.getElementById('export-preset').value || 'fast';
 
       setExportBusy(true);
@@ -1302,7 +1272,7 @@
       try {
         const edl = buildEdl({
           clips: toImportClips(projectClips),
-          mode: encoder === 'copy' ? 'stream-copy' : 'reencode',
+          mode: _encoder === 'copy' ? 'stream-copy' : 'reencode',
           preset: preset,
           destination: dest,
         });
@@ -1311,7 +1281,7 @@
         await invoke('project_export', {
           edlJson: edlJson,
           outputPath: dest,
-          encoderPref: encoder,
+          encoderPref: _encoder,
           qualityPreset: preset,
         });
 
@@ -1409,12 +1379,14 @@
 
     async function init() {
       // Locale
-      const localeInfo = await invoke('locale_get');
+      let localeInfo;
+      try { localeInfo = await invoke('locale_get'); } catch (e) { localeInfo = { current: localStorage.getItem('ff-locale') || 'en' }; }
       currentLocale = localeInfo.current;
       applyLanguage();
 
       // Theme
-      const themeInfo = await invoke('theme_get');
+      let themeInfo;
+      try { themeInfo = await invoke('theme_get'); } catch (e) { themeInfo = { current: localStorage.getItem('ff-theme') || 'dark' }; }
       currentTheme = themeInfo.current;
       applyTheme();
 
@@ -1462,6 +1434,7 @@
       let refreshSubtitleTracks, applyMuted, syncVolumeFill;
       let moveTimelineHover, hideTimelineHover;
       let showCursor, hideCursor, mouseHideTimer, dragActive;
+      let statePollTimer, propertyUnlisten;
 
       async function initLocaleDropdown() {
       // Locale dropdown
@@ -1598,6 +1571,9 @@
             // Small delay then ensure no fullscreen and re-apply geometry once mpv is ready
             setTimeout(async () => {
                 try { await invoke('player_set_fullscreen', { fullscreen: false }); } catch (err) { reportInvokeError('player_set_fullscreen', err); }
+                // The window left fullscreen: drop the layout class too, or
+                // the timeline/panel stay hidden in a windowed frame.
+                document.getElementById('app')?.classList.remove('is-fullscreen');
                 await syncChildWindowGeometry();
             }, 1000);
 const elsPlaceholder = document.getElementById('placeholder');
@@ -1631,7 +1607,7 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (btnSubLoad) btnSubLoad.disabled = false;
             const btnSubDelay = document.getElementById('btn-subtitle-delay');
             if (btnSubDelay) btnSubDelay.disabled = false;
-            refreshSubtitleTracks();
+            if (typeof refreshSubtitleTracks === 'function') refreshSubtitleTracks();
             const elsExportWithSync = document.getElementById('btn-export-with-sync');
             if (elsExportWithSync) elsExportWithSync.disabled = false;
 
@@ -2120,7 +2096,7 @@ const elsPlaceholder = document.getElementById('placeholder');
       }
       async function initExportButtons() {
       // Export buttons
-      document.getElementById('btn-export').addEventListener('click', doExport);
+      on('btn-export', 'click', doExport);
       document.getElementById('btn-open-empty')?.addEventListener('click', () => document.getElementById('btn-open')?.click());
       document.getElementById('btn-undo')?.addEventListener('click', undo);
       document.getElementById('btn-redo')?.addEventListener('click', redo);
@@ -2161,8 +2137,8 @@ const elsPlaceholder = document.getElementById('placeholder');
         const app = document.getElementById('app');
         if (isFs) app.classList.add('is-fullscreen'); else app.classList.remove('is-fullscreen');
         if (isFs) {
-          document.getElementById('video-surface').addEventListener('mousemove', showCursor);
-          document.getElementById('video-surface')?.addEventListener('mouseleave', hideCursor);
+          on('video-surface', 'mousemove', showCursor);
+          on('video-surface', 'mouseleave', hideCursor);
           mouseHideTimer = setTimeout(hideCursor, 3000);
         } else {
           document.getElementById('video-surface').removeEventListener('mousemove', showCursor);
@@ -2170,6 +2146,21 @@ const elsPlaceholder = document.getElementById('placeholder');
           clearTimeout(mouseHideTimer);
           showCursor();
         }
+      });
+
+      // Overlay exit button (visible only in fullscreen, with the cursor):
+      // the timeline's own fullscreen button is hidden in that mode, so
+      // without this there was no clickable way back out — only F/Esc.
+      const elsFullscreenExit = document.getElementById('btn-fullscreen-exit');
+      elsFullscreenExit?.addEventListener('click', async () => {
+        try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+        catch (err) { reportInvokeError('player_set_fullscreen', err); }
+        document.getElementById('app').classList.remove('is-fullscreen');
+        const surface = document.getElementById('video-surface');
+        surface?.removeEventListener('mousemove', showCursor);
+        surface?.removeEventListener('mouseleave', hideCursor);
+        clearTimeout(mouseHideTimer);
+        showCursor();
       });
 
       }
@@ -2189,7 +2180,7 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       // Click on video: single click toggles play/pause (fullscreen via button/F key)
-      document.getElementById('video-surface').addEventListener('click', async () => {
+      on('video-surface', 'click', async () => {
         try { await invoke('player_play_pause'); await refreshState(); }
         catch (e) { reportInvokeError('player_play_pause', e); }
       });
@@ -2216,7 +2207,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         elsVideoProgress.addEventListener('click', async (e) => {
           if (!duration || duration <= 0) return;
           const rect = elsVideoProgress.getBoundingClientRect();
-          const pct = (e.clientX - rect.left) / rect.width;
+          const physicalPct = (e.clientX - rect.left) / rect.width;
+          // Mirror the timeline bar's RTL inversion (same isRTL() logic as timeline :1920-1924).
+          const pct = Math.max(0, Math.min(1, document.documentElement.dir === 'rtl' ? 1 - physicalPct : physicalPct));
           const seconds = Math.max(0, Math.min(duration, pct * duration));
           try { await invoke('player_seek', { seconds }); await refreshState(); }
           catch (err) { reportInvokeError('player_seek', err); }
@@ -2224,8 +2217,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         elsVideoProgress.addEventListener('keydown', async (e) => {
           if (!duration || duration <= 0) return;
           let pct = parseFloat(elsVideoProgress.getAttribute('aria-valuenow') || '0') / 100;
-          if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); pct = Math.max(0, pct - 0.05); }
-          else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); pct = Math.min(1, pct + 0.05); }
+          const rtl = document.documentElement.dir === 'rtl';
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); pct = rtl ? Math.min(1, pct + 0.05) : Math.max(0, pct - 0.05); }
+          else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); pct = rtl ? Math.max(0, pct - 0.05) : Math.min(1, pct + 0.05); }
           else if (e.key === 'Home') { e.preventDefault(); pct = 0; }
           else if (e.key === 'End') { e.preventDefault(); pct = 1; }
           else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } return; }
@@ -2279,8 +2273,8 @@ const elsPlaceholder = document.getElementById('placeholder');
               const app = document.getElementById('app');
               if (isFs) app.classList.add('is-fullscreen'); else app.classList.remove('is-fullscreen');
               if (app.classList.contains('is-fullscreen')) {
-              document.getElementById('video-surface').addEventListener('mousemove', showCursor);
-              document.getElementById('video-surface')?.addEventListener('mouseleave', hideCursor);
+              on('video-surface', 'mousemove', showCursor);
+              on('video-surface', 'mouseleave', hideCursor);
               mouseHideTimer = setTimeout(hideCursor, 3000);
             } else {
               document.getElementById('video-surface').removeEventListener('mousemove', showCursor);
@@ -2292,9 +2286,17 @@ const elsPlaceholder = document.getElementById('placeholder');
             break;
           case 'escape': e.preventDefault();
             {
-              await invoke('player_set_fullscreen', { fullscreen: false });
+              // Best-effort: even if mpv rejects leaving fullscreen, the
+              // local UI cleanup below must still run.
+              try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+              catch (err) { reportInvokeError('player_set_fullscreen', err); }
               const app = document.getElementById('app');
               app.classList.remove('is-fullscreen');
+              const surface = document.getElementById('video-surface');
+              surface?.removeEventListener('mousemove', showCursor);
+              surface?.removeEventListener('mouseleave', hideCursor);
+              clearTimeout(mouseHideTimer);
+              showCursor();
             }
             break;
         }
@@ -2354,11 +2356,12 @@ const elsPlaceholder = document.getElementById('placeholder');
       // property observation, ~10/s for time-pos); the poll below is only
       // a slow safety net for seek-lock expiry and uncovered state.
       // Skip the poll while hidden; refresh immediately when visible again.
-      setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+      statePollTimer = setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+      propertyUnlisten = null;
       (async () => {
         try {
           const { listen } = await import('@tauri-apps/api/event');
-          await listen('player://property', (e) => {
+          propertyUnlisten = await listen('player://property', (e) => {
             const p = e && e.payload;
             if (p && typeof p.name === 'string') onPlayerProperty(p.name, p.value);
           });
@@ -2410,6 +2413,8 @@ const elsPlaceholder = document.getElementById('placeholder');
       window.addEventListener('beforeunload', () => {
         if (appObserver) appObserver.disconnect();
         if (surfaceObserver) surfaceObserver.disconnect();
+        if (statePollTimer) clearInterval(statePollTimer);
+        if (propertyUnlisten) { try { propertyUnlisten(); } catch (e) {} }
       });
 
       // Locale dropdown still needs its own debounced handler.
@@ -2424,13 +2429,13 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initLocaleDropdown();
       await initThemeToggle();
       await initArabicDigitsToggle();
+      await initSubtitles();
       await initOpenFile();
       await initPlayPause();
       await initScrubPrev();
       await initScrubNext();
       await initSpeed();
       await initVolume();
-      await initSubtitles();
       await initAvSyncPanel();
       await initMuteToggle();
       await initTimeEdit();
@@ -2691,20 +2696,18 @@ const elsPlaceholder = document.getElementById('placeholder');
       updateDurationCounter();
     }
 
-    if (document.getElementById('btn-add-delete-range')) {
-      document.getElementById('btn-add-delete-range').addEventListener('click', async () => {
-        if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
-        const s = parseSeconds(delFromInput.value);
-        const e = parseSeconds(delToInput.value);
-        if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
-        deleteRanges.push({ start: s, end: e });
-        deleteRanges.sort((a, b) => a.start - b.start);
-        renderDeleteRanges();
-        delFromInput.value = '';
-        delToInput.value = '';
-        toast(t('msg.delete-ranges-added'));
-      });
-    }
+    on('btn-add-delete-range', 'click', async () => {
+      if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
+      const s = parseSeconds(delFromInput.value);
+      const e = parseSeconds(delToInput.value);
+      if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
+      deleteRanges.push({ start: s, end: e });
+      deleteRanges.sort((a, b) => a.start - b.start);
+      renderDeleteRanges();
+      delFromInput.value = '';
+      delToInput.value = '';
+      toast(t('msg.delete-ranges-added'));
+    });
 
     if (delExportBtn) {
        delExportBtn.addEventListener('click', async () => {
@@ -2839,9 +2842,8 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (aroundCutCancel) break;
             const start = seg.start;
             const end = seg.end;
-             seekTargetTime = start;
-             acquireSeekLock(start);
-             currentDisplayTime = start;
+            acquireSeekLock(start);
+            currentDisplayTime = start;
             try {
               const gen = await invoke('player_play_window', { start, end });
               await new Promise((resolve) => {
@@ -2949,21 +2951,24 @@ const elsPlaceholder = document.getElementById('placeholder');
       if (mergeEmpty) mergeEmpty.style.display = mergeClips.length === 0 ? 'block' : 'none';
     }
 
-    document.getElementById('btn-show-merge').addEventListener('click', async () => {
-      await invoke('player_set_fullscreen', { fullscreen: false });
+    on('btn-show-merge', 'click', async () => {
+      // Best-effort: leaving fullscreen must not block opening the merge
+      // page if mpv rejects the call.
+      try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+      catch (err) { reportInvokeError('player_set_fullscreen', err); }
       document.getElementById('app').style.display = 'none';
       mergePage.style.display = 'block';
       renderMergeList();
     });
 
-    document.getElementById('btn-back-merge').addEventListener('click', async () => {
+    on('btn-back-merge', 'click', async () => {
       mergePage.style.display = 'none';
       const app = document.getElementById('app');
       app.style.removeProperty('display');
       scheduleSync();
     });
 
-    document.getElementById('btn-merge-add').addEventListener('click', async () => {
+    on('btn-merge-add', 'click', async () => {
       const paths = await invoke('open_video_files_dialog');
       if (!paths || paths.length === 0) return;
       for (const path of paths) {
@@ -2983,7 +2988,8 @@ const elsPlaceholder = document.getElementById('placeholder');
       toast(t('msg.merge-added'));
     });
 
-    document.getElementById('btn-merge-export').addEventListener('click', async () => {
+    on('btn-merge-export', 'click', async () => {
+      if (exportInProgress) return;
       if (mergeClips.length < 2) { toast(t('msg.merge-empty')); return; }
       const path = await resolveExportDest();
       if (!path) return;
@@ -3048,9 +3054,10 @@ const elsPlaceholder = document.getElementById('placeholder');
       renderSplitList();
     });
     document.getElementById('btn-split-export')?.addEventListener('click', async () => {
+      if (exportInProgress) return;
       if (!currentFile || splitSegments.length === 0) { toast(t('msg.no-delete-ranges')); return; }
       const dir = String(currentFile).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-      const segs = splitSegments.map(sp => ({ start: sp.start, end: sp.end, output_path: dir + sp.name }));
+      const segs = splitSegments.map(sp => ({ start: sp.start, end: sp.end, output_path: dir + sanitizeSegmentName(sp.name) }));
       setExportBusy(true);
       try {
         await invoke('split_video', { sourcePath: currentFile, segments: segs });
