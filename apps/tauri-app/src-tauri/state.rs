@@ -191,6 +191,27 @@ impl ScrubGeneration {
     }
 }
 
+/// Best-effort fsync of `path`'s parent directory after an atomic rename,
+/// so the directory entry itself is durable (completes the temp+rename
+/// pattern used by the JSON stores in `commands::audio_sync` /
+/// `commands::locale_theme`). Failures are ignored: some filesystems do
+/// not support directory fsync, and durability there degrades to the
+/// pre-rename state rather than failing the save.
+pub fn sync_parent_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// Launch arguments handed over from the desktop entry / shell
 /// (`--new-project`, `--open-file <path>`, or a positional path). Consumed
 /// once by the frontend via `cli_take_pending` during startup.

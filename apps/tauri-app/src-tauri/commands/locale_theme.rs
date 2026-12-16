@@ -1,8 +1,10 @@
 use crate::state::{
-    locale_direction, LocaleInfo, LocaleState, ThemeInfo, ThemeState, AVAILABLE_LOCALES,
+    locale_direction, sync_parent_dir, LocaleInfo, LocaleState, ThemeInfo, ThemeState,
+    AVAILABLE_LOCALES,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use tauri::{command, AppHandle, Manager, State};
 
@@ -14,6 +16,12 @@ struct UiPrefs {
     locale: Option<String>,
     theme: Option<String>,
 }
+
+/// Static mutex to serialize all UI prefs writes.
+static PREFS_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Tracks whether we've already backed up a corrupt file in this process.
+static CORRUPT_PREFS_BACKED_UP: AtomicBool = AtomicBool::new(false);
 
 fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -30,17 +38,33 @@ fn load_prefs(app: &AppHandle) -> UiPrefs {
     let Ok(path) = prefs_path(app) else {
         return UiPrefs::default();
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    // Distinguish "no file yet" from "file exists but is corrupt": only the
+    // latter consumes the backup-once flag and renames the file aside.
+    // Treating a missing file (first run) as corruption would burn the
+    // one-time backup and leave a later real corruption unbacked-up.
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(prefs) => prefs,
+            Err(_) => {
+                if !CORRUPT_PREFS_BACKED_UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let corrupt_path = path.with_extension("json.corrupt");
+                    let _ = std::fs::rename(&path, &corrupt_path);
+                }
+                UiPrefs::default()
+            }
+        },
+        Err(_) => UiPrefs::default(),
+    }
 }
 
 /// Persist `prefs` to `path`, creating parent directories as needed.
-/// Every failure (directory creation, serialization, write) is returned
+/// Uses atomic write: write to temp file, then rename over target.
+/// Every failure (directory creation, serialization, write, rename) is returned
 /// with context so callers can surface it instead of reporting success
 /// for a preference that will silently vanish on restart.
 fn save_prefs_to_path(path: &std::path::Path, prefs: &UiPrefs) -> Result<(), String> {
+    let _guard = PREFS_MUTEX.lock().map_err(|e| e.to_string())?;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -51,8 +75,40 @@ fn save_prefs_to_path(path: &std::path::Path, prefs: &UiPrefs) -> Result<(), Str
     }
     let json = serde_json::to_string(prefs)
         .map_err(|e| format!("cannot serialize UI preferences: {e}"))?;
-    std::fs::write(path, json)
-        .map_err(|e| format!("cannot write UI preferences to {}: {e}", path.display()))
+
+    // Atomic write: temp file + fsync + rename (+ directory fsync where
+    // supported), so a crash/power loss cannot leave a half-written or
+    // zero-length prefs file behind the rename.
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json)
+        .map_err(|e| format!("cannot write UI preferences temp file: {e}"))?;
+    let tmp_file = std::fs::File::open(&tmp_path)
+        .map_err(|e| format!("cannot open UI preferences temp file: {e}"))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| format!("cannot sync UI preferences temp file: {e}"))?;
+    drop(tmp_file);
+
+    // Check if target exists and is a directory before rename
+    if path
+        .try_exists()
+        .map_err(|e| format!("cannot check target path: {e}"))?
+    {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("cannot read target metadata: {e}"))?;
+        if meta.is_dir() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "cannot write UI preferences to {}: target is a directory",
+                path.display()
+            ));
+        }
+    }
+
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("cannot rename UI preferences temp file: {e}"))?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 fn save_prefs(app: &AppHandle, prefs: &UiPrefs) -> Result<(), String> {
