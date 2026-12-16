@@ -216,6 +216,25 @@ fn seconds_to_timestamp(seconds: f64) -> Timestamp {
     Timestamp::from_seconds(seconds, IMPORT_TIMEBASE)
 }
 
+/// True when the UI encoder preference asks for a pure stream copy.
+fn is_copy_pref(pref: &str) -> bool {
+    pref.trim().eq_ignore_ascii_case("copy")
+}
+
+/// True when the encoder preference can drive smart rendering (copying
+/// H.264 GOPs, re-encoding only boundaries). Any H.264 encoder qualifies
+/// — the boundary encoder resolves and, when its parameter sets cannot
+/// match the source, the engine itself falls back to a full re-encode.
+/// Only non-H.264 codecs (HEVC/AV1) are excluded, since copied H.264
+/// GOPs cannot share a stream with them. Unknown preferences resolve to
+/// software H.264 in the engine, so they qualify as well.
+fn is_h264_smart_pref(pref: &str) -> bool {
+    !matches!(
+        pref.trim().to_lowercase().as_str(),
+        "x265" | "h265" | "hevc" | "libx265" | "svtav1" | "av1" | "libsvtav1"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -344,7 +363,9 @@ pub async fn project_export(
             Some("mp4") | Some("mov")
         );
         let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
-        let use_smart = plan.merge_plan.copy_compatible;
+        let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
+        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref);
+        let smart_container = is_mp4 || is_mkv || is_ts;
 
         // 6. Run the blocking ffmpeg pipeline.
         let (
@@ -373,12 +394,12 @@ pub async fn project_export(
             }
         };
 
-        let result = if plan.merge_plan.lossless {
+        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
-        } else if is_mp4 && use_smart {
+        } else if smart_container && use_smart {
             frameforge_export_engine::set_last_encoder_report(
                 frameforge_export_engine::EncoderReport {
                     requested: encoder_pref.clone(),
@@ -427,7 +448,7 @@ pub async fn project_export(
                 }
                 Err(e) => Err(e.to_string()),
             }
-        } else if is_mp4 || is_mkv {
+        } else if smart_container {
             let mut executor =
                 SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
                     .with_normalization(
@@ -491,8 +512,10 @@ pub struct SyncRangeDto {
 }
 
 /// Export with the audio-sync plan baked into the output file (global + per-range
-/// offsets). Forces a full re-encode (audio must be re-encoded to apply the
-/// delay) via the smart renderer. Playback is unaffected; only the file changes.
+/// offsets) via the smart renderer: video GOPs are stream-copied/remuxed
+/// and only the audio is re-encoded/shifted to apply the delays (boundary
+/// GOPs re-encoded as needed by smart render). Playback is unaffected;
+/// only the exported file changes.
 #[command]
 #[allow(clippy::too_many_arguments)]
 pub async fn project_export_with_sync(
@@ -522,6 +545,11 @@ pub async fn project_export_with_sync(
         edl.export.container = c;
     }
     validate_edl(&edl).map_err(|e| e.to_string())?;
+
+    // Validate sync_global is finite.
+    if !sync_global.is_finite() {
+        return Err(format!("sync_global must be finite, got {sync_global}"));
+    }
 
     let mut dest = PathBuf::from(&output_path);
     if output_format_from_extension(&dest).is_none() {
@@ -667,8 +695,44 @@ pub async fn project_export_with_sync(
                 s.progress = p;
             }
         };
-        let mut executor =
-            SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+        // Non-H.264 preferences cannot smart-copy H.264 GOPs: go straight
+        // to a full re-encode (still with the sync plan applied to the
+        // re-encoded audio). H.264 preferences try smart copy first and
+        // fall back to full re-encode when the source is unsupported,
+        // mirroring `project_export`.
+        let force = !is_h264_smart_pref(&encoder_pref);
+        let mut executor = SmartRenderExecutor::new(
+            clips.clone(),
+            dest.clone(),
+            encoder_pref.clone(),
+            quality_preset.clone(),
+        )
+        .with_normalization(
+            target_width,
+            target_height,
+            target_fps_num,
+            target_fps_den,
+            None,
+            target_audio_rate,
+            target_audio_channels,
+        )
+        .with_force_reencode(force)
+        .with_audio_sync(Some(sync_plan.clone()));
+        match executor.run(&plan, &progress, &cancel_token) {
+            Ok(()) => {}
+            Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason))
+                if !force =>
+            {
+                eprintln!(
+                    "smart render unsupported ({reason}); falling back to full re-encode with sync"
+                );
+                clear_last_encoder_report();
+                let mut fallback = SmartRenderExecutor::new(
+                    clips,
+                    dest.clone(),
+                    encoder_pref,
+                    quality_preset,
+                )
                 .with_normalization(
                     target_width,
                     target_height,
@@ -678,11 +742,14 @@ pub async fn project_export_with_sync(
                     target_audio_rate,
                     target_audio_channels,
                 )
-                .with_force_reencode(false)
+                .with_force_reencode(true)
                 .with_audio_sync(Some(sync_plan));
-        executor
-            .run(&plan, &progress, &cancel_token)
-            .map_err(|e| e.to_string())?;
+                fallback
+                    .run(&plan, &progress, &cancel_token)
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
 
         // Record which encoder actually ran.
         match last_encoder_report() {
@@ -968,6 +1035,7 @@ pub async fn project_export_delete_ranges(
             Some("mp4") | Some("mov")
         );
         let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
+        let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
 
         let clips = edl.clips.clone();
         let progress = move |p: f32| {
@@ -980,17 +1048,37 @@ pub async fn project_export_delete_ranges(
             executor
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
-        } else if is_mp4_or_mov || is_mkv {
+        } else if is_mp4_or_mov || is_mkv || is_ts {
+            let force = !is_copy_pref(&encoder_pref);
             let mut executor = SmartRenderExecutor::new(
-                clips,
+                clips.clone(),
                 dest.clone(),
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
-            .with_force_reencode(encoder_pref != "copy");
-            executor
-                .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string())
+            .with_force_reencode(force);
+            match executor.run(&plan, &progress, &cancel_token) {
+                Ok(()) => Ok(()),
+                Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason))
+                    if !force =>
+                {
+                    eprintln!(
+                        "smart render unsupported ({reason}); falling back to full re-encode"
+                    );
+                    clear_last_encoder_report();
+                    let mut fallback = SmartRenderExecutor::new(
+                        clips,
+                        dest.clone(),
+                        encoder_pref,
+                        quality_preset,
+                    )
+                    .with_force_reencode(true);
+                    fallback
+                        .run(&plan, &progress, &cancel_token)
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            }
         } else {
             let mut executor = ReencodeExecutor::new(
                 clips,
