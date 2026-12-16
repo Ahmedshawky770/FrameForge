@@ -6,7 +6,8 @@ use frameforge_tauri_app::commands::{
 };
 use frameforge_tauri_app::setup;
 use frameforge_tauri_app::state::{
-    CliArgsState, ExportState, LocaleState, ScrubState, ThemeState, WaylandState, WindowXidState,
+    CliArgsState, ExportState, LocaleState, ScrubGeneration, ScrubState, ThemeState, WaylandState,
+    WindowXidState,
 };
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +49,7 @@ fn main() {
         .manage(Mutex::new(LocaleState::default()))
         .manage(Mutex::new(ThemeState::default()))
         .manage(Arc::new(Mutex::new(ScrubState::default())))
+        .manage(ScrubGeneration::default())
         .manage(Mutex::new(WindowXidState::default()))
         .manage(Mutex::new(WaylandState::default()))
         .manage(export_state)

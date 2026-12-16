@@ -255,6 +255,11 @@ impl ScrubSession {
     /// Seek to a timestamp using the already-open decoder/context.
     /// Call `open_file` first, or this will return an error.
     pub fn seek(&mut self, target: Timestamp) -> Result<ScrubResult> {
+        // H5: reset the cancel token at the start of every seek so a
+        // previous cancellation doesn't poison this new seek (the token
+        // is shared across the session lifetime).
+        self.token.reset();
+
         let Self {
             token,
             ictx,

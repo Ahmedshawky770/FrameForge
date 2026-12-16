@@ -1,5 +1,6 @@
 use frameforge_export_engine::CancelToken;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Window XID state for mpv video embedding
@@ -151,6 +152,43 @@ pub fn percentile(samples: &[u64], p: u64) -> Option<u64> {
 pub struct ScrubState {
     pub latency: LatencySamples,
     pub session: Option<frameforge_scrub_engine::ScrubSession>,
+}
+
+/// Latest-wins generation counter for scrub operations.
+///
+/// Deliberately NOT a field of [`ScrubState`]: the generation must be
+/// incremented and read without taking the scrub-session mutex. A counter
+/// inside that mutex can only change while no scrub is running (the mutex
+/// is held for the whole decode), which makes superseded-work detection
+/// useless exactly when it matters — and forces async command handlers to
+/// block a runtime worker on the mutex just to bump the counter. Living
+/// behind its own `Arc<AtomicU64>` lets a new seek supersede queued and
+/// in-flight work immediately, with no locking at all.
+#[derive(Debug, Default)]
+pub struct ScrubGeneration {
+    counter: Arc<AtomicU64>,
+}
+
+impl ScrubGeneration {
+    /// Allocate the next generation. Returns the NEW counter value, so the
+    /// first operation gets generation 1 and `current() == 1` while it is
+    /// the latest. (Returning `fetch_add`'s previous value instead would
+    /// make every operation compare unequal to the stored counter and be
+    /// discarded as stale.)
+    pub fn next(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Current (latest allocated) generation, 0 before any scrub operation.
+    pub fn current(&self) -> u64 {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    /// Cloneable handle for the blocking scrub task, which must be able to
+    /// read the counter without holding the scrub-session mutex.
+    pub fn counter_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.counter)
+    }
 }
 
 /// Launch arguments handed over from the desktop entry / shell
@@ -322,11 +360,29 @@ mod tests {
     }
 
     #[test]
+    fn scrub_generation_next_returns_new_value() {
+        // Pins the latest-wins contract: the value handed to an operation
+        // must equal `current()` while it is the newest operation (the
+        // previous fetch_add-based code returned the previous value, so
+        // every operation self-discarded as stale).
+        let gen = ScrubGeneration::default();
+        assert_eq!(gen.current(), 0);
+        let first = gen.next();
+        assert_eq!(first, 1);
+        assert_eq!(gen.current(), first);
+        let second = gen.next();
+        assert_eq!(second, 2);
+        assert_ne!(first, gen.current(), "first op must now read as superseded");
+    }
+
+    #[test]
     fn reset_clears_in_flight() {
-        let mut state = ExportState::default();
-        state.in_flight = true;
-        state.progress = 0.5;
-        state.last_encoder = Some("h264_nvenc".into());
+        let mut state = ExportState {
+            in_flight: true,
+            progress: 0.5,
+            last_encoder: Some("h264_nvenc".into()),
+            ..Default::default()
+        };
         state.reset();
         assert!(!state.in_flight);
         assert_eq!(state.progress, 0.0);
