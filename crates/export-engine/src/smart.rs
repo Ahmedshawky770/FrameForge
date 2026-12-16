@@ -2005,6 +2005,25 @@ fn ensure_pts_gte_dts(pkt: &mut packet::Packet) {
     }
 }
 
+/// Decode timestamp for a spliced packet: presentation timestamp minus the
+/// packet's source reorder offset (`pts - dts`). Presentation timestamps are
+/// never altered here — the previous clamp chain pushed DTS repairs into
+/// PTS, which produced 1ms collisions and duplicated timestamps at every
+/// join. Decode monotonicity is enforced against the previous packet with a
+/// one-frame-step bump, capped at the packet's own PTS; the cap is only
+/// exceeded when the previous part's reorder delay differs from this
+/// part's (delay mismatch at a splice), where monotonic decode order wins.
+fn join_dts(new_pts: i64, reorder_offset: i64, last_dts: i64, step: i64) -> i64 {
+    let mut dts = new_pts - reorder_offset;
+    if dts <= last_dts {
+        dts = (last_dts + step.max(1)).min(new_pts);
+        if dts <= last_dts {
+            dts = last_dts + step.max(1);
+        }
+    }
+    dts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_part(
     ictx: &mut format::context::Input,
@@ -2035,7 +2054,8 @@ fn copy_part(
         .map_err(|e| FrameForgeError::Export(format!("seek failed: {e}")))?;
 
     let mut stream_start_pts: Option<i64> = None;
-    let mut stream_start_dts: Option<i64> = None;
+    let mut prev_rel_dts: Option<i64> = None;
+    let mut dts_step: i64 = 1;
     let mut wrote = false;
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
@@ -2057,44 +2077,43 @@ fn copy_part(
             break;
         }
 
-        let origin = pkt.dts().unwrap_or(pkt_pts);
+        // Shift the whole part by its first kept packet's PTS (the IDR the
+        // seek + filter land on): presentation then starts exactly at
+        // base_pts, and applying the same shift to DTS preserves each
+        // packet's source pts-dts reorder offset. Shifting by the first DTS
+        // (previous behaviour) left a reorder-delay presentation hole at
+        // every copy join.
         if stream_start_pts.is_none() {
-            stream_start_pts = Some(origin);
-            stream_start_dts = Some(origin);
+            stream_start_pts = Some(pkt_pts);
         }
-        let stream_origin = stream_start_dts.unwrap_or(origin);
-        let relative_pts = pkt_pts - stream_origin;
-        let relative_dts = pkt.dts().unwrap_or(pkt_pts) - stream_origin;
+        let origin_pts = stream_start_pts.unwrap_or(pkt_pts);
+        let relative_pts = pkt_pts - origin_pts;
+        let relative_dts = pkt.dts().unwrap_or(pkt_pts) - origin_pts;
 
         pkt.set_pts(Some(relative_pts));
         pkt.set_dts(Some(relative_dts));
         pkt.rescale_ts(ist_tb, out_tb);
 
-        let mut new_pts = pkt.pts().unwrap_or(0) + *base_pts;
-        let mut new_dts = pkt.dts().unwrap_or(0) + *base_dts;
-
-        if new_dts < *base_dts {
-            new_dts = *base_dts;
+        let rel_pts = pkt.pts().unwrap_or(0);
+        let rel_dts = pkt.dts().unwrap_or(0);
+        // File head only: absorb this GOP's reorder delay into the
+        // presentation base so the first decode timestamp is 0 instead of
+        // negative. Negative head DTS makes the Matroska muxer apply an
+        // uneven timestamp shift to the first GOP's B-frames. The uniform
+        // head offset is the same every B-frame file carries (edit lists /
+        // container start offsets trim it); joins stay exact because
+        // advance_timeline builds on the adjusted base.
+        if *last_dts == i64::MIN {
+            *base_pts += (rel_pts - rel_dts).max(0);
         }
-        // Matroska (and the intermediate we render to) requires PTS >= DTS;
-        // clamp the decode timestamp down to the presentation timestamp for
-        // B-frames instead of dropping the GOP.
-        if new_dts > new_pts {
-            new_dts = new_pts;
-        }
-        // Keep DTS non-decreasing within the part without pushing it past PTS.
-        if new_dts < *last_dts {
-            new_dts = *last_dts;
-            if new_dts > new_pts {
-                new_pts = new_dts;
+        if let Some(prev) = prev_rel_dts {
+            if rel_dts > prev {
+                dts_step = rel_dts - prev;
             }
         }
-        if new_pts < *base_pts {
-            new_pts = *base_pts;
-            if new_pts < new_dts {
-                new_pts = new_dts;
-            }
-        }
+        prev_rel_dts = Some(rel_dts);
+        let new_pts = rel_pts + *base_pts;
+        let new_dts = join_dts(new_pts, rel_pts - rel_dts, *last_dts, dts_step);
 
         pkt.set_pts(Some(new_pts));
         pkt.set_dts(Some(new_dts));
@@ -2330,6 +2349,98 @@ fn reencode_part(
     // future references.  Frames outside the part are discarded below.
     let packet_cutoff = part.end + 1.0;
 
+    // One frame-handling path for both the packet loop and the decoder
+    // drain below. The drain matters: frames still buffered in the
+    // decoder's reorder delay when the packet loop breaks (part tails,
+    // EOF) were previously dropped, silently shortening the part.
+    let mut feed_frame = |frame: &ffmpeg_next::util::frame::Video| -> Result<()> {
+        let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - start_offset_seconds;
+        if frame_seconds < part.start - EPS || frame_seconds + EPS >= part.end {
+            return Ok(());
+        }
+
+        let mut norm = normalize_video_frame(
+            frame,
+            Some(encoder_params.width),
+            Some(encoder_params.height),
+            Some(&pixel_format_name(encoder_params.sw_format)),
+        )?;
+        // The encoder must see a 0-based presentation timeline for this
+        // part; otherwise its output PTS includes the source timestamp and
+        // the output timeline gets a gap at every join.
+        norm.set_pts(Some(local_frame_pts));
+        local_frame_pts += frame_step.max(1);
+
+        if let Some(hw) = hw.as_ref() {
+            unsafe { hw.upload(&mut enc, &norm) }
+                .map_err(|e| FrameForgeError::Export(format!("VAAPI upload failed: {e}")))?;
+        } else {
+            enc.send_frame(&norm)
+                .map_err(|e| FrameForgeError::Export(format!("encoder send_frame failed: {e}")))?;
+        }
+
+        let mut out_pkt = packet::Packet::empty();
+        while match enc.receive_packet(&mut out_pkt) {
+            Ok(()) => true,
+            Err(e) if is_drain_end(&e) => false,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "encoder receive failed: {e}"
+                )))
+            }
+        } {
+            out_pkt.rescale_ts(ist_tb, out_tb);
+            let enc_pts = out_pkt.pts().unwrap_or(0);
+            let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
+            // Presentation anchors at the part base (encoder PTS is
+            // 0-based for this part); DTS derives from the packet's own
+            // reorder offset and never edits PTS. File-head packets
+            // absorb the reorder delay into the base (see copy_part).
+            if *last_dts == i64::MIN {
+                *base_pts += (enc_pts - enc_dts).max(0);
+            }
+            let new_pts = *base_pts + enc_pts;
+            let new_dts = join_dts(new_pts, enc_pts - enc_dts, *last_dts, frame_step);
+
+            out_pkt.set_pts(Some(new_pts));
+            out_pkt.set_dts(Some(new_dts));
+            out_pkt.set_stream(video_ost_index);
+            out_pkt.set_position(-1);
+            ensure_pts_gte_dts(&mut out_pkt);
+
+            let ost_extra = octx.stream(video_ost_index).map(|s| s.parameters());
+            let avcc_mode = ost_extra
+                .as_ref()
+                .map(|p| {
+                    let e = unsafe { parameters_extradata(p.as_ptr()) };
+                    e.map(|d| !d.is_empty() && d[0] == 0x01).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if avcc_mode {
+                let converted = annexb_to_avcc(out_pkt.data().unwrap_or(&[]));
+                let mut write_pkt = packet::Packet::copy(&converted);
+                write_pkt.set_pts(out_pkt.pts());
+                write_pkt.set_dts(out_pkt.dts());
+                write_pkt.set_flags(out_pkt.flags());
+                write_pkt.set_stream(video_ost_index);
+                write_pkt.set_position(-1);
+                write_pkt.write_interleaved(octx).map_err(|e| {
+                    FrameForgeError::Export(format!("video encode write failed: {e}"))
+                })?;
+            } else {
+                out_pkt.write_interleaved(octx).map_err(|e| {
+                    FrameForgeError::Export(format!("video encode write failed: {e}"))
+                })?;
+            }
+            part_last_pts = new_pts;
+            part_last_dts = new_dts;
+            *last_pts = new_pts;
+            *last_dts = new_dts;
+            wrote = true;
+        }
+        Ok(())
+    };
+
     for (stream, pkt) in ictx.packets() {
         if cancel.is_cancelled() {
             return Err(FrameForgeError::Export("export cancelled".into()));
@@ -2353,102 +2464,26 @@ fn reencode_part(
                 )))
             }
         } {
-            let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - start_offset_seconds;
-            if frame_seconds < part.start - EPS || frame_seconds + EPS >= part.end {
-                continue;
-            }
+            feed_frame(&frame)?;
+        }
+    }
 
-            let mut norm = normalize_video_frame(
-                &frame,
-                Some(encoder_params.width),
-                Some(encoder_params.height),
-                Some(&pixel_format_name(encoder_params.sw_format)),
-            )?;
-            // The encoder must see a 0-based presentation timeline for this
-            // part; otherwise its output PTS includes the source timestamp and
-            // the output timeline gets a gap at every join.
-            norm.set_pts(Some(local_frame_pts));
-            local_frame_pts += frame_step.max(1);
-
-            if let Some(hw) = hw.as_ref() {
-                unsafe { hw.upload(&mut enc, &norm) }
-                    .map_err(|e| FrameForgeError::Export(format!("VAAPI upload failed: {e}")))?;
-            } else {
-                enc.send_frame(&norm).map_err(|e| {
-                    FrameForgeError::Export(format!("encoder send_frame failed: {e}"))
-                })?;
-            }
-
-            let mut out_pkt = packet::Packet::empty();
-            while match enc.receive_packet(&mut out_pkt) {
-                Ok(()) => true,
-                Err(e) if is_drain_end(&e) => false,
-                Err(e) => {
-                    return Err(FrameForgeError::Export(format!(
-                        "encoder receive failed: {e}"
-                    )))
-                }
-            } {
-                out_pkt.rescale_ts(ist_tb, out_tb);
-                let enc_pts = out_pkt.pts().unwrap_or(0);
-                let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
-                let mut new_pts = *base_pts + enc_pts;
-                let mut new_dts = *base_dts + enc_dts;
-
-                if new_dts < *base_dts {
-                    new_dts = *base_dts;
-                }
-                if new_dts <= *last_dts {
-                    new_dts = *last_dts + 1;
-                }
-                if new_pts < new_dts {
-                    new_pts = new_dts;
-                }
-                if new_pts < *base_pts {
-                    new_pts = *base_pts;
-                    if new_pts < new_dts {
-                        new_pts = new_dts;
-                    }
-                }
-
-                out_pkt.set_pts(Some(new_pts));
-                out_pkt.set_dts(Some(new_dts));
-                out_pkt.set_stream(video_ost_index);
-                out_pkt.set_position(-1);
-                ensure_pts_gte_dts(&mut out_pkt);
-
-                let ost_extra = octx.stream(video_ost_index).map(|s| s.parameters());
-                let avcc_mode = ost_extra
-                    .as_ref()
-                    .map(|p| {
-                        let e = unsafe { parameters_extradata(p.as_ptr()) };
-                        e.map(|d| !d.is_empty() && d[0] == 0x01).unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if avcc_mode {
-                    let converted = annexb_to_avcc(out_pkt.data().unwrap_or(&[]));
-                    let mut write_pkt = packet::Packet::copy(&converted);
-                    write_pkt.set_pts(out_pkt.pts());
-                    write_pkt.set_dts(out_pkt.dts());
-                    write_pkt.set_flags(out_pkt.flags());
-                    write_pkt.set_stream(video_ost_index);
-                    write_pkt.set_position(-1);
-                    write_pkt.write_interleaved(octx).map_err(|e| {
-                        FrameForgeError::Export(format!("video encode write failed: {e}"))
-                    })?;
-                } else {
-                    out_pkt.write_interleaved(octx).map_err(|e| {
-                        FrameForgeError::Export(format!("video encode write failed: {e}"))
-                    })?;
-                }
-                part_last_pts = new_pts;
-                part_last_dts = new_dts;
-                *last_pts = new_pts;
-                *last_dts = new_dts;
-                wrote = true;
+    // Drain frames still held in the decoder's reorder buffer (part tails,
+    // EOF) so boundary B-frames are encoded instead of silently lost.
+    dec.send_eof()
+        .map_err(|e| FrameForgeError::Export(format!("decoder send_eof failed: {e}")))?;
+    loop {
+        match dec.receive_frame(&mut frame) {
+            Ok(()) => feed_frame(&frame)?,
+            Err(e) if is_drain_end(&e) => break,
+            Err(e) => {
+                return Err(FrameForgeError::Export(format!(
+                    "decoder receive failed: {e}"
+                )))
             }
         }
     }
+    drop(feed_frame);
 
     // Flush this part's encoder.
     enc.send_eof()
@@ -2466,23 +2501,11 @@ fn reencode_part(
         out_pkt.rescale_ts(ist_tb, out_tb);
         let enc_pts = out_pkt.pts().unwrap_or(0);
         let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
-        let mut new_pts = *base_pts + enc_pts;
-        let mut new_dts = *base_dts + enc_dts;
-        if new_dts < *base_dts {
-            new_dts = *base_dts;
+        if *last_dts == i64::MIN {
+            *base_pts += (enc_pts - enc_dts).max(0);
         }
-        if new_dts <= *last_dts {
-            new_dts = *last_dts + 1;
-        }
-        if new_pts < new_dts {
-            new_pts = new_dts;
-        }
-        if new_pts < *base_pts {
-            new_pts = *base_pts;
-            if new_pts < new_dts {
-                new_pts = new_dts;
-            }
-        }
+        let new_pts = *base_pts + enc_pts;
+        let new_dts = join_dts(new_pts, enc_pts - enc_dts, *last_dts, frame_step);
         out_pkt.set_pts(Some(new_pts));
         out_pkt.set_dts(Some(new_dts));
         out_pkt.set_stream(video_ost_index);
@@ -2559,11 +2582,13 @@ fn advance_timeline(
     } else {
         expected_pts
     };
-    // DTS does not advance by wall-clock duration for B-frame GOPs: the
-    // last decoded frame's DTS may be far behind the presentation time.
-    // Advance only to the next decode slot to avoid gaps at joins.
+    // Decode slots are uniform too: every frame consumes exactly one slot
+    // regardless of reorder, so the DTS base advances by the same nominal
+    // duration as PTS. Advancing only to `part_last_dts + 1` (previous
+    // behaviour) made the DTS base lag by up to a frame step per part,
+    // which the old clamp chain then compensated by shifting PTS at joins.
     *base_dts = if wrote {
-        (*base_dts).max(part_last_dts + 1)
+        expected_dts.max(part_last_dts + 1)
     } else {
         expected_dts
     };
