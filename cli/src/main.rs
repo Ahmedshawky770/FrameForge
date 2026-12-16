@@ -72,6 +72,52 @@ fn main() {
     }
 }
 
+/// Parse `--segments` pairs ("start,end start,end") and validate each one:
+/// both numbers must be finite (Rust's f64 parser accepts "inf"/"NaN"),
+/// non-negative, and start < end. An inverted segment such as "8,3" is
+/// rejected here instead of flowing into a plan/export that silently
+/// produces a corrupt file.
+fn parse_segments(segments: &str) -> Result<Vec<(f64, f64)>, FrameForgeError> {
+    let seg_pairs: Vec<(f64, f64)> = segments
+        .split_whitespace()
+        .map(|pair| {
+            let parts: Vec<&str> = pair.split(',').collect();
+            if parts.len() != 2 {
+                return Err(FrameForgeError::Export(format!(
+                    "invalid segment format: {pair} (expected start,end)"
+                )));
+            }
+            let start = parts[0]
+                .parse::<f64>()
+                .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
+            let end = parts[1]
+                .parse::<f64>()
+                .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
+            if !start.is_finite() || !end.is_finite() {
+                return Err(FrameForgeError::Export(format!(
+                    "invalid segment '{pair}': start and end must be finite numbers"
+                )));
+            }
+            if start < 0.0 || end < 0.0 {
+                return Err(FrameForgeError::Export(format!(
+                    "invalid segment '{pair}': start and end must be >= 0"
+                )));
+            }
+            if start >= end {
+                return Err(FrameForgeError::Export(format!(
+                    "invalid segment '{pair}': start must be before end"
+                )));
+            }
+            Ok((start, end))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if seg_pairs.is_empty() {
+        return Err(FrameForgeError::Export("no segments specified".into()));
+    }
+    Ok(seg_pairs)
+}
+
 fn run(cmd: Commands) -> Result<(), FrameForgeError> {
     match cmd {
         Commands::Probe { path } => {
@@ -140,28 +186,7 @@ fn run(cmd: Commands) -> Result<(), FrameForgeError> {
             output,
             segments,
         } => {
-            let seg_pairs: Vec<(f64, f64)> = segments
-                .split_whitespace()
-                .map(|pair| {
-                    let parts: Vec<&str> = pair.split(',').collect();
-                    if parts.len() != 2 {
-                        return Err(FrameForgeError::Export(format!(
-                            "invalid segment format: {pair} (expected start,end)"
-                        )));
-                    }
-                    let start = parts[0]
-                        .parse::<f64>()
-                        .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
-                    let end = parts[1]
-                        .parse::<f64>()
-                        .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
-                    Ok((start, end))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
-            if seg_pairs.is_empty() {
-                return Err(FrameForgeError::Export("no segments specified".into()));
-            }
+            let seg_pairs = parse_segments(&segments)?;
 
             let tb = Timebase::new(1, 1_000_000);
             let mut edl_segments = Vec::new();
@@ -273,31 +298,10 @@ fn run(cmd: Commands) -> Result<(), FrameForgeError> {
                 from_str(&json)
                     .map_err(|e| FrameForgeError::Export(format!("edl parse failed: {e}")))?
             } else {
-                let seg_pairs: Vec<(f64, f64)> = segments
-                    .ok_or_else(|| {
-                        FrameForgeError::Export("either --segments or --edl is required".into())
-                    })?
-                    .split_whitespace()
-                    .map(|pair| {
-                        let parts: Vec<&str> = pair.split(',').collect();
-                        if parts.len() != 2 {
-                            return Err(FrameForgeError::Export(format!(
-                                "invalid segment format: {pair} (expected start,end)"
-                            )));
-                        }
-                        let start = parts[0]
-                            .parse::<f64>()
-                            .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
-                        let end = parts[1]
-                            .parse::<f64>()
-                            .map_err(|e| FrameForgeError::Export(format!("invalid number: {e}")))?;
-                        Ok((start, end))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                if seg_pairs.is_empty() {
-                    return Err(FrameForgeError::Export("no segments specified".into()));
-                }
+                let seg_str = segments.ok_or_else(|| {
+                    FrameForgeError::Export("either --segments or --edl is required".into())
+                })?;
+                let seg_pairs = parse_segments(&seg_str)?;
 
                 let tb = Timebase::new(1, 1_000_000);
                 let mut edl_segments = Vec::new();
@@ -440,5 +444,39 @@ fn run(cmd: Commands) -> Result<(), FrameForgeError> {
             println!("Export complete: {:?}", output);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_segments_accepts_valid_pairs() {
+        assert_eq!(
+            parse_segments("0,5 10,15").unwrap(),
+            vec![(0.0, 5.0), (10.0, 15.0)]
+        );
+        assert_eq!(parse_segments("0,0.5").unwrap(), vec![(0.0, 0.5)]);
+    }
+
+    #[test]
+    fn parse_segments_rejects_inverted_and_empty_ranges() {
+        // The audit repro: "8,3" previously exported with exit 0.
+        let err = parse_segments("8,3").unwrap_err();
+        assert!(err.to_string().contains("8,3"), "unexpected error: {err}");
+        assert!(parse_segments("5,5").is_err());
+    }
+
+    #[test]
+    fn parse_segments_rejects_negative_and_non_finite() {
+        assert!(parse_segments("-1,5").is_err());
+        assert!(parse_segments("0,-1").is_err());
+        assert!(parse_segments("NaN,5").is_err());
+        assert!(parse_segments("0,inf").is_err());
+        assert!(parse_segments("-inf,5").is_err());
+        assert!(parse_segments("").is_err());
+        assert!(parse_segments("5").is_err());
+        assert!(parse_segments("a,b").is_err());
     }
 }

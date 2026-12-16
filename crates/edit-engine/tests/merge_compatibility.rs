@@ -246,14 +246,14 @@ fn plan_export_stream_copy_mode() {
     assert!(result.is_err());
 }
 
-/// Test: plan_export with Reencode mode - single clip returns Ok (Exact mode doesn't probe)
+/// Test: plan_export with Reencode mode - the compatibility analysis
+/// probes the single clip path, so a nonexistent path now errors (the
+/// single-path shortcut that skipped probing is gone).
 #[test]
 fn plan_export_reencode_mode() {
     let clip1 = make_clip(1, "test-a.mp4", vec![(0, 5000)]);
 
     let edl = make_edl(vec![clip1], ExportMode::Reencode);
 
-    let plan = plan_export(&edl).expect("plan_export should succeed");
-    assert_eq!(plan.merge_plan.order.len(), 1);
-    assert_eq!(plan.segments.len(), 1);
+    assert!(plan_export(&edl).is_err());
 }
