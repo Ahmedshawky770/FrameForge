@@ -252,7 +252,14 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
             // `parse_pixel_format` resolves; fall back to the enum-variant
             // debug name lowercased, exactly as export-engine constructs it
             // (`format!("{:?}", pixel).to_lowercase()`).
-            let fmt = if is_video && p.format >= 0 {
+            // Guard the raw format against the known AVPixelFormat range
+            // before transmuting: values at/after AV_PIX_FMT_NB (or negative,
+            // handled by `>= 0`) have no variant, and `Pixel::from` panics
+            // (`unimplemented!`) on unknown discriminants.
+            let fmt = if is_video
+                && p.format >= 0
+                && p.format < ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_NB as i32
+            {
                 // SAFETY: mirrors ffmpeg-next's own `frame::Video::format()`,
                 // which transmutes the raw `format` c_int from ffmpeg; video
                 // parameters produced by libavformat carry a valid
@@ -526,8 +533,22 @@ fn scan_keyframes(path: &Path, limit: Option<f64>) -> Result<KeyframeIndex, Fram
             continue;
         }
         if packet.is_key() {
-            let pts = packet.pts().unwrap_or_else(|| packet.dts().unwrap_or(0));
+            // Skip packets whose timestamps are AV_NOPTS_VALUE instead of
+            // fabricating PTS 0: `pts()`/`dts()` return None exactly for
+            // NOPTS, so a keyframe with neither has no known position.
+            let Some(pts) = packet.pts().or_else(|| packet.dts()) else {
+                continue;
+            };
+            // A zero/invalid denominator yields an infinite/NaN factor;
+            // skip such entries rather than entering them (Timebase::new
+            // would also silently substitute a default scale).
+            if tb_den <= 0 || tb_num <= 0 {
+                continue;
+            }
             let seconds = pts as f64 * (tb_num as f64 / tb_den as f64);
+            if !seconds.is_finite() {
+                continue;
+            }
             entries.push(KeyframeEntry {
                 pts: Timestamp::new(pts, Timebase::new(tb_num, tb_den)),
                 file_offset: packet.position().max(0) as u64,
@@ -582,7 +603,10 @@ mod tests {
     fn probe_real_file() {
         let path = ignored_test_media_path();
         if !path.exists() {
-            return;
+            if std::env::var_os("FRAMEFORGE_TEST_MEDIA").is_some() {
+                panic!("FRAMEFORGE_TEST_MEDIA is set but file does not exist: {path:?}");
+            }
+            return; // env not set, skip silently
         }
         let result = probe(&path).expect("probe should succeed on real file");
         assert!(
@@ -601,7 +625,10 @@ mod tests {
     fn build_keyframe_index_real_file() {
         let path = ignored_test_media_path();
         if !path.exists() {
-            return;
+            if std::env::var_os("FRAMEFORGE_TEST_MEDIA").is_some() {
+                panic!("FRAMEFORGE_TEST_MEDIA is set but file does not exist: {path:?}");
+            }
+            return; // env not set, skip silently
         }
         let idx = build_keyframe_index(&path).expect("index build should succeed");
         // Keyframe index may be empty for some files; just ensure it doesn't crash.
