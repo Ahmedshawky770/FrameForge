@@ -10,7 +10,8 @@ use frameforge_export_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{command, State};
 
@@ -1118,36 +1119,108 @@ pub struct SplitSegment {
     pub output_path: String,
 }
 
+/// Monotonic batch id making split temp files unique across segments,
+/// concurrent `split_video` calls in this process, and process restarts
+/// (combined with the pid). Every segment writes its own temp file:
+/// sharing one name per directory made later segments overwrite earlier
+/// ones before the rename stage.
+static SPLIT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Temp path for one split segment: hidden file in the segment's own
+/// directory (same filesystem, so the final rename is atomic), unique per
+/// (pid, batch, segment index), and carrying the *final* container
+/// extension so ffmpeg encodes the container the user asked for instead of
+/// always MP4 bytes later renamed to `.mkv`/`.webm`.
+fn split_tmp_path(parent: &Path, batch: u64, index: usize, extension: &str) -> PathBuf {
+    parent.join(format!(
+        ".tmp.{}.{}.{}.{}",
+        std::process::id(),
+        batch,
+        index,
+        extension
+    ))
+}
+
 /// Split a source video into multiple output files by time ranges.
 #[command]
 pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Result<(), String> {
     if source_path.is_empty() {
         return Err("source_path is empty".into());
     }
+    if source_path.starts_with('-') {
+        return Err("source_path cannot start with '-'".into());
+    }
     if segments.is_empty() {
         return Err("no split segments provided".into());
     }
     let src = source_path.clone();
+
+    // Validate all segments first (fail fast before any I/O).
+    let mut seen_outputs = std::collections::HashSet::new();
+    for (i, seg) in segments.iter().enumerate() {
+        if !seg.start.is_finite() || !seg.end.is_finite() {
+            return Err(format!("segment {}: start/end must be finite numbers", i));
+        }
+        if seg.start < 0.0 {
+            return Err(format!("segment {}: start must be >= 0", i));
+        }
+        if seg.end <= seg.start {
+            return Err(format!("segment {}: end must be > start", i));
+        }
+        if seg.output_path.is_empty() {
+            return Err(format!("segment {}: output_path empty", i));
+        }
+        // Dash-leading guard: prevent output paths starting with '-' which
+        // ffmpeg would interpret as an option (e.g. "-i" -> "-input").
+        if seg.output_path.starts_with('-') {
+            return Err(format!("segment {}: output_path cannot start with '-'", i));
+        }
+        // Two segments targeting the same file would silently overwrite
+        // each other in the rename stage; reject instead.
+        if !seen_outputs.insert(seg.output_path.as_str()) {
+            return Err(format!(
+                "segment {}: duplicate output_path '{}'",
+                i, seg.output_path
+            ));
+        }
+    }
+
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // Stage 1: write all segments to temp files.
+        let batch = SPLIT_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(segments.len());
+        // Best-effort removal of every temp file created so far (including
+        // the in-flight segment's), used on every stage-1 failure path so a
+        // failed split leaves neither finals nor `.tmp.*` litter behind.
+        let cleanup_temps = |temps: &[(PathBuf, PathBuf)], current: Option<&Path>| {
+            for (tp, _) in temps {
+                let _ = std::fs::remove_file(tp);
+            }
+            if let Some(cur) = current {
+                let _ = std::fs::remove_file(cur);
+            }
+        };
         for (i, seg) in segments.iter().enumerate() {
-            if seg.start < 0.0 {
-                return Err(format!("segment {}: start must be >= 0", i));
-            }
-            if seg.end <= seg.start {
-                return Err(format!("segment {}: end must be > start", i));
-            }
-            if seg.output_path.is_empty() {
-                return Err(format!("segment {}: output_path empty", i));
-            }
             // Ensure output has a container extension (ffmpeg needs it).
-            let mut out_path = seg.output_path.clone();
-            if std::path::Path::new(&out_path).extension().is_none() {
-                out_path.push_str(".mp4");
+            let mut out_path = std::path::PathBuf::from(&seg.output_path);
+            if out_path.extension().is_none() {
+                out_path.set_extension("mp4");
             }
-            // Ensure parent directory exists.
-            if let Some(parent) = std::path::Path::new(&out_path).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // Ensure parent directory exists. A bare filename's parent is
+            // `""`, which create_dir_all accepts as a no-op.
+            let parent = out_path.parent().map(Path::to_path_buf).unwrap_or_default();
+            if let Err(e) = std::fs::create_dir_all(&parent) {
+                cleanup_temps(&temp_paths, None);
+                return Err(format!("create dir failed: {e}"));
             }
+            // Unique temp per segment, with the final container extension.
+            let extension = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_owned();
+            let tmp_path = split_tmp_path(&parent, batch, i, &extension);
+
             // Frame-accurate cut: input seeking decodes from the preceding
             // keyframe and discards frames before `start`, so the output
             // begins exactly at the requested time. A packet copy (-c copy)
@@ -1173,12 +1246,42 @@ pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Re
                 .arg("aac")
                 .arg("-movflags")
                 .arg("+faststart")
-                .arg(&out_path)
+                .arg(&tmp_path)
                 .status()
-                .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
+                .map_err(|e| format!("ffmpeg failed to start: {e}"));
+            let status = match status {
+                Ok(s) => s,
+                Err(e) => {
+                    cleanup_temps(&temp_paths, Some(&tmp_path));
+                    return Err(e);
+                }
+            };
             if !status.success() {
+                cleanup_temps(&temp_paths, Some(&tmp_path));
                 return Err(format!("split segment {} failed: {}", i, status));
             }
+            temp_paths.push((tmp_path, out_path));
+        }
+
+        // Stage 2: atomic rename all temp files to final names. On a rename
+        // failure roll back: remove finals already renamed in this batch
+        // and every remaining temp, so the user never sees a half-written
+        // set claimed as (or mistaken for) a completed split. (A final that
+        // pre-existed was already replaced by its rename; removing it does
+        // not lose more than the failed batch already destroyed.)
+        let mut renamed: Vec<PathBuf> = Vec::with_capacity(temp_paths.len());
+        for idx in 0..temp_paths.len() {
+            let (tmp, final_path) = &temp_paths[idx];
+            if let Err(e) = std::fs::rename(tmp, final_path) {
+                for done in &renamed {
+                    let _ = std::fs::remove_file(done);
+                }
+                for (pending_tmp, _) in &temp_paths[idx..] {
+                    let _ = std::fs::remove_file(pending_tmp);
+                }
+                return Err(format!("rename failed for {}: {}", final_path.display(), e));
+            }
+            renamed.push(final_path.clone());
         }
         Ok(())
     })
@@ -1467,6 +1570,25 @@ mod tests {
         validate_edl(&converted).expect("validate_edl should pass for valid delete-ranges EDL");
     }
 
+    #[test]
+    fn split_tmp_path_is_unique_per_segment_and_preserves_extension() {
+        let dir = Path::new("/tmp/out");
+        let a = split_tmp_path(dir, 7, 0, "mp4");
+        let b = split_tmp_path(dir, 7, 1, "mp4");
+        let c = split_tmp_path(dir, 8, 0, "mp4");
+        let mkv = split_tmp_path(dir, 7, 0, "mkv");
+        assert_ne!(a, b, "segments in one batch must not share a temp path");
+        assert_ne!(a, c, "concurrent batches must not share a temp path");
+        assert_eq!(a.parent(), Some(dir));
+        assert!(a.extension().is_some_and(|e| e == "mp4"));
+        assert!(mkv.extension().is_some_and(|e| e == "mkv"));
+        assert!(
+            a.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp.")),
+            "temp files stay hidden: {a:?}"
+        );
+    }
+
     #[tokio::test]
     async fn split_video_cuts_frame_accurately() {
         // Generate a 6s source whose keyframes are sparse (default GOP), so
@@ -1503,13 +1625,25 @@ mod tests {
         assert!(gen.success(), "fixture generation failed");
 
         let out = dir.join("part1.mp4");
+        let out2 = dir.join("part2.mkv");
         split_video(
             src.to_string_lossy().into_owned(),
-            vec![SplitSegment {
-                start: 2.5,
-                end: 4.0,
-                output_path: out.to_string_lossy().into_owned(),
-            }],
+            vec![
+                SplitSegment {
+                    start: 2.5,
+                    end: 4.0,
+                    output_path: out.to_string_lossy().into_owned(),
+                },
+                // Second segment in the SAME directory: regression coverage
+                // for temp-name collisions (each segment must get its own
+                // temp file; a shared name overwrites earlier segments).
+                // The .mkv target also pins container-extension handling.
+                SplitSegment {
+                    start: 0.0,
+                    end: 1.0,
+                    output_path: out2.to_string_lossy().into_owned(),
+                },
+            ],
         )
         .await
         .expect("split_video must succeed");
@@ -1520,6 +1654,20 @@ mod tests {
             (duration - 1.5).abs() < 0.25,
             "split must be frame-accurate (1.5s), got {duration:.3}s"
         );
+        let probed2 = frameforge_media_probe::probe(&out2).expect("probe second split output");
+        let duration2 = probed2.format.duration_sec.expect("second output duration");
+        assert!(
+            (duration2 - 1.0).abs() < 0.25,
+            "second split must be frame-accurate (1.0s), got {duration2:.3}s"
+        );
+        // No temp litter may survive a successful split.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read split dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
