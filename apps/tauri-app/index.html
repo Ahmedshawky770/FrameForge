@@ -120,13 +120,18 @@
 
     <!-- Project panel -->
     <div id="project-panel" role="region" aria-label="Project editor" data-i18n-aria="aria.projectEditor" aria-expanded="true">
-      <h3 id="project-heading" data-i18n="label.project">Project</h3>
-      <button id="btn-toggle-panel" class="icon" aria-label="Collapse project panel" data-i18n-aria="btn.collapsePanel" title="Collapse/expand panel" data-i18n-title="title.collapseExpand"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="panel-header">
+        <h3 id="project-heading" data-i18n="label.project">Project</h3>
+        <button id="btn-toggle-panel" class="icon" aria-label="Collapse project panel" data-i18n-aria="btn.collapsePanel" title="Collapse/expand panel" data-i18n-title="title.collapseExpand"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      </div>
 
-      <!-- Merge button -->
-      <button id="btn-show-merge" class="secondary" data-i18n="btn.merge">Merge Videos</button>
-      <button id="btn-undo" class="secondary" data-i18n="btn.undo" title="Undo (Ctrl+Z)" data-i18n-title="title.undo">Undo</button>
-      <button id="btn-redo" class="secondary" data-i18n="btn.redo" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="title.redo">Redo</button>
+      <div class="panel-toolbar">
+        <button id="btn-undo" class="icon secondary" title="Undo (Ctrl+Z)" data-i18n-title="title.undo" data-i18n="btn.undo">↺</button>
+        <button id="btn-redo" class="icon secondary" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="title.redo" data-i18n="btn.redo">↻</button>
+        <button id="btn-show-merge" class="secondary" data-i18n="btn.merge">Merge Videos</button>
+        <button id="btn-ad-manager" class="secondary" data-i18n="tab.adManager">Ad Manager</button>
+      </div>
+
       <div class="panel-tabs" role="tablist" aria-label="Project sections" data-i18n-aria="tab.sections">
         <button class="panel-tab active" id="tab-clips" data-tab="clips" role="tab" aria-selected="true" aria-controls="panel-clips" data-i18n="tab.clips">Clips</button>
         <button class="panel-tab" id="tab-ranges" data-tab="ranges" role="tab" aria-selected="false" aria-controls="delete-ranges-section" data-i18n="tab.ranges">Ranges</button>
@@ -135,92 +140,10 @@
         <button class="panel-tab" id="tab-sync" data-tab="sync" role="tab" aria-selected="false" aria-controls="panel-sync" data-i18n="tab.sync">Sync</button>
       </div>
 
-      <!-- Delete ranges section -->
-      <div id="delete-ranges-section" data-tab-panel="ranges" class="panel-section" role="tabpanel" aria-labelledby="tab-ranges">
-        <h4 data-i18n="label.deleteRanges">Delete Ranges</h4>
-        <div class="delete-range-inputs">
-          <label for="del-from"><span data-i18n="label.from">From</span>:</label>
-          <input id="del-from" type="text" placeholder="00:00:00.000" />
-          <label for="del-to"><span data-i18n="label.to">To</span>:</label>
-          <input id="del-to" type="text" placeholder="00:00:00.000" />
-          <button id="btn-add-delete-range" data-i18n="btn.addDeleteRange">Add</button>
-        </div>
-<ul id="delete-ranges-list" role="list"></ul>
-         <!-- Preview edit controls -->
-         <div id="preview-edit-controls">
-           <div id="duration-counter">Original 0:00 ← Output 0:00</div>
-           <div class="preview-edit-actions">
-             <button id="btn-preview-edit" class="secondary" title="Toggle edited/original preview (P)" data-i18n-title="title.toggleEditedPreview" data-i18n="btn.previewEdit">Preview: Edited</button>
-             <button id="btn-preview-around-cut" class="secondary" title="Play 3s before and after each cut" data-i18n-title="title.playAroundCut" data-i18n="btn.previewAroundCut">Around Cut</button>
-           </div>
-         </div>
-         <button id="btn-export-deleted" class="primary" data-i18n="btn.exportDeleted">Export Without Deleted</button>
-      </div>
-
-      <!-- Split video section -->
-      <div id="panel-split" data-tab-panel="split" class="panel-section" role="tabpanel" aria-labelledby="tab-split">
-        <h4 data-i18n="label.splitTitle">Split Video</h4>
-        <div class="delete-range-inputs">
-          <label for="split-from"><span data-i18n="label.from">From</span>:</label>
-          <input id="split-from" type="text" placeholder="00:00:00.000" />
-          <label for="split-to"><span data-i18n="label.to">To</span>:</label>
-          <input id="split-to" type="text" placeholder="00:00:00.000" />
-          <label for="split-name"><span data-i18n="label.name">Name</span>:</label>
-          <input id="split-name" type="text" placeholder="part1.mp4" />
-          <button id="btn-add-split" data-i18n="btn.addDeleteRange">Add</button>
-        </div>
-        <ul id="split-list" role="list"></ul>
-        <button id="btn-split-export" class="primary" data-i18n="btn.splitExport">Split & Export</button>
-      </div>
-
-      <!-- A/V sync section -->
-      <div id="panel-sync" data-tab-panel="sync" class="panel-section" role="tabpanel" aria-labelledby="tab-sync">
-        <h4 data-i18n="label.avsync">A/V Sync</h4>
-
-        <div class="sync-block">
-          <div class="sync-label" data-i18n="label.avsync">A/V Sync</div>
-          <div class="sync-stepper" id="avsync-row" data-i18n-title="title.avsync" title="Fix audio ahead/behind the picture (playback only)">
-            <button id="btn-audio-earlier" class="icon" disabled aria-label="Audio earlier" title="Audio earlier (playback only)" data-i18n-title="btn.audioEarlier" data-i18n="btn.audioEarlier">◀</button>
-            <input id="avsync-input" type="number" step="10" value="0" disabled aria-label="Audio delay in milliseconds" data-i18n-aria="label.avsyncMs" />
-            <span class="avsync-unit" data-i18n="label.ms">ms</span>
-            <button id="btn-audio-later" class="icon" disabled aria-label="Audio later" title="Audio later (playback only)" data-i18n-title="btn.audioLater" data-i18n="btn.audioLater">▶</button>
-            <button id="btn-avsync-reset" class="icon" disabled aria-label="Reset A/V sync" title="Reset A/V sync" data-i18n-title="btn.avsyncReset" data-i18n="btn.avsyncReset">↺</button>
-            <div id="avsync-suggestion" class="avsync-suggestion" role="status" style="margin-inline-start:12px;font-size:0.85rem;color:var(--text-muted);min-height:1.2em;"></div>
-          </div>
-          <div class="avsync-note" data-i18n="note.avsyncPlaybackOnly">Playback only — does not affect exports.</div>
-
-
-        </div>
-
-        <div class="sync-block">
-          <div class="sync-label" data-i18n="label.ranges">Ranges</div>
-          <div class="sync-grid">
-            <label for="sync-from" data-i18n="label.from">From</label>
-            <input id="sync-from" type="text" placeholder="00:00:00.000" />
-            <label for="sync-to" data-i18n="label.to">To</label>
-            <input id="sync-to" type="text" placeholder="00:00:00.000" />
-            <label for="sync-range-offset" data-i18n="label.rangeOffset">Offset</label>
-            <div class="sync-offset">
-              <input id="sync-range-offset" type="number" step="10" value="0" />
-              <span class="avsync-unit" data-i18n="label.ms">ms</span>
-            </div>
-            <button id="btn-sync-add-range" class="primary sync-add" data-i18n="btn.addRange">Add Range</button>
-          </div>
-          <ul id="sync-ranges-list" role="list"></ul>
-          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching applies on seek and via player time-pos events; the periodic poll is only a safety fallback.</div>
-        </div>
-
-        <button id="btn-export-with-sync" class="primary sync-export" disabled data-i18n="btn.exportWithSync">Export with sync sound and video</button>
-        <label id="export-sync-apply-global-label" class="sync-export-global" style="display:inline-flex;align-items:center;gap:8px;margin-inline-start:14px;font-size:0.9rem;color:var(--text-muted);cursor:pointer;">
-          <input type="checkbox" id="export-sync-apply-global">
-          <span data-i18n="label.applyGlobalToExport">Apply global offset to entire exported file</span>
-        </label>
-      </div>
-
-      <!-- Clip list -->
+      <!-- Clips -->
       <div id="panel-clips" data-tab-panel="clips" class="panel-section active" role="tabpanel" aria-labelledby="tab-clips">
         <label for="clip-list" data-i18n="label.clips">Clips</label>
-        <div id="clip-list" role="list" aria-label="Clip list" data-i18n-aria="aria.clipList">
+        <div id="clip-list" class="panel-list" role="list" aria-label="Clip list" data-i18n-aria="aria.clipList">
           <!-- Clip items inserted here by JS -->
         </div>
         <div id="clip-list-empty" role="status" aria-live="polite">
@@ -233,38 +156,99 @@
         </div>
       </div>
 
+      <!-- Delete ranges -->
+      <div id="delete-ranges-section" data-tab-panel="ranges" class="panel-section" role="tabpanel" aria-labelledby="tab-ranges">
+        <h4 data-i18n="label.deleteRanges">Delete Ranges</h4>
+        <div class="panel-fields">
+          <div class="panel-field"><label for="del-from"><span data-i18n="label.from">From</span></label><input id="del-from" type="text" placeholder="00:00:00.000" /></div>
+          <div class="panel-field"><label for="del-to"><span data-i18n="label.to">To</span></label><input id="del-to" type="text" placeholder="00:00:00.000" /></div>
+          <button id="btn-add-delete-range" class="primary" data-i18n="btn.addDeleteRange">Add</button>
+        </div>
+        <ul id="delete-ranges-list" class="panel-list" role="list"></ul>
+        <div id="preview-edit-controls">
+          <div id="duration-counter">Original 0:00 ← Output 0:00</div>
+          <div class="preview-edit-actions">
+            <button id="btn-preview-edit" class="secondary" title="Toggle edited/original preview (P)" data-i18n-title="title.toggleEditedPreview" data-i18n="btn.previewEdit" aria-pressed="false">Preview: Edited</button>
+            <button id="btn-preview-around-cut" class="secondary" title="Play 3s before and after each cut" data-i18n-title="title.playAroundCut" data-i18n="btn.previewAroundCut">Around Cut</button>
+          </div>
+        </div>
+        <button id="btn-export-deleted" class="primary" data-i18n="btn.exportDeleted">Export Without Deleted</button>
+      </div>
+
+      <!-- Split video -->
+      <div id="panel-split" data-tab-panel="split" class="panel-section" role="tabpanel" aria-labelledby="tab-split">
+        <h4 data-i18n="label.splitTitle">Split Video</h4>
+        <div class="panel-fields">
+          <div class="panel-field"><label for="split-from"><span data-i18n="label.from">From</span></label><input id="split-from" type="text" placeholder="00:00:00.000" /></div>
+          <div class="panel-field"><label for="split-to"><span data-i18n="label.to">To</span></label><input id="split-to" type="text" placeholder="00:00:00.000" /></div>
+          <div class="panel-field"><label for="split-name"><span data-i18n="label.name">Name</span></label><input id="split-name" type="text" placeholder="part1.mp4" /></div>
+          <button id="btn-add-split" class="primary" data-i18n="btn.addDeleteRange">Add</button>
+        </div>
+        <ul id="split-list" class="panel-list" role="list"></ul>
+        <button id="btn-split-export" class="primary" data-i18n="btn.splitExport">Split &amp; Export</button>
+      </div>
+
+      <!-- A/V sync -->
+      <div id="panel-sync" data-tab-panel="sync" class="panel-section" role="tabpanel" aria-labelledby="tab-sync">
+        <h4 data-i18n="label.avsync">A/V Sync</h4>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.avsync">A/V Sync</div>
+          <div class="sync-stepper" id="avsync-row" data-i18n-title="title.avsync" title="Fix audio that is ahead of or behind the picture. Playback only; the file is not changed.">
+            <button id="btn-audio-earlier" class="icon" disabled="" aria-label="Audio earlier" title="Audio earlier" data-i18n-title="btn.audioEarlier" data-i18n="btn.audioEarlier">Audio earlier</button>
+            <input id="avsync-input" type="number" step="10" value="0" disabled="" aria-label="Audio delay in milliseconds (positive = audio later)" data-i18n-aria="label.avsyncMs">
+            <span class="avsync-unit" data-i18n="label.ms">ms</span>
+            <button id="btn-audio-later" class="icon" disabled="" aria-label="Audio later" title="Audio later" data-i18n-title="btn.audioLater" data-i18n="btn.audioLater">Audio later</button>
+            <button id="btn-avsync-reset" class="icon" disabled="" aria-label="Reset A/V sync" title="Reset" data-i18n-title="btn.avsyncReset" data-i18n="btn.avsyncReset">Reset</button>
+            <div id="avsync-suggestion" class="avsync-suggestion" role="status"></div>
+          </div>
+          <div class="avsync-note" data-i18n="note.avsyncPlaybackOnly">Applies to playback; use “Export with sync” to bake it into a file.</div>
+        </div>
+
+        <div class="sync-block">
+          <div class="sync-label" data-i18n="label.ranges">Ranges</div>
+          <div class="panel-fields">
+            <div class="panel-field"><label for="sync-from" data-i18n="label.from">From</label><input id="sync-from" type="text" placeholder="00:00:00.000" /></div>
+            <div class="panel-field"><label for="sync-to" data-i18n="label.to">To</label><input id="sync-to" type="text" placeholder="00:00:00.000" /></div>
+            <div class="panel-field sync-offset-field"><label for="sync-range-offset" data-i18n="label.rangeOffset">Offset</label><div class="sync-offset"><input id="sync-range-offset" type="number" step="10" value="0" /><span class="avsync-unit" data-i18n="label.ms">ms</span></div></div>
+            <button id="btn-sync-add-range" class="primary sync-add" data-i18n="btn.addRange">Add Range</button>
+          </div>
+          <ul id="sync-ranges-list" class="panel-list" role="list"></ul>
+          <div class="avsync-note" data-i18n="note.boundaryLatency">Range switching applies on seek and via player time-pos events; the periodic poll is only a safety fallback.</div>
+        </div>
+
+        <button id="btn-export-with-sync" class="primary sync-export" disabled="" data-i18n="btn.exportWithSync">Export with sync sound and video</button>
+        <label id="export-sync-apply-global-label" class="sync-export-global" style="display:inline-flex;align-items:center;gap:8px;margin-inline-start:14px;font-size:0.9rem;color:var(--text-muted);cursor:pointer;">
+          <input type="checkbox" id="export-sync-apply-global">
+          <span data-i18n="label.applyGlobalToExport">Apply global offset to entire exported file</span>
+        </label>
+      </div>
+
+      <!-- Ad features moved to dedicated Ads page (#ads-page) -->
+
       <!-- Compatibility badge -->
       <div id="compatibility-badge" role="status" aria-live="polite">
         <span id="compat-badge-text" class="font-semibold"></span>
         <span id="compat-badge-reason"></span>
       </div>
 
-      <!-- Export controls -->
+      <!-- Export settings -->
       <div class="export-controls panel-section" data-tab-panel="export" role="tabpanel" id="panel-export" aria-labelledby="tab-export">
-        <label for="export-encoder" data-i18n="label.encoder">Encoder</label>
-        <select id="export-encoder" data-i18n-aria="label.encoder">
-          <option value="copy" data-i18n="encoder.copy">Copy (lossless stream copy)</option>
-          <option value="x264" data-i18n="encoder.x264">x264 (H.264)</option>
-          <option value="x265" data-i18n="encoder.x265">x265 (H.265/HEVC)</option>
-          <option value="svtav1" data-i18n="encoder.svtav1">SVT-AV1</option>
-          <option value="vaapi" data-i18n="encoder.vaapi">VAAPI</option>
-          <option value="nvenc" data-i18n="encoder.nvenc">NVENC</option>
-        </select>
-
-        <label for="export-preset" data-i18n="label.preset">Preset</label>
-        <select id="export-preset" data-i18n-aria="label.preset">
-          <option value="fast" data-i18n="preset.fast">Fast</option>
-          <option value="medium" data-i18n="preset.medium">Medium</option>
-          <option value="slow" data-i18n="preset.slow">Slow</option>
-        </select>
-
-        <label for="export-dest" data-i18n="label.destination">Destination</label>
-        <input id="export-dest" type="text" placeholder="output.mp4" />
-
-        <div class="export-actions">
-          <button id="btn-export" class="primary" data-i18n="btn.export">Export</button>
-          <progress id="export-progress" value="0" max="100" style="display:none; width:100%; height:8px; margin:0 var(--space-2);"></progress>
-          <button id="export-cancel-btn" style="display:none; align-self:center;" data-i18n="btn.cancelExport">Cancel Export</button>
+        <div class="panel-fields">
+          <div class="panel-field"><label for="export-encoder" data-i18n="label.encoder">Encoder</label><select id="export-encoder" data-i18n-aria="label.encoder">
+            <option value="copy" data-i18n="encoder.copy">Copy (lossless stream copy)</option>
+            <option value="x264" data-i18n="encoder.x264">x264 (H.264)</option>
+            <option value="x265" data-i18n="encoder.x265">x265 (H.265/HEVC)</option>
+            <option value="svtav1" data-i18n="encoder.svtav1">SVT-AV1</option>
+            <option value="vaapi" data-i18n="encoder.vaapi">VAAPI</option>
+            <option value="nvenc" data-i18n="encoder.nvenc">NVENC</option>
+          </select></div>
+          <div class="panel-field"><label for="export-preset" data-i18n="label.preset">Preset</label><select id="export-preset" data-i18n-aria="label.preset">
+            <option value="fast" data-i18n="preset.fast">Fast</option>
+            <option value="medium" data-i18n="preset.medium">Medium</option>
+            <option value="slow" data-i18n="preset.slow">Slow</option>
+          </select></div>
+          <div class="panel-field"><label for="export-dest" data-i18n="label.destination">Destination</label><input id="export-dest" type="text" placeholder="output.mp4" /></div>
         </div>
         <button id="btn-save-project" data-i18n="btn.saveProject">Save Project</button>
         <button id="btn-load-project" data-i18n="btn.loadProject">Load Project</button>
@@ -273,6 +257,11 @@
 
     <div id="keyboard-hint" role="status" aria-live="polite" data-i18n="hint.keys">Space: play/pause • ←/→: step • ↑/↓: volume • J/K/L: transport • O: open • P: toggle preview • F: fullscreen • Esc: exit fullscreen • Ctrl+Z: undo • dbl-click time to edit</div>
     <div id="toast" role="alert" aria-live="assertive"></div>
+
+    <!-- Global export progress / cancellation UI (shown during any export,
+         regardless of which project tab is active). -->
+    <progress id="export-progress" value="0" max="100" style="display:none; position:fixed;inset-inline-start:50%;bottom:var(--space-6);transform:translateX(-50%);width:min(320px,90vw);height:8px;z-index:var(--z-toast);border-radius:4px;background:var(--bg);border:1px solid var(--border);"></progress>
+    <button id="export-cancel-btn" style="display:none; position:fixed;inset-inline-start:50%;bottom:calc(var(--space-6) + 14px);transform:translateX(-50%);z-index:var(--z-toast);" data-i18n="btn.cancelExport">Cancel Export</button>
 
     <!-- Drag & Drop indicator -->
     <div id="drag-indicator" role="region" aria-label="Drag and drop reordering" data-i18n-aria="aria.dragDrop">
@@ -331,8 +320,151 @@
         </div>
   </div>
 
+  <!-- Ads page: dedicated section for Ad Detection, Review, Evaluation & Export -->
+  <div id="ads-page" style="display:none; height:100%; overflow-y:auto; padding:var(--space-4);">
+    <header class="ads-page-header">
+      <button id="btn-back-ads" data-i18n="btn.back">Back</button>
+      <h1 data-i18n="label.adsManagerTitle">Ad Manager</h1>
+    </header>
 
-  <script type="module" src="/src/main.js"></script>
+    <div class="panel-tabs" role="tablist" aria-label="Ad sections">
+      <button class="panel-tab active" id="ads-tab-detect" data-tab="ad-detect" role="tab" aria-selected="true" aria-controls="ad-detect-section" data-i18n="label.adDetect">Ad Detection</button>
+      <button class="panel-tab" id="ads-tab-review" data-tab="ad-review" role="tab" aria-selected="false" aria-controls="ad-review-section" data-i18n="label.adReview">Ad Review</button>
+      <button class="panel-tab" id="ads-tab-eval" data-tab="ad-eval" role="tab" aria-selected="false" aria-controls="ad-eval-section" data-i18n="label.adEval">Ad Evaluation</button>
+      <button class="panel-tab" id="ads-tab-export" data-tab="ad-export" role="tab" aria-selected="false" aria-controls="ad-export-section" data-i18n="label.adExport">Ad Export</button>
+    </div>
+
+    <!-- Ad Detection -->
+    <section class="ads-section ads-tab-panel active" id="ad-detect-section" data-tab-panel="ad-detect" role="tabpanel" aria-labelledby="ads-tab-detect">
+      <div class="ad-detect-header">
+        <h4 data-i18n="label.adDetect">Ad Detection</h4>
+        <div class="ad-detect-controls">
+          <button id="btn-detect-ads" class="primary" data-i18n="btn.detectAds">Detect Ads</button>
+          <div class="ad-detect-options">
+            <label>
+              <input type="checkbox" id="ad-detect-use-audio" checked />
+              <span data-i18n="label.useAudio">Use Audio</span>
+            </label>
+            <label>
+              <input type="checkbox" id="ad-detect-use-logo" checked />
+              <span data-i18n="label.useLogo">Use Logo/Bumper</span>
+            </label>
+          </div>
+        </div>
+        <div id="ad-detect-progress" class="ad-detect-progress" style="display:none;">
+          <progress id="ad-detect-progress-bar" value="0" max="100"></progress>
+          <span id="ad-detect-status" data-i18n="status.detecting">Detecting ads...</span>
+        </div>
+        <div id="ad-detect-results" class="ad-detect-results" style="display:none;">
+          <h5 data-i18n="label.detectedAds">Detected Ads</h5>
+          <div id="ad-candidates-list" role="list"></div>
+          <div class="ad-detect-actions">
+            <button id="btn-ad-detect-confirm-all" class="primary" data-i18n="btn.confirmAll">Confirm All</button>
+            <button id="btn-ad-detect-clear" class="secondary" data-i18n="btn.clear">Clear</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ad Review (Human-in-the-loop) -->
+    <section class="ads-section ads-tab-panel" id="ad-review-section" data-tab-panel="ad-review" role="tabpanel" aria-labelledby="ads-tab-review">
+      <div class="ad-detect-header">
+        <h4 data-i18n="label.adReview">Ad Review</h4>
+        <div class="ad-detect-controls">
+          <div class="ad-detect-options">
+            <label>
+              <input type="checkbox" id="ad-review-show-confirmed" checked />
+              <span data-i18n="label.showConfirmed">Show confirmed ads</span>
+            </label>
+            <label>
+              <input type="checkbox" id="ad-review-show-pending" checked />
+              <span data-i18n="label.showPending">Show pending ads</span>
+            </label>
+          </div>
+          <button id="btn-ad-review-save-fingerprints" class="primary" data-i18n="btn.saveFingerprints">Save Confirmed as Fingerprints</button>
+        </div>
+        <div id="ad-review-progress" class="ad-detect-progress" style="display:none;">
+          <progress id="ad-review-progress-bar" value="0" max="100"></progress>
+          <span id="ad-review-status" data-i18n="status.reviewing">Reviewing ads...</span>
+        </div>
+        <div id="ad-review-results" class="ad-detect-results" style="display:block;">
+          <h5 data-i18n="label.adsToReview">Ads to Review</h5>
+          <div id="ad-review-list" role="list"></div>
+          <div class="ad-detect-actions">
+            <button id="btn-ad-review-confirm-all" class="primary" data-i18n="btn.confirmAll">Confirm All Pending</button>
+            <button id="btn-ad-review-clear-all" class="secondary" data-i18n="btn.clear">Clear All</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ad Evaluation (Ground Truth) -->
+    <section class="ads-section ads-tab-panel" id="ad-eval-section" data-tab-panel="ad-eval" role="tabpanel" aria-labelledby="ads-tab-eval">
+      <div class="ad-detect-header">
+        <h4 data-i18n="label.adEval">Ad Evaluation</h4>
+        <div class="ad-detect-controls">
+          <div class="ad-detect-options">
+            <label>
+              <input type="checkbox" id="ad-eval-use-truth" />
+              <span data-i18n="label.useGroundTruth">Use Ground Truth</span>
+            </label>
+            <label>
+              <input type="number" id="ad-eval-iou-threshold" value="0.5" min="0" max="1" step="0.1" />
+              <span data-i18n="label.iouThreshold">IoU Threshold</span>
+            </label>
+            <label>
+              <input type="number" id="ad-eval-duration" value="0" min="0" step="1" />
+              <span data-i18n="label.durationSec">Duration (sec)</span>
+            </label>
+          </div>
+          <button id="btn-ad-eval-load-truth" class="secondary" data-i18n="btn.loadTruth">Load Ground Truth</button>
+          <button id="btn-ad-eval-run" class="primary" data-i18n="btn.runEval">Run Evaluation</button>
+        </div>
+        <div id="ad-eval-progress" class="ad-detect-progress" style="display:none;">
+          <progress id="ad-eval-progress-bar" value="0" max="100"></progress>
+          <span id="ad-eval-status" data-i18n="status.evaluating">Evaluating...</span>
+        </div>
+        <div id="ad-eval-results" class="ad-detect-results" style="display:none;">
+          <h5 data-i18n="label.evalResults">Evaluation Results</h5>
+          <div id="ad-eval-metrics" class="eval-metrics"></div>
+          <div id="ad-eval-matches" class="eval-matches"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ad Export -->
+    <section class="ads-section ads-tab-panel" id="ad-export-section" data-tab-panel="ad-export" role="tabpanel" aria-labelledby="ads-tab-export">
+      <div class="ad-detect-header">
+        <h4 data-i18n="label.adExport">Ad Export</h4>
+        <div class="ad-detect-controls">
+          <div class="ad-detect-options">
+            <label>
+              <select id="ad-export-format">
+                <option value="ranges-json">Ranges JSON</option>
+                <option value="edl">EDL</option>
+                <option value="chapters">Chapters</option>
+                <option value="csv">CSV</option>
+                <option value="json">JSON</option>
+              </select>
+              <span data-i18n="label.exportFormat">Export Format</span>
+            </label>
+            <label>
+              <input type="text" id="ad-export-path" placeholder="Output file path" />
+              <span data-i18n="label.outputPath">Output Path</span>
+            </label>
+          </div>
+          <button id="btn-ad-export" class="primary" data-i18n="btn.exportAds">Export Ads</button>
+        </div>
+        <div id="ad-export-results" class="ad-detect-results" style="display:none;">
+          <h5 data-i18n="label.exportResult">Export Result</h5>
+          <div id="ad-export-message"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+
+<script type="module" src="/src/main.js"></script>
 
 </body>
 </html>

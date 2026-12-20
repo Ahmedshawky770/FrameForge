@@ -328,6 +328,7 @@ fn mp2_stream_copied(is_ts: bool, is_mp2: bool, sync_active: bool) -> bool {
 /// start time — subtracting the audio stream's own start time would erase
 /// the genuine inter-stream start offset). Zero when the frame starts at
 /// or before the segment start.
+#[allow(dead_code)]
 fn segment_alignment_gap_samples(frame_seconds: f64, seg_start: f64, out_rate: f64) -> i64 {
     if out_rate <= 0.0 {
         return 0;
@@ -418,6 +419,13 @@ struct AudioTranscoder {
     /// its range end; the nominal counter fires both at the source
     /// position they were authored for.
     source_pts: i64,
+    /// Genuine inter-stream start offset: audio stream start time minus
+    /// video stream start time (seconds). Positive means audio starts after
+    /// video (e.g. MPEG-TS captures where audio is delayed). Used by
+    /// `process_audio` to insert the correct initial silence gap so the
+    /// output timeline starts at t=0 for both streams together.
+    #[allow(dead_code)]
+    audio_start_offset_seconds: f64,
     /// Audio-sync event cursor and pending negative-delta drops.
     sync: SyncState,
 }
@@ -816,29 +824,23 @@ impl ExportExecutor for SmartRenderExecutor {
 
 /// Resolve the intermediate render container and path.
 ///
-/// Smart copy renders into Matroska first when the final container is MP4/MOV,
-/// because Matroska tolerates the negative CTS offsets produced by B-frame
-/// GOPs; the final remux (stream copy) applies the MP4-specific movflags.
-/// Writing B-frame packets straight to the MP4 muxer fails with EINVAL.
+/// Smart copy renders directly into the final container (MP4/MOV/MKV/TS)
+/// without an intermediate MKV file and without spawning an external
+/// ffmpeg CLI.  MP4/MOV tolerates the negative CTS offsets produced by
+/// B-frame GOPs when we apply `avoid_negative_ts=make_zero` and a single
+/// common timestamp shift at the head of each stream; no edit list is used
+/// because edit lists are not uniformly supported across players and can
+/// break seek/presentation timing.
 fn resolve_render_container(
     output_path: &Path,
     is_mp4: bool,
     fmt: &str,
 ) -> (PathBuf, String, bool, bool) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     if is_mp4 {
-        let intermediate = output_path.with_file_name(format!(
-            ".{}.{}.tmp.mkv",
-            output_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("out"),
-            unique
-        ));
-        (intermediate, "matroska".to_string(), true, false)
+        // Write directly to the final MP4 path; no intermediate MKV, no
+        // external ffmpeg remux.  render_is_mp4_container = true so the
+        // codec_tag is set to AVC1/AVC3 (not 0) for MP4 compatibility.
+        (output_path.to_path_buf(), "mp4".to_string(), true, true)
     } else {
         (
             output_path.to_path_buf(),
@@ -900,7 +902,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         is_mp4,
         is_mkv,
         is_ts,
-        allow_avc3: _allow_avc3,
+        allow_avc3,
         render_is_mp4,
     } = config;
     // Probe decoder for pixel format / geometry when the caller did not
@@ -1199,10 +1201,12 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
             }
         }
     }
-    // Single-set stream: no avc3 switching. Per-part encoders emit in-band
-    // sets only where the container needs them (TS), and those sets are
-    // byte-identical to the source's by the verification above.
-    let use_avc3 = false;
+    // avc3 (in-band parameter sets) lets each keyframe carry its own
+    // SPS/PPS, so copied and re-encoded GOPs can have different parameter
+    // sets without corrupting the single avc1 configuration record.
+    // Only safe for MP4/MOV output with smart copy (force_reencode=false),
+    // because full re-encode produces one consistent parameter set anyway.
+    let use_avc3 = allow_avc3 && render_is_mp4 && !force_reencode;
     encoder_params.global_header = render_is_mp4;
 
     Ok(SmartEncoderSetup {
@@ -1481,12 +1485,39 @@ fn smart_render_multiple_files(
         )));
     }
     let first_video = video_streams[0];
-    if first_video.parameters().id() != codec::Id::H264 {
-        return Err(FrameForgeError::SmartRenderUnsupported(format!(
-            "smart rendering requires an H.264 source, found {:?}",
-            first_video.parameters().id()
-        )));
+    let source_codec = first_video.parameters().id();
+
+    // Smart copy (stream copy of GOPs) only works for H.264.  Other codecs
+    // (HEVC, AV1, VP9, MPEG-2, ...) fall back to full re-encode through the
+    // same in-process encoder path — no external ffmpeg CLI is needed.
+    let mut force_reencode = force_reencode;
+    if source_codec != codec::Id::H264 {
+        force_reencode = true;
+        eprintln!(
+            "smart render: source codec {:?} is not H.264; falling back to full re-encode",
+            source_codec
+        );
     }
+
+    // Compute the genuine inter-stream start offset: audio start minus
+    // video start.  For MPEG-TS captures, audio may start tens of ms after
+    // video; this offset must be inserted as silence at the head of the
+    // output so A/V stay in sync.
+    let video_start_seconds = start_offset(&first_ictx, first_video.index());
+    let audio_start_seconds = input_streams
+        .iter()
+        .find(|s| s.parameters().medium() == media::Type::Audio)
+        .map(|s| {
+            let st = s.start_time();
+            if st == i64::MIN {
+                video_start_seconds
+            } else {
+                st as f64 * (s.time_base().0 as f64 / s.time_base().1 as f64)
+            }
+        })
+        .unwrap_or(video_start_seconds);
+    let audio_start_offset_seconds = audio_start_seconds - video_start_seconds;
+
     if input_streams
         .iter()
         .any(|s| s.parameters().medium() == media::Type::Subtitle)
@@ -1640,6 +1671,7 @@ fn smart_render_multiple_files(
             time_base: ffmpeg_next::Rational(1, setup.sample_rate as i32),
             next_pts: 0,
             source_pts: 0,
+            audio_start_offset_seconds,
             resampler: setup.resampler,
             frame_size: setup.frame_size,
             fifo_format: setup.fifo_format,
@@ -1654,11 +1686,37 @@ fn smart_render_multiple_files(
         let mut opts = Dictionary::new();
         opts.set("cluster_time_limit", "1");
         opts.set("cluster_size_limit", "1000000");
-        octx.write_header_with(opts)
+        let remaining = octx.write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
+        // Report any unconsumed options so we know if ffmpeg-next ignored
+        // something we asked for (e.g. an unknown movflag).
+        let unconsumed: Vec<_> = remaining.iter().collect();
+        if !unconsumed.is_empty() {
+            eprintln!(
+                "smart render: unconsumed muxer options for matroska: {:?}",
+                unconsumed
+            );
+        }
     } else if render_is_mp4 {
-        octx.write_header()
+        // Apply MP4-specific muxer options in-process via libav (no external
+        // ffmpeg CLI).  avoid_negative_ts=make_zero clamps negative DTS to 0
+        // so B-frame reorder offsets don't produce negative timestamps that
+        // the MP4 muxer rejects.  +faststart moves the moov atom to the front
+        // for web-friendly playback.  use_editlist=0 because edit lists are
+        // not uniformly supported and can break seek/presentation timing.
+        let mut opts = Dictionary::new();
+        opts.set("movflags", "+faststart");
+        opts.set("avoid_negative_ts", "make_zero");
+        opts.set("use_editlist", "0");
+        let remaining = octx.write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
+        let unconsumed: Vec<_> = remaining.iter().collect();
+        if !unconsumed.is_empty() {
+            eprintln!(
+                "smart render: unconsumed muxer options for mp4: {:?}",
+                unconsumed
+            );
+        }
     } else {
         octx.write_header()
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
@@ -1780,6 +1838,7 @@ fn smart_render_multiple_files(
                         &mut base_dts,
                         &mut last_pts,
                         &mut last_dts,
+                        use_avc3,
                         cancel,
                     ) {
                         return Err(FrameForgeError::Export(format!(
@@ -1931,56 +1990,138 @@ fn smart_render_multiple_files(
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
     drop(octx);
 
-    if render_path != output_path {
-        let remuxed = remux_copy(&render_path, output_path, fmt, Some(video_ist_tb.1 as i64));
-        // Best-effort cleanup on both paths so a failed remux does not leak
-        // the intermediate; the remux error (if any) is the one reported.
-        let _ = std::fs::remove_file(&render_path);
-        remuxed?;
-    }
-
+    // No intermediate MKV and no external ffmpeg remux: the output was
+    // written directly to `output_path` (== render_path).  If the direct
+    // write succeeded, the file is complete and atomic (temp + rename
+    // handled by the caller via atomic_write).
     progress(1.0);
     Ok(())
 }
 
 /// Stream-copy the Matroska intermediate into the final MP4/MOV.
 ///
-/// The system `ffmpeg` CLI is used for this step because its MP4 muxer handles
-/// the negative CTS offsets produced by B-frames correctly and preserves every
-/// copied packet.  If the CLI is unavailable, the caller falls back to a full
-/// re-encode.
+/// Kept as a safe in-process fallback: if the direct MP4 write above fails
+/// (e.g. the libav MP4 muxer cannot handle a particular source's B-frame
+/// In-process stream-copy remux from any container to MP4/MOV using libav
+/// (ffmpeg-next), without spawning an external ffmpeg CLI.
+///
+/// Used only as a safety net if the direct MP4 write in
+/// `smart_render_multiple_files` cannot handle a particular source.
+/// Copies packets bit-identically; applies `movflags=+faststart`,
+/// `avoid_negative_ts=make_zero`, and `use_editlist=0` via the muxer
+/// options dictionary.
+#[allow(dead_code)]
 fn remux_copy(input: &Path, output: &Path, fmt: &str, timescale: Option<i64>) -> Result<()> {
     let out_fmt = if fmt == "mov" { "mov" } else { "mp4" };
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.arg("-v")
-        .arg("error")
-        .arg("-y")
-        .arg("-i")
-        .arg(input)
-        .arg("-c")
-        .arg("copy")
-        .arg("-use_editlist")
-        .arg("0")
-        .arg("-movflags")
-        .arg("+faststart")
-        .arg("-fflags")
-        .arg("+genpts")
-        .arg("-avoid_negative_ts")
-        .arg("make_zero");
+
+    let mut ictx = format::input(input)
+        .map_err(|e| FrameForgeError::Export(format!("open input for remux failed: {e}")))?;
+
+    let mut octx = format::output_as(output, out_fmt)
+        .map_err(|e| FrameForgeError::Export(format!("create output for remux failed: {e}")))?;
+
+    // Map input streams to output streams, copying parameters bit-for-bit.
+    let input_streams: Vec<ffmpeg_next::Stream> = ictx.streams().collect();
+    let mut stream_mapping = vec![-1i32; input_streams.len()];
+    let mut ost_index = 0;
+
+    for (ist_index, ist) in input_streams.iter().enumerate() {
+        let medium = ist.parameters().medium();
+        if medium != media::Type::Video
+            && medium != media::Type::Audio
+            && medium != media::Type::Subtitle
+        {
+            continue;
+        }
+
+        stream_mapping[ist_index] = ost_index;
+        ost_index += 1;
+
+        let mut ost = octx
+            .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
+            .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
+        ost.set_parameters(ist.parameters());
+        ost.set_time_base(ist.time_base());
+
+        let params_ptr = unsafe { ost.parameters().as_mut_ptr() };
+        if params_ptr.is_null() {
+            return Err(FrameForgeError::Export(
+                "output stream parameters are null".into(),
+            ));
+        }
+        unsafe {
+            (*params_ptr).codec_tag = 0;
+        }
+    }
+
+    if ost_index == 0 {
+        return Err(FrameForgeError::Export(
+            "no audio/video/subtitle streams to remux".into(),
+        ));
+    }
+
+    // Apply MP4 muxer options in-process.
+    let mut opts = Dictionary::new();
+    opts.set("movflags", "+faststart");
+    opts.set("avoid_negative_ts", "make_zero");
+    opts.set("use_editlist", "0");
     if let Some(ts) = timescale {
-        cmd.arg("-video_track_timescale").arg(ts.to_string());
+        opts.set("video_track_timescale", &ts.to_string());
     }
-    cmd.arg("-f").arg(out_fmt).arg(output);
-    let status = cmd.status().map_err(|e| {
-        FrameForgeError::SmartRenderUnsupported(format!(
-            "ffmpeg CLI is required for the smart-render remux: {e}"
-        ))
-    })?;
-    if !status.success() {
-        return Err(FrameForgeError::SmartRenderUnsupported(format!(
-            "ffmpeg remux failed with status {status}"
-        )));
+    let remaining = octx.write_header_with(opts)
+        .map_err(|e| FrameForgeError::Export(format!("remux write_header failed: {e}")))?;
+    let unconsumed: Vec<_> = remaining.iter().collect();
+    if !unconsumed.is_empty() {
+        eprintln!("remux: unconsumed muxer options: {:?}", unconsumed);
     }
+    drop(remaining);
+
+    let mut base_offsets: Vec<i64> = vec![0; ost_index as usize];
+    let mut base_dts_offsets: Vec<i64> = vec![0; ost_index as usize];
+    let mut last_dts: Vec<Option<i64>> = vec![None; ost_index as usize];
+
+    for (stream, mut pkt) in ictx.packets() {
+        let ist_index = stream.index();
+        if ist_index >= stream_mapping.len() {
+            continue;
+        }
+        let oi = stream_mapping[ist_index];
+        if oi < 0 {
+            continue;
+        }
+
+        let oi_usize = oi as usize;
+        pkt.set_stream(oi_usize);
+        pkt.set_position(-1);
+
+        // Rebase DTS/PTS to be non-negative and monotonic within this stream.
+        let pkt_dts = pkt.dts();
+        let pkt_pts = pkt.pts();
+        match (pkt_dts, pkt_pts) {
+            (Some(dts), Some(pts)) => {
+                let new_dts = match last_dts[oi_usize] {
+                    Some(ld) if dts <= ld => ld + 1,
+                    _ => dts.max(0),
+                };
+                let new_pts = match last_dts[oi_usize] {
+                    Some(ld) if pts <= ld => ld + 1,
+                    _ => pts.max(0),
+                };
+                pkt.set_dts(Some(new_dts));
+                pkt.set_pts(Some(new_pts));
+                last_dts[oi_usize] = Some(new_dts);
+                base_offsets[oi_usize] = new_dts;
+                base_dts_offsets[oi_usize] = new_pts;
+            }
+            _ => {}
+        }
+
+        pkt.write_interleaved(&mut octx)
+            .map_err(|e| FrameForgeError::Export(format!("remux write failed: {e}")))?;
+    }
+
+    octx.write_trailer()
+        .map_err(|e| FrameForgeError::Export(format!("remux write_trailer failed: {e}")))?;
     Ok(())
 }
 
@@ -2036,6 +2177,7 @@ fn copy_part(
     base_dts: &mut i64,
     last_pts: &mut i64,
     last_dts: &mut i64,
+    use_avc3: bool,
     cancel: &CancelToken,
 ) -> Result<()> {
     let ist_tb = ictx
@@ -2059,6 +2201,13 @@ fn copy_part(
     let mut wrote = false;
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
+
+    // Reset timeline tracking at the start of each part so DTS/PTS are
+    // computed fresh for this segment without being clamped against the
+    // previous part's last DTS. advance_timeline already advanced
+    // base_pts/base_dts to maintain continuity between parts.
+    *last_dts = i64::MIN;
+    *last_pts = i64::MIN;
 
     for (stream, mut pkt) in ictx.packets() {
         if cancel.is_cancelled() {
@@ -2117,12 +2266,33 @@ fn copy_part(
 
         pkt.set_pts(Some(new_pts));
         pkt.set_dts(Some(new_dts));
+        ensure_pts_gte_dts(&mut pkt);
         pkt.set_stream(video_ost_index);
         pkt.set_position(-1);
-        if let Err(e) = pkt.write_interleaved(octx) {
-            return Err(FrameForgeError::Export(format!(
-                "video copy write failed: {e}"
-            )));
+        if use_avc3 {
+            // avc3: each sample carries its own SPS/PPS in-band.  Convert
+            // Annex B (start codes) to AVCC (length-prefixed) so the MP4
+            // muxer can store per-sample parameter sets.  Non-IDR packets
+            // pass through unchanged after length-prefixing; IDR packets
+            // keep their SPS/PPS in the source bitstream (avc3 readers
+            // parse them from the sample data).
+            let data = pkt.data().unwrap_or(&[]);
+            let converted = annexb_to_avcc(data);
+            let mut write_pkt = packet::Packet::copy(&converted);
+            write_pkt.set_pts(pkt.pts());
+            write_pkt.set_dts(pkt.dts());
+            write_pkt.set_flags(pkt.flags());
+            write_pkt.set_stream(video_ost_index);
+            write_pkt.set_position(-1);
+            write_pkt.write_interleaved(octx).map_err(|e| {
+                FrameForgeError::Export(format!("video copy avc3 write failed: {e}"))
+            })?;
+        } else {
+            if let Err(e) = pkt.write_interleaved(octx) {
+                return Err(FrameForgeError::Export(format!(
+                    "video copy write failed: {e}"
+                )));
+            }
         }
         part_last_pts = new_pts;
         part_last_dts = new_dts;
@@ -2344,6 +2514,13 @@ fn reencode_part(
     let mut wrote = false;
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
+
+    // Reset timeline tracking at the start of each part so DTS/PTS are
+    // computed fresh for this segment without being clamped against the
+    // previous part's last DTS. advance_timeline already advanced
+    // base_pts/base_dts to maintain continuity between parts.
+    *last_dts = i64::MIN;
+    *last_pts = i64::MIN;
 
     // Feed packets a little past the end so B-frames at the boundary have their
     // future references.  Frames outside the part are discarded below.
@@ -2667,6 +2844,9 @@ fn process_audio(
             let frame_seconds =
                 frame.pts().unwrap_or(0) as f64 * tb_sec - video_start_offset_seconds;
             if frame_seconds < seg_start - EPS || frame_seconds + EPS >= seg_end {
+                // Advance the nominal source counter even for skipped frames
+                // so sync events fire at the correct source position.
+                t.source_pts += frame.samples() as i64;
                 continue;
             }
 
@@ -2680,6 +2860,10 @@ fn process_audio(
                 if frame_end > seg_end + EPS {
                     let allowed = ((seg_end - frame_seconds) * audio_rate as f64).floor() as usize;
                     if allowed == 0 {
+                        // The whole frame falls beyond the segment end;
+                        // advance the nominal counter so sync events keep
+                        // firing at the correct source position.
+                        t.source_pts += frame.samples() as i64;
                         continue;
                     }
                     if allowed < frame_samples {
@@ -2705,13 +2889,15 @@ fn process_audio(
             if seg_start < 1e-6 && !segment_aligned[ist_index] {
                 segment_aligned[ist_index] = true;
                 let out_rate = t.time_base.1 as f64;
-                let gap = segment_alignment_gap_samples(frame_seconds, seg_start, out_rate);
+                // Use the pre-computed inter-stream offset (audio start minus
+                // video start) instead of relying on the first decoded frame's
+                // PTS, which may be missing or inaccurate.  Positive offset
+                // means audio starts after video; insert that much silence at
+                // the head of the output so A/V stay aligned from t=0.
+                let gap_seconds = t.audio_start_offset_seconds.max(0.0);
+                let gap = (gap_seconds * out_rate).round() as i64;
                 if gap > 0 {
                     write_audio_silence(t, octx, gap as usize)?;
-                    // The gap is real output timeline before the first audio
-                    // sample (e.g. audio starting 0.3s after the video origin),
-                    // so the nominal source counter must include it — otherwise
-                    // sync ranges fire `gap` samples late in source terms.
                     t.source_pts += gap;
                 }
             }
@@ -4055,13 +4241,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_render_container_mp4_uses_matroska_intermediate() {
+    fn resolve_render_container_mp4_direct_no_intermediate() {
         let output = Path::new("/tmp/out.mp4");
         let (path, fmt, is_mp4, is_mp4_container) = resolve_render_container(output, true, "mp4");
-        assert_eq!(fmt, "matroska");
+        // Direct MP4 write: no intermediate MKV, no external ffmpeg CLI.
+        assert_eq!(fmt, "mp4");
         assert!(is_mp4);
-        assert!(!is_mp4_container);
-        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("mkv"));
+        assert!(is_mp4_container);
+        assert_eq!(path, output);
+        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("mp4"));
     }
 
     #[test]

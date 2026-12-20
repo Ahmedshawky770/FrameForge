@@ -9,6 +9,11 @@ serde = { workspace = true, features = ["derive"] }
 tauri = { workspace = true }
 frameforge-core-types = { path = "../core-types" }
 frameforge-mpv-adapter = { path = "../mpv-adapter" }
+frameforge-scrub-engine = { path = "../scrub-engine" }
+ffmpeg-next = { workspace = true }
+image = { version = "0.25", features = ["png"] }
+png = "0.17"
+base64 = "0.22"
 
 [lib]
 path = "src/lib.rs"

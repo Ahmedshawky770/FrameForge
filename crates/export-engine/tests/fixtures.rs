@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+![allow(dead_code)]
 //! Test-only fixture generation using libav (ffmpeg-next), never the CLI.
 //!
 //! Fixtures plan:
@@ -20,7 +20,7 @@ pub fn gen_video(
     vfr: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     gen_impl(
-        path, frames, gop, start_time, vfr, false, None, None, false, None, None, false,
+        path, frames, gop, start_time, vfr, false, None, None, false, None, None,
     )
 }
 
@@ -43,7 +43,6 @@ pub fn gen_video_profile(
         false,
         None,
         None,
-        false,
     )
 }
 
@@ -54,28 +53,7 @@ pub fn gen_av(
     start_time: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     gen_impl(
-        path, frames, gop, start_time, false, true, None, None, false, None, None, false,
-    )
-}
-
-/// Like [`gen_av`] but the audio tone frequency steps once per second
-/// (200 Hz + 100 Hz × second index, phase-continuous), so a test can tell
-/// *which source second* is sounding at any output position. 30 fps video;
-/// rendered length is `seconds` seconds.
-pub fn gen_av_second_tones(path: &Path, seconds: usize) -> Result<(), Box<dyn std::error::Error>> {
-    gen_impl(
-        path,
-        seconds * 30,
-        50,
-        0.0,
-        false,
-        true,
-        None,
-        None,
-        false,
-        None,
-        None,
-        true,
+        path, frames, gop, start_time, false, true, None, None, false, None, None,
     )
 }
 
@@ -166,7 +144,6 @@ pub fn gen_video_open_gop(
         true,
         Some("fast"),
         Some("open-gop=1:bframes=3:weightp=1"),
-        false,
     )
 }
 
@@ -187,7 +164,6 @@ pub fn gen_video_fast(
         false,
         Some("fast"),
         Some("weightp=0:weightb=0:bframes=0"),
-        false,
     )
 }
 
@@ -204,7 +180,6 @@ fn gen_impl(
     open_gop: bool,
     preset: Option<&str>,
     x264_params: Option<&str>,
-    second_tones: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg_next::init()?;
     ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
@@ -307,7 +282,6 @@ fn gen_impl(
         (audio_stream_index.take(), audio_opened.take())
     {
         let mut sample_pts: i64 = 0;
-        let mut tone_phase: f64 = 0.0;
         let duration_frames = (frames as f64 / 30.0).ceil() as usize;
         let total_samples = duration_frames * 48000;
         let mut encoded = 0usize;
@@ -324,13 +298,7 @@ fn gen_impl(
                 unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, samples) };
             for (i, s) in samples_slice.iter_mut().enumerate() {
                 let t = (sample_pts + i as i64) as f32 / 48000.0;
-                if second_tones {
-                    let freq = 200.0 + 100.0 * t.floor() as f64;
-                    tone_phase += 2.0 * std::f64::consts::PI * freq / 48000.0;
-                    *s = tone_phase.sin() as f32 * 0.2;
-                } else {
-                    *s = (t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.2;
-                }
+                *s = (t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.2;
             }
             audio.set_pts(Some(sample_pts));
             sample_pts += samples as i64;
@@ -478,77 +446,4 @@ pub fn gen_ts_mp2(path: &Path, frames: usize, audio_late: f64) {
         pkt.write_interleaved(&mut octx).unwrap();
     }
     octx.write_trailer().unwrap();
-}
-
-pub fn tb() -> frameforge_core_types::Timebase {
-    frameforge_core_types::Timebase::new(1, 1_000_000)
-}
-
-pub fn ts(s: f64) -> frameforge_core_types::Timestamp {
-    frameforge_core_types::Timestamp::from_seconds(s, tb())
-}
-
-pub fn make_edl(
-    path: &Path,
-    start: f64,
-    end: f64,
-    mode: frameforge_core_types::ExportMode,
-) -> frameforge_core_types::Edl {
-    use frameforge_core_types::{
-        Clip, Container, Edl, ExportSettings, Segment, SourceId, TimeRange, Track, TrackKind,
-    };
-    Edl {
-        version: 1,
-        clips: vec![Clip {
-            id: SourceId(1),
-            path: path.to_path_buf(),
-            segments: vec![Segment {
-                range: TimeRange::new(ts(start), ts(end)),
-                source_id: SourceId(1),
-            }],
-        }],
-        tracks: vec![Track {
-            kind: TrackKind::Video,
-            enabled: true,
-            index: Some(0),
-            name: "V".into(),
-            height: 80.0,
-            muted: false,
-            solo: false,
-            locked: false,
-            items: vec![],
-        }],
-        export: ExportSettings {
-            mode,
-            preset: "fast".into(),
-            container: Container::Mp4,
-            vcodec: None,
-            acodec: None,
-            width: None,
-            height: None,
-            fps_num: None,
-            fps_den: None,
-            audio_sample_rate: None,
-            audio_channels: None,
-            destination: std::path::PathBuf::new(),
-        },
-    }
-}
-
-pub fn make_edl_streamcopy(path: &Path, start: f64, end: f64) -> frameforge_core_types::Edl {
-    make_edl(
-        path,
-        start,
-        end,
-        frameforge_core_types::ExportMode::StreamCopy,
-    )
-}
-
-pub fn make_edl_reencode(path: &Path, start: f64, end: f64) -> frameforge_core_types::Edl {
-    make_edl(
-        path,
-        start,
-        end,
-        frameforge_core_types::ExportMode::Reencode,
-    )
 }

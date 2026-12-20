@@ -1,4 +1,4 @@
-use crate::state::{CompatibilityInfo, ExportState};
+use crate::state::{CompatibilityInfo, ExportState, ProjectState};
 use frameforge_core_types::{
     Clip, Container, Edl, ExportMode, ExportSettings, ItemId, Segment, SourceId, TimeRange,
     Timebase, TimelineItem, Timestamp, Track, TrackKind,
@@ -1581,6 +1581,68 @@ mod tests {
         );
     }
 
+    // ========================================================================
+    // Ad Detection Commands
+    // ========================================================================
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdDetectConfig {
+        pub min_ad_duration_sec: f64,
+        pub max_ad_duration_sec: f64,
+        pub periodicity_sec: f64,
+        pub periodicity_tolerance_sec: f64,
+        pub min_cluster_size: usize,
+        pub max_cluster_size: usize,
+        pub black_threshold: u8,
+        pub scene_change_threshold: f64,
+        pub silence_rms_threshold: f64,
+        pub loudness_jump_threshold: f64,
+        pub weight_black: f32,
+        pub weight_scene: f32,
+        pub weight_silence: f32,
+        pub weight_loudness: f32,
+        pub weight_logo: f32,
+    }
+
+    impl Default for AdDetectConfig {
+        fn default() -> Self {
+            Self {
+                min_ad_duration_sec: 30.0,
+                max_ad_duration_sec: 480.0,
+                periodicity_sec: 1500.0,
+                periodicity_tolerance_sec: 600.0,
+                min_cluster_size: 2,
+                max_cluster_size: 4,
+                black_threshold: 22,
+                scene_change_threshold: 35.0,
+                silence_rms_threshold: 0.018,
+                loudness_jump_threshold: 0.05,
+                weight_black: 1.0,
+                weight_scene: 1.5,
+                weight_silence: 1.0,
+                weight_loudness: 2.0,
+                weight_logo: 3.0,
+            }
+        }
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdCandidate {
+        pub start_sec: f64,
+        pub end_sec: f64,
+        pub confidence: f32,
+        pub signals: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdDetectionResult {
+        pub candidates: Vec<AdCandidate>,
+        pub duration_sec: f64,
+        pub video_codec: String,
+        pub audio_codec: String,
+    }
+
+
     #[tokio::test]
     async fn split_video_cuts_frame_accurately() {
         // Generate a 6s source whose keyframes are sparse (default GOP), so
@@ -1662,4 +1724,72 @@ mod tests {
         assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ========================================================================
+// Delete Range Management Commands
+// ========================================================================
+
+#[derive(Debug, serde::Deserialize)]
+pub struct AddDeleteRangesInput {
+    pub ranges: Vec<(f64, f64)>,
+}
+
+#[command]
+pub async fn project_add_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+    input: AddDeleteRangesInput,
+) -> Result<(), String> {
+    if input.ranges.is_empty() {
+        return Err("no ranges provided".into());
+    }
+    
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project.add_delete_ranges(input.ranges).map_err(|e| e.to_string())
+}
+
+#[command]
+pub async fn project_get_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<Vec<(f64, f64)>, String> {
+    let project = project_state.lock().map_err(|e| e.to_string())?;
+    Ok(project.get_delete_ranges())
+}
+
+#[command]
+pub async fn project_remove_delete_range(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+    index: usize,
+) -> Result<(), String> {
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project.remove_delete_range(index).map_err(|e| e.to_string())
+}
+
+#[command]
+pub async fn project_clear_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<(), String> {
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project.clear_delete_ranges();
+    Ok(())
+}
+
+/// Get project metadata (source path, duration, delete ranges)
+#[command]
+pub async fn project_get_info(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<ProjectInfo, String> {
+    let project = project_state.lock().map_err(|e| e.to_string())?;
+    Ok(ProjectInfo {
+        source_path: project.source_path.clone(),
+        duration: project.duration,
+        delete_ranges: project.get_delete_ranges(),
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ProjectInfo {
+    pub source_path: Option<String>,
+    pub duration: f64,
+    pub delete_ranges: Vec<(f64, f64)>,
 }

@@ -1,7 +1,7 @@
 use crate::setup;
 use crate::state::{WaylandState, WindowXidState};
 use frameforge_mpv_adapter::MpvPlayer;
-use frameforge_tauri_plugin_player::PlayerState;
+use frameforge_tauri_plugin_player::{PlayerState, extract_thumbnail as plugin_extract_thumbnail};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{command, State, WebviewWindow};
@@ -266,3 +266,23 @@ pub async fn player_clear_window(handle: State<'_, Arc<Mutex<MpvPlayer>>>) -> Re
     p.clear_window();
     Ok(())
 }
+
+/// Extract a thumbnail (base64 PNG) from a video file at a specific timestamp.
+#[command]
+pub async fn extract_thumbnail(
+    path: String,
+    timestamp_sec: f64,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<String, String> {
+    let width = width.unwrap_or(160);
+    let height = height.unwrap_or(90);
+    
+    tokio::task::spawn_blocking(move || {
+        plugin_extract_thumbnail(&path, timestamp_sec, width, height)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("extract_thumbnail task failed: {e}"))?
+}
+

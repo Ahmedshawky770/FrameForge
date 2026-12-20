@@ -14,6 +14,7 @@ frameforge-core-types = { path = "../../crates/core-types" }
 frameforge-edit-engine = { path = "../../crates/edit-engine" }
 frameforge-export-engine = { path = "../../crates/export-engine" }
 frameforge-media-probe = { path = "../../crates/media-probe" }
+frameforge-ad-detector = { path = "../../crates/ad-detector" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["time", "sync"] }

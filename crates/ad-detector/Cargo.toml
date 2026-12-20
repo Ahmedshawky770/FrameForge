@@ -1,0 +1,20 @@
+[package]
+name = "frameforge-ad-detector"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+frameforge-core-types = { path = "../core-types" }
+frameforge-media-probe = { path = "../media-probe" }
+ffmpeg-next = { workspace = true }
+thiserror = { workspace = true }
+num-rational = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+
+[[bin]]
+name = "detect-ads"
+path = "src/bin/detect_ads.rs"

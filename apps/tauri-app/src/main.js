@@ -1,4 +1,5 @@
     import { invoke } from '@tauri-apps/api/core';
+    import { listen } from '@tauri-apps/api/event';
     import { translate } from './lib/i18n.js';
     import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from './lib/time.js';
     import { buildEdl, toImportClips } from './lib/edl.js';
@@ -222,6 +223,7 @@
     let seekInvokeResolved = false;
     let preSeekTime = 0;
     let prevIsPlaying = false;
+    let adReviewCandidates = [];
     let seekChain = Promise.resolve();
     let isScrubbing = false;
 
@@ -1206,10 +1208,8 @@
 
     function setExportBusy(busy) {
       exportInProgress = busy;
-      const btn = document.getElementById('btn-export');
       const prog = document.getElementById('export-progress');
       const cancelBtn = document.getElementById('export-cancel-btn');
-      if (btn) btn.disabled = busy;
       if (prog) prog.style.display = busy ? 'block' : 'none';
       if (cancelBtn) cancelBtn.style.display = busy ? 'inline' : 'none';
       if (prog) prog.value = 0;
@@ -1253,53 +1253,7 @@
           stopExportPoll();
         }
       } catch (e) {
-        // Progress polling failure is non-fatal; runExport owns error reporting.
-      }
-    }
-
-    /**
-     * Run the export against an already-chosen destination.
-     * Shows a live progress bar while the backend command runs.
-     */
-    async function runExport(dest) {
-      if (exportInProgress) return;
-      const _encoder = document.getElementById('export-encoder').value || 'x264';
-      const preset = document.getElementById('export-preset').value || 'fast';
-
-      setExportBusy(true);
-      startExportPoll();
-
-      try {
-        const edl = buildEdl({
-          clips: toImportClips(projectClips),
-          mode: _encoder === 'copy' ? 'stream-copy' : 'reencode',
-          preset: preset,
-          destination: dest,
-        });
-        const edlJson = JSON.stringify(edl);
-
-        await invoke('project_export', {
-          edlJson: edlJson,
-          outputPath: dest,
-          encoderPref: _encoder,
-          qualityPreset: preset,
-        });
-
-        // Command resolved successfully; ensure progress reads 100%.
-        stopExportPoll();
-        const prog = document.getElementById('export-progress');
-        if (prog) {
-          prog.value = 100;
-          prog.setAttribute('aria-valuenow', 100);
-        }
-        const name = document.getElementById('export-dest').value || dest;
-        const encoder = await exportEncoderLabel();
-        toast(t('msg.export-complete', { name }) + (encoder ? ' \u2022 ' + encoder : ''));
-      } catch (e) {
-        stopExportPoll();
-        toast(t('msg.export-failed', { error: e }));
-      } finally {
-        setExportBusy(false);
+        // Progress polling failure is non-fatal; the export owner reports errors.
       }
     }
 
@@ -1317,13 +1271,6 @@
         if (destInput) destInput.value = dest;
       }
       return dest;
-    }
-
-    async function doExport() {
-      if (exportInProgress) return;
-      const dest = await resolveExportDest();
-      if (!dest) return; // user cancelled the dialog
-      await runExport(dest);
     }
 
     // Export with the audio-sync plan baked into the file (global + ranges).
@@ -2095,8 +2042,7 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       }
       async function initExportButtons() {
-      // Export buttons
-      on('btn-export', 'click', doExport);
+      // Export buttons (section-specific handlers are wired per-section).
       document.getElementById('btn-open-empty')?.addEventListener('click', () => document.getElementById('btn-open')?.click());
       document.getElementById('btn-undo')?.addEventListener('click', undo);
       document.getElementById('btn-redo')?.addEventListener('click', redo);
@@ -2184,7 +2130,260 @@ const elsPlaceholder = document.getElementById('placeholder');
         try { await invoke('player_play_pause'); await refreshState(); }
         catch (e) { reportInvokeError('player_play_pause', e); }
       });
+      }
 
+      async function initAdDetection() {
+      // Ad Detection tab
+      const btnDetectAds = document.getElementById('btn-detect-ads');
+      const adDetectProgress = document.getElementById('ad-detect-progress');
+      const adDetectProgressBar = document.getElementById('ad-detect-progress-bar');
+      const adDetectStatus = document.getElementById('ad-detect-status');
+      const adDetectResults = document.getElementById('ad-detect-results');
+      const adCandidatesList = document.getElementById('ad-candidates-list');
+      const btnConfirmAll = document.getElementById('btn-ad-detect-confirm-all');
+      const btnClear = document.getElementById('btn-ad-detect-clear');
+
+      // Listen for ad detection progress events from the Rust backend
+      try {
+        await listen('ad-detect-progress', (event) => {
+          const pct = event.payload?.progress ?? 0;
+          if (adDetectProgressBar) {
+            adDetectProgressBar.value = Math.round(pct);
+          }
+        });
+      } catch (e) {
+        // listen may not be available in all Tauri versions; progress bar stays static
+      }
+
+      let currentCandidates = [];
+
+      btnDetectAds?.addEventListener('click', async () => {
+        if (!currentFile) {
+          toast(t('msg.noFileLoaded'));
+          return;
+        }
+        
+        // Show progress
+        adDetectProgress.style.display = 'block';
+        adDetectResults.style.display = 'none';
+        adDetectProgressBar.value = 0;
+        adDetectStatus.textContent = t('status.detecting');
+        btnDetectAds.disabled = true;
+        
+        try {
+          const config = {
+            min_ad_duration_sec: 30,
+            max_ad_duration_sec: 480,
+            black_threshold: 22,
+            scene_change_threshold: 35,
+            silence_rms_threshold: 0.018,
+            loudness_jump_threshold: 0.05,
+            confidence_threshold: 0.60,
+            min_black_run_sec: 0.5,
+            weight_black: 1.0,
+            weight_scene: 1.5,
+            weight_silence: 1.0,
+            weight_loudness: 2.0,
+            weight_logo: 3.0,
+            weight_cc: 0.10,
+            weight_fingerprint: 0.40,
+            logo_change_threshold: 25,
+            weight_aspect: 0.05,
+          };
+          
+            const result = await invoke('detect_ads', {
+              sourcePath: currentFile,
+              config: {
+                minAdDurationSec: config.min_ad_duration_sec,
+                maxAdDurationSec: config.max_ad_duration_sec,
+                confidenceThreshold: config.confidence_threshold,
+                blackThreshold: config.black_threshold,
+                minBlackRunSec: config.min_black_run_sec,
+                sceneChangeThreshold: config.scene_change_threshold,
+                silenceRmsThreshold: config.silence_rms_threshold,
+                loudnessJumpThreshold: config.loudness_jump_threshold,
+                logoChangeThreshold: config.logo_change_threshold,
+                weightBlack: config.weight_black,
+                weightScene: config.weight_scene,
+                weightSilence: config.weight_silence,
+                weightLoudness: config.weight_loudness,
+                weightAspect: config.weight_aspect,
+                weightLogo: config.weight_logo,
+                weightCc: config.weight_cc,
+                weightFingerprint: config.weight_fingerprint,
+              },
+            });
+            
+            currentCandidates = result.candidates || [];
+            adReviewCandidates = result.candidates || [];
+            renderAdCandidates(currentCandidates);
+            renderAdReview(adReviewCandidates);
+          
+          adDetectProgress.style.display = 'none';
+          adDetectResults.style.display = 'block';
+          toast(t('msg.adDetectionComplete', { count: currentCandidates.length }));
+        } catch (err) {
+          reportInvokeError('detect_ads', err);
+          adDetectProgress.style.display = 'none';
+        } finally {
+          btnDetectAds.disabled = false;
+        }
+      });
+
+      btnConfirmAll?.addEventListener('click', async () => {
+        // Add all candidates to delete ranges
+        if (currentCandidates.length === 0) return;
+        
+        const newRanges = currentCandidates.map(c => ({
+          start: c.start_sec,
+          end: c.end_sec,
+        }));
+        
+        try {
+          await invoke('project_add_delete_ranges', { input: { ranges: newRanges.map(r => [r.start, r.end]) } });
+          deleteRanges.push(...newRanges);
+          deleteRanges.sort((a, b) => a.start - b.start);
+          toast(t('msg.rangesAdded', { count: newRanges.length }));
+          renderDeleteRanges();
+          renderAdCandidates(currentCandidates); // Refresh to show confirmed state
+        } catch (err) {
+          reportInvokeError('project_add_delete_ranges', err);
+        }
+      });
+
+      btnClear?.addEventListener('click', () => {
+        currentCandidates = [];
+        renderAdCandidates([]);
+        adDetectResults.style.display = 'none';
+        toast(t('msg.cleared'));
+      });
+
+      function renderAdCandidates(candidates) {
+        if (!adCandidatesList) return;
+        
+        if (candidates.length === 0) {
+          adCandidatesList.innerHTML = `<div class="empty-state"><p data-i18n="label.noAdsDetected">No ads detected</p></div>`;
+          return;
+        }
+        
+        adCandidatesList.innerHTML = candidates.map((c, idx) => {
+          const startTime = formatTime(c.start_sec);
+          const endTime = formatTime(c.end_sec);
+          const duration = formatDuration(c.end_sec - c.start_sec);
+          const signals = c.signals ? c.signals.join(', ') : '';
+          
+          return `
+            <div class="ad-candidate" data-index="${idx}">
+              <div class="ad-candidate-info">
+                <span class="ad-candidate-time">${startTime} - ${endTime} (${duration})</span>
+                <span class="ad-candidate-signals">${signals}</span>
+                <span class="ad-candidate-confidence">Confidence: ${Math.round(c.confidence * 100)}%</span>
+              </div>
+              <div class="ad-candidate-actions">
+                <button class="ad-candidate-preview" data-index="${idx}" data-i18n="btn.preview" title="${t('btn.preview')}">▶</button>
+                <button class="ad-candidate-confirm" data-index="${idx}" data-i18n="btn.confirm" title="${t('btn.confirm')}">✓</button>
+                <button class="ad-candidate-remove" data-index="${idx}" data-i18n="btn.remove" title="${t('btn.remove')}">✕</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+        
+        // Add event listeners for preview/confirm/remove buttons
+        adCandidatesList.querySelectorAll('.ad-candidate-preview').forEach(btn => {
+          btn.addEventListener('click', async (e) => {
+            const idx = parseInt(e.currentTarget.dataset.index);
+            const c = currentCandidates[idx];
+            if (c) {
+              try {
+                await invoke('player_seek', { seconds: c.start_sec });
+                await refreshState();
+              } catch (err) { reportInvokeError('player_seek', err); }
+            }
+          });
+        });
+        
+        adCandidatesList.querySelectorAll('.ad-candidate-confirm').forEach(btn => {
+          btn.addEventListener('click', async (e) => {
+            const idx = parseInt(e.currentTarget.dataset.index);
+            const c = currentCandidates[idx];
+            if (c) {
+              try {
+                await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
+                toast(t('msg.rangeAdded'));
+                renderDeleteRanges();
+              } catch (err) { reportInvokeError('project_add_delete_ranges', err); }
+            }
+          });
+        });
+        
+        adCandidatesList.querySelectorAll('.ad-candidate-remove').forEach(btn => {
+          btn.addEventListener('click', (e) => {
+            const idx = parseInt(e.currentTarget.dataset.index);
+            currentCandidates.splice(idx, 1);
+            renderAdCandidates(currentCandidates);
+          });
+        });
+      }
+      }
+      async function initAdReview() {
+      // Ad Review tab
+      const adReviewSection = document.getElementById('ad-review-section');
+      const adReviewList = document.getElementById('ad-review-list');
+      const adReviewProgress = document.getElementById('ad-review-progress');
+      const adReviewProgressBar = document.getElementById('ad-review-progress-bar');
+      const adReviewStatus = document.getElementById('ad-review-status');
+      const btnReviewConfirmAll = document.getElementById('btn-ad-review-confirm-all');
+      const btnReviewClearAll = document.getElementById('btn-ad-review-clear-all');
+      const btnReviewSaveFingerprints = document.getElementById('btn-ad-review-save-fingerprints');
+      const chkShowConfirmed = document.getElementById('ad-review-show-confirmed');
+      const chkShowPending = document.getElementById('ad-review-show-pending');
+
+      btnReviewConfirmAll?.addEventListener('click', async () => {
+        const pending = adReviewCandidates.filter(c => !c.signals.includes('UserConfirmed'));
+        if (pending.length === 0) return;
+        for (const c of pending) {
+          try {
+            await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
+            await invoke('fingerprint_add', {
+              startSec: c.start_sec,
+              endSec: c.end_sec,
+              durationSec: c.end_sec - c.start_sec,
+              sourcePath: currentFile,
+              videoHash: '0000000000000000',
+              audioHash: '0000000000000000',
+              channelId: null,
+              programId: null,
+              confidence: c.confidence,
+              dbPath: 'ad_fingerprints.db',
+            });
+            c.signals.push('UserConfirmed');
+            c.status = 'confirmed';
+          } catch (err) { reportInvokeError('fingerprint_add', err); }
+        }
+        renderAdReview(adReviewCandidates);
+        toast(t('msg.rangesAdded', { count: pending.length }));
+      });
+
+      btnReviewClearAll?.addEventListener('click', () => {
+        adReviewCandidates = [];
+        renderAdReview([]);
+        toast(t('msg.cleared'));
+      });
+
+      btnReviewSaveFingerprints?.addEventListener('click', async () => {
+        const confirmed = adReviewCandidates.filter(c => c.signals.includes('UserConfirmed'));
+        if (confirmed.length === 0) { toast(t('msg.noConfirmedAds')); return; }
+        try {
+          // Fingerprints are already saved on individual confirm; this is a bulk save placeholder
+          toast(t('msg.fingerprintsSaved', { count: confirmed.length }));
+        } catch (err) { reportInvokeError('fingerprint_save', err); }
+      });
+
+      chkShowConfirmed?.addEventListener('change', () => renderAdReview(adReviewCandidates));
+      chkShowPending?.addEventListener('change', () => renderAdReview(adReviewCandidates));
+
+      // Initial render
+      renderAdReview(adReviewCandidates);
       }
       async function initPlayOverlay() {
       // Play overlay click
@@ -2236,36 +2435,28 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       }
       async function initKeyboardShortcuts() {
-      // Keyboard shortcuts
+      // Keyboard shortcuts — use e.code (physical key) so Arabic-layout
+      // keyboards still trigger J/K/L/F/P/O, and don't block all shortcuts
+      // after clicking a button (only Space/Enter on a button are reserved).
+      const rtl = () => document.documentElement.dir === 'rtl';
       document.addEventListener('keydown', async (e) => {
-        // Don't trigger shortcuts if a button has focus (Space would trigger both click + play)
-        if (document.activeElement.tagName === 'BUTTON') return;
-        // Don't trigger shortcuts if an input/select is focused
-        if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT') return;
-        // Don't double-handle arrow keys when a slider (timeline/video progress) has focus
-        if (document.activeElement && (document.activeElement.getAttribute('role') === 'slider' || document.activeElement.id === 'timeline-bar' || document.activeElement.id === 'video-progress-bar')) return;
-        // Don't trigger shortcuts if modifier keys are pressed
         if (e.ctrlKey || e.metaKey || e.altKey) return;
-        switch (e.key.toLowerCase()) {
-          case ' ': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
-           case 'arrowleft': e.preventDefault(); { const rtl = document.documentElement.dir === 'rtl'; const t = rtl ? Math.min(duration, currentDisplayTime + 1) : Math.max(0, currentDisplayTime - 1); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-           case 'arrowright': e.preventDefault(); { const rtl = document.documentElement.dir === 'rtl'; const t = rtl ? Math.max(0, currentDisplayTime - 1) : Math.min(duration, currentDisplayTime + 1); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'arrowup': e.preventDefault();
-            try { await invoke('player_set_volume', { volume: Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); }
-            const newVolUp = Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05);
-            if (elsVolume) elsVolume.value = newVolUp;
-            break;
-          case 'arrowdown': e.preventDefault();
-            try { await invoke('player_set_volume', { volume: Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); }
-            const newVolDown = Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05);
-            if (elsVolume) elsVolume.value = newVolDown;
-            break;
-           case 'j': e.preventDefault(); { const t = Math.max(0, currentDisplayTime - 10); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'k': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
-           case 'l': e.preventDefault(); { const t = Math.min(duration, currentDisplayTime + 10); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'p': e.preventDefault(); document.getElementById('btn-preview-edit')?.click(); break;
-          case 'o': e.preventDefault(); elsOpen.click(); break;
-          case 'f': e.preventDefault();
+        const el = e.target, tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return;
+        if (el.getAttribute?.('role') === 'slider') return;
+        if (tag === 'BUTTON' && (e.code === 'Space' || e.code === 'Enter')) return;
+        switch (e.code) {
+          case 'Space':
+          case 'KeyK': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
+          case 'ArrowLeft': e.preventDefault(); { const r = rtl(); const s = (r ? 1 : -1) * (e.shiftKey ? 10 : 1); const tt = Math.max(0, Math.min(duration, currentDisplayTime + s)); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'ArrowRight': e.preventDefault(); { const r = rtl(); const s = (r ? -1 : 1) * (e.shiftKey ? 10 : 1); const tt = Math.max(0, Math.min(duration, currentDisplayTime + s)); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'ArrowUp': e.preventDefault(); try { await invoke('player_set_volume', { volume: Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); } break;
+          case 'ArrowDown': e.preventDefault(); try { await invoke('player_set_volume', { volume: Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); } break;
+          case 'KeyJ': e.preventDefault(); { const tt = Math.max(0, currentDisplayTime - 10); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'KeyL': e.preventDefault(); { const tt = Math.min(duration, currentDisplayTime + 10); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'KeyP': e.preventDefault(); document.getElementById('btn-preview-edit')?.click(); break;
+          case 'KeyO': e.preventDefault(); elsOpen.click(); break;
+          case 'KeyF': e.preventDefault();
             {
               let isFs;
               try { isFs = await invoke('player_toggle_fullscreen'); }
@@ -2284,10 +2475,8 @@ const elsPlaceholder = document.getElementById('placeholder');
             }
             }
             break;
-          case 'escape': e.preventDefault();
+          case 'Escape': e.preventDefault();
             {
-              // Best-effort: even if mpv rejects leaving fullscreen, the
-              // local UI cleanup below must still run.
               try { await invoke('player_set_fullscreen', { fullscreen: false }); }
               catch (err) { reportInvokeError('player_set_fullscreen', err); }
               const app = document.getElementById('app');
@@ -2349,7 +2538,130 @@ const elsPlaceholder = document.getElementById('placeholder');
       document.querySelectorAll('.panel-section').forEach(sec => {
         sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'clips');
       });
+      }
 
+      async function initAdEval() {
+      // Ad Evaluation tab
+      const btnLoadTruth = document.getElementById('btn-ad-eval-load-truth');
+      const btnRunEval = document.getElementById('btn-ad-eval-run');
+      const adEvalProgress = document.getElementById('ad-eval-progress');
+      const adEvalProgressBar = document.getElementById('ad-eval-progress-bar');
+      const adEvalStatus = document.getElementById('ad-eval-status');
+      const adEvalResults = document.getElementById('ad-eval-results');
+      const adEvalMetrics = document.getElementById('ad-eval-metrics');
+      const adEvalMatches = document.getElementById('ad-eval-matches');
+      const chkUseTruth = document.getElementById('ad-eval-use-truth');
+      const inputIouThreshold = document.getElementById('ad-eval-iou-threshold');
+      const inputDuration = document.getElementById('ad-eval-duration');
+
+      let loadedTruth = null;
+
+      btnLoadTruth?.addEventListener('click', async () => {
+        // In a real app this would open a file dialog. For now, prompt for path.
+        const path = prompt(t('msg.evalNoTruth') + '\nEnter ground truth file path:');
+        if (!path) return;
+        try {
+          const result = await invoke('ad_detect_load_truth', { truthPath: path });
+          loadedTruth = result.ads;
+          toast(t('msg.evalComplete') + ': ' + result.total_ads + ' ads loaded');
+        } catch (err) {
+          reportInvokeError('ad_detect_load_truth', err);
+        }
+      });
+
+      btnRunEval?.addEventListener('click', async () => {
+        if (adReviewCandidates.length === 0) {
+          toast(t('msg.evalNoTruth'));
+          return;
+        }
+        const iouThreshold = parseFloat(inputIouThreshold?.value || '0.5');
+        const durationSec = parseFloat(inputDuration?.value || '0');
+
+        adEvalProgress.style.display = 'block';
+        adEvalResults.style.display = 'none';
+        adEvalStatus.textContent = t('status.evaluating');
+        btnRunEval.disabled = true;
+
+        try {
+          const result = await invoke('ad_detect_evaluate', {
+            candidates: adReviewCandidates.map(c => ({
+              start_sec: c.start_sec,
+              end_sec: c.end_sec,
+              confidence: c.confidence,
+              signals: c.signals,
+            })),
+            truthPath: loadedTruth ? 'loaded' : '',
+            iouThreshold: iouThreshold,
+            durationSec: durationSec,
+          });
+
+          adEvalMetrics.innerHTML = `
+            <div class="eval-metric"><strong>${t('label.hits')}:</strong> ${result.hits}/${result.total_gt}</div>
+            <div class="eval-metric"><strong>${t('label.precision')}:</strong> ${(result.precision * 100).toFixed(2)}%</div>
+            <div class="eval-metric"><strong>${t('label.recall')}:</strong> ${(result.recall * 100).toFixed(2)}%</div>
+            <div class="eval-metric"><strong>F1:</strong> ${(result.f1 * 100).toFixed(2)}%</div>
+            <div class="eval-metric"><strong>False alarms:</strong> ${result.false_alarms} (${result.fa_per_hour.toFixed(1)}/hour)</div>
+            <div class="eval-metric"><strong>Mean IoU:</strong> ${result.mean_iou.toFixed(3)}</div>
+            <div class="eval-metric"><strong>Mean boundary error:</strong> ${result.mean_boundary_error_sec.toFixed(2)}s</div>
+          `;
+
+          adEvalMatches.innerHTML = '<h6>Matched Ads</h6>' + (result.matches?.map?.((m, i) => `
+            <div class="eval-match">
+              ${i + 1}: GT [${m.gt_start_sec.toFixed(1)}s - ${m.gt_end_sec.toFixed(1)}s] → Detected [${m.cand_start_sec.toFixed(1)}s - ${m.cand_end_sec.toFixed(1)}s] (IoU: ${m.iou.toFixed(2)}, boundary error: ${m.boundary_error_sec.toFixed(2)}s)
+            </div>
+          `).join('') || '<p>No matches</p>');
+
+          adEvalProgress.style.display = 'none';
+          adEvalResults.style.display = 'block';
+          toast(t('msg.evalComplete'));
+        } catch (err) {
+          reportInvokeError('ad_detect_evaluate', err);
+          adEvalProgress.style.display = 'none';
+        } finally {
+          btnRunEval.disabled = false;
+        }
+      });
+      }
+      async function initAdExport() {
+      // Ad Export tab
+      const btnExportAds = document.getElementById('btn-ad-export');
+      const adExportResults = document.getElementById('ad-export-results');
+      const adExportMessage = document.getElementById('ad-export-message');
+      const selectFormat = document.getElementById('ad-export-format');
+      const inputPath = document.getElementById('ad-export-path');
+
+      btnExportAds?.addEventListener('click', async () => {
+        if (adReviewCandidates.length === 0) {
+          toast(t('msg.evalNoTruth'));
+          return;
+        }
+        const format = selectFormat?.value || 'ranges-json';
+        const outputPath = inputPath?.value || 'ad_ranges.json';
+
+        try {
+          const result = await invoke('ad_detect_export', {
+            candidates: adReviewCandidates.map(c => ({
+              start_sec: c.start_sec,
+              end_sec: c.end_sec,
+              confidence: c.confidence,
+              signals: c.signals,
+            })),
+            format: format,
+            outputPath: outputPath,
+          });
+
+          adExportMessage.innerHTML = `
+            <div class="eval-metric"><strong>Success:</strong> ${result.success}</div>
+            <div class="eval-metric"><strong>Output:</strong> ${result.output_path}</div>
+            <div class="eval-metric"><strong>Count:</strong> ${result.count}</div>
+          `;
+          adExportResults.style.display = 'block';
+          toast(t('msg.exportComplete'));
+        } catch (err) {
+          adExportMessage.textContent = t('msg.exportFailed', { error: err });
+          adExportResults.style.display = 'block';
+        }
+      });
       }
       async function initPollingAndVisibility() {
       // Primary live updates arrive via player://property events (mpv
@@ -2446,12 +2758,60 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initExportButtons();
       await initFullscreen();
       await initDiagnosticsButton();
+      await initAdDetection();
+      await initAdReview();
+      await initAdEval();
+      await initAdExport();
       await initPlayOverlay();
       await initVideoProgressClick();
       await initKeyboardShortcuts();
       await initProjectPanel();
       await initPollingAndVisibility();
       await initResizeHandling();
+
+      // ---- Ads page navigation: open dedicated Ads page from the project panel ----
+      const btnAdManager = document.getElementById('btn-ad-manager');
+      const btnBackAds = document.getElementById('btn-back-ads');
+      if (btnAdManager) btnAdManager.addEventListener('click', () => showAdsPage());
+      if (btnBackAds) btnBackAds.addEventListener('click', () => hideAdsPage());
+      initAdsTabs();
+    }
+
+    // ---- Ads page navigation (dedicated section, same pattern as Merge Videos) ----
+    function showAdsPage() {
+      const app = document.getElementById('app');
+      const adsPage = document.getElementById('ads-page');
+      if (app) app.style.display = 'none';
+      if (adsPage) adsPage.style.display = 'block';
+    }
+
+    function hideAdsPage() {
+      const app = document.getElementById('app');
+      const adsPage = document.getElementById('ads-page');
+      if (adsPage) adsPage.style.display = 'none';
+      if (app) app.style.display = '';
+      scheduleSync();
+    }
+
+    // ---- Ads page tab switching ----
+    function initAdsTabs() {
+      const tabs = document.querySelectorAll('#ads-page .panel-tab');
+      tabs.forEach(tab => {
+        tab.addEventListener('click', () => {
+          const target = tab.getAttribute('data-tab');
+          tabs.forEach(t => {
+            t.classList.toggle('active', t === tab);
+            t.setAttribute('aria-selected', String(t === tab));
+          });
+          document.querySelectorAll('#ads-page .ads-tab-panel').forEach(sec => {
+            sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === target);
+          });
+        });
+      });
+      // initial: ensure detect active
+      document.querySelectorAll('#ads-page .ads-tab-panel').forEach(sec => {
+        sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'ad-detect');
+      });
     }
 
     // ---- Dropdown viewport boundary detection (auto flip) ----
@@ -2595,6 +2955,135 @@ const elsPlaceholder = document.getElementById('placeholder');
         toast(t('msg.diagnostics-failed', { error: e }));
       }
     }
+
+function renderAdReview(candidates) {
+  const adReviewList = document.getElementById('ad-review-list');
+  const chkShowConfirmed = document.getElementById('ad-review-show-confirmed');
+  const chkShowPending = document.getElementById('ad-review-show-pending');
+  if (!adReviewList) return;
+  const showConf = chkShowConfirmed ? chkShowConfirmed.checked : true;
+  const showPend = chkShowPending ? chkShowPending.checked : true;
+
+  const pending = candidates.filter(c => !c.signals.includes('UserConfirmed'));
+  const confirmed = candidates.filter(c => c.signals.includes('UserConfirmed'));
+
+  let html = '';
+  const toShow = [];
+  if (showPend) toShow.push(...pending.map(c => ({...c, status: 'pending'})));
+  if (showConf) toShow.push(...confirmed.map(c => ({...c, status: 'confirmed'})));
+
+  if (toShow.length === 0) {
+    html = `<div class="empty-state"><p data-i18n="label.noAdsToReview">No ads to review</p></div>`;
+  } else {
+    html = toShow.map((c, idx) => {
+      const startTime = formatTime(c.start_sec);
+      const endTime = formatTime(c.end_sec);
+      const duration = formatTime(c.end_sec - c.start_sec);
+      const signals = c.signals ? c.signals.join(', ') : '';
+      const confPct = Math.round(c.confidence * 100);
+      const isConfirmed = c.status === 'confirmed';
+
+      return `
+        <div class="ad-review-item" data-index="${idx}" data-status="${c.status}">
+          <div class="ad-review-info">
+            <span class="ad-review-time">${startTime} - ${endTime} (${duration})</span>
+            <span class="ad-review-signals">${signals}</span>
+            <span class="ad-review-confidence">Confidence: ${confPct}%</span>
+            <span class="ad-review-status-badge ${isConfirmed ? 'confirmed' : 'pending'}">${isConfirmed ? 'Confirmed' : 'Pending'}</span>
+          </div>
+          <div class="ad-review-actions">
+            <button class="ad-review-preview" data-index="${idx}" data-i18n="btn.preview" title="${t('btn.preview')}">▶</button>
+            ${!isConfirmed ? `
+              <button class="ad-review-confirm" data-index="${idx}" data-i18n="btn.confirm" title="${t('btn.confirm')}">✓ Confirm</button>
+              <button class="ad-review-reject" data-index="${idx}" data-i18n="btn.reject" title="Reject">✕ Reject</button>
+            ` : `
+              <button class="ad-review-unconfirm" data-index="${idx}" data-i18n="btn.unconfirm" title="Unconfirm">↺ Unconfirm</button>
+            `}
+            <button class="ad-review-adjust" data-index="${idx}" data-i18n="btn.adjust" title="Adjust boundaries">✎ Adjust</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+  adReviewList.innerHTML = html;
+
+  adReviewList.querySelectorAll('.ad-review-preview').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const idx = parseInt(e.currentTarget.dataset.index);
+      const c = toShow[idx];
+      if (c) {
+        try { await invoke('player_seek', { seconds: c.start_sec }); await refreshState(); } catch (err) { reportInvokeError('player_seek', err); }
+      }
+    });
+  });
+
+  adReviewList.querySelectorAll('.ad-review-confirm').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const idx = parseInt(e.currentTarget.dataset.index);
+      const c = toShow[idx];
+      if (!c) return;
+      try {
+        await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
+        await invoke('fingerprint_add', {
+          startSec: c.start_sec,
+          endSec: c.end_sec,
+          durationSec: c.end_sec - c.start_sec,
+          sourcePath: currentFile,
+          videoHash: '0000000000000000',
+          audioHash: '0000000000000000',
+          channelId: null,
+          programId: null,
+          confidence: c.confidence,
+          dbPath: 'ad_fingerprints.db',
+        });
+        c.signals.push('UserConfirmed');
+        c.status = 'confirmed';
+        renderAdReview(adReviewCandidates);
+        toast(t('msg.rangeAdded'));
+      } catch (err) { reportInvokeError('fingerprint_add', err); }
+    });
+  });
+
+  adReviewList.querySelectorAll('.ad-review-reject').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const idx = parseInt(e.currentTarget.dataset.index);
+      adReviewCandidates = adReviewCandidates.filter((_, i) => i !== idx);
+      renderAdReview(adReviewCandidates);
+      toast(t('msg.cleared'));
+    });
+  });
+
+  adReviewList.querySelectorAll('.ad-review-unconfirm').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const idx = parseInt(e.currentTarget.dataset.index);
+      const c = adReviewCandidates[idx];
+      if (c) {
+        c.signals = c.signals.filter(s => s !== 'UserConfirmed');
+        c.status = 'pending';
+        renderAdReview(adReviewCandidates);
+      }
+    });
+  });
+
+  adReviewList.querySelectorAll('.ad-review-adjust').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const idx = parseInt(e.currentTarget.dataset.index);
+      const c = adReviewCandidates[idx];
+      if (!c) return;
+      const newStart = prompt(t('msg.adjustStart', { default: c.start_sec }), String(c.start_sec));
+      const newEnd = prompt(t('msg.adjustEnd', { default: c.end_sec }), String(c.end_sec));
+      if (newStart !== null && newEnd !== null) {
+        const ns = parseFloat(newStart);
+        const ne = parseFloat(newEnd);
+        if (!isNaN(ns) && !isNaN(ne) && ns < ne) {
+          c.start_sec = ns;
+          c.end_sec = ne;
+          renderAdReview(adReviewCandidates);
+        }
+      }
+    });
+  });
+}
 
 /* ============================================================
    DELETE RANGES FEATURE
@@ -3070,3 +3559,4 @@ const elsPlaceholder = document.getElementById('placeholder');
     });
 
     init().catch((e) => { console.error('init failed', e); reportInvokeError('init', e); });
+    
