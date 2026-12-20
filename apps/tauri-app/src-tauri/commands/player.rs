@@ -1,7 +1,7 @@
 use crate::setup;
 use crate::state::{WaylandState, WindowXidState};
 use frameforge_mpv_adapter::MpvPlayer;
-use frameforge_tauri_plugin_player::{PlayerState, extract_thumbnail as plugin_extract_thumbnail};
+use frameforge_tauri_plugin_player::{extract_thumbnail as plugin_extract_thumbnail, PlayerState};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{command, State, WebviewWindow};
@@ -277,12 +277,10 @@ pub async fn extract_thumbnail(
 ) -> Result<String, String> {
     let width = width.unwrap_or(160);
     let height = height.unwrap_or(90);
-    
+
     tokio::task::spawn_blocking(move || {
-        plugin_extract_thumbnail(&path, timestamp_sec, width, height)
-            .map_err(|e| e.to_string())
+        plugin_extract_thumbnail(&path, timestamp_sec, width, height).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("extract_thumbnail task failed: {e}"))?
 }
-

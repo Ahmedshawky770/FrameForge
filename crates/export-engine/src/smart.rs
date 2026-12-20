@@ -1686,7 +1686,8 @@ fn smart_render_multiple_files(
         let mut opts = Dictionary::new();
         opts.set("cluster_time_limit", "1");
         opts.set("cluster_size_limit", "1000000");
-        let remaining = octx.write_header_with(opts)
+        let remaining = octx
+            .write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
         // Report any unconsumed options so we know if ffmpeg-next ignored
         // something we asked for (e.g. an unknown movflag).
@@ -1708,7 +1709,8 @@ fn smart_render_multiple_files(
         opts.set("movflags", "+faststart");
         opts.set("avoid_negative_ts", "make_zero");
         opts.set("use_editlist", "0");
-        let remaining = octx.write_header_with(opts)
+        let remaining = octx
+            .write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
         let unconsumed: Vec<_> = remaining.iter().collect();
         if !unconsumed.is_empty() {
@@ -2068,7 +2070,8 @@ fn remux_copy(input: &Path, output: &Path, fmt: &str, timescale: Option<i64>) ->
     if let Some(ts) = timescale {
         opts.set("video_track_timescale", &ts.to_string());
     }
-    let remaining = octx.write_header_with(opts)
+    let remaining = octx
+        .write_header_with(opts)
         .map_err(|e| FrameForgeError::Export(format!("remux write_header failed: {e}")))?;
     let unconsumed: Vec<_> = remaining.iter().collect();
     if !unconsumed.is_empty() {

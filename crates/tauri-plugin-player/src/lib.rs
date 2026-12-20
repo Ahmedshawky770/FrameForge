@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use base64::Engine;
 use frameforge_core_types::FrameForgeError;
 use frameforge_mpv_adapter::MpvPlayer;
 use frameforge_scrub_engine::ScrubSession;
@@ -64,20 +64,20 @@ pub fn extract_thumbnail(
     let path = Path::new(path);
     let mut session = ScrubSession::new();
     session.open_file(path)?;
-    
+
     let timestamp = frameforge_core_types::Timestamp::new(
         (timestamp_sec * 1_000_000.0) as i64,
         frameforge_core_types::Timebase::new(1, 1_000_000),
     );
-    
+
     let result = session.seek(timestamp)?;
-    
+
     if let Some(frame) = result.frame {
         // The DecodedFrame already contains RGBA data in frame.data
         let _rgba = &frame.data;
         let src_w = frame.width;
         let src_h = frame.height;
-        
+
         // If the frame is already the target size, use it directly
         // Otherwise we'd need to scale (for simplicity, we assume it's close enough or the user handles scaling)
         let rgba_data = if src_w == width && src_h == height {
@@ -92,25 +92,27 @@ pub fn extract_thumbnail(
             // For now, let's just use the data as-is and encode as PNG with the actual dimensions
             frame.data
         };
-        
+
         // Convert RGBA to PNG
         let mut png_bytes = Vec::new();
         {
             let img = ImageBuffer::<Rgba<u8>, _>::from_raw(src_w, src_h, rgba_data)
                 .ok_or_else(|| FrameForgeError::Probe("failed to create image buffer".into()))?;
-            
+
             let raw_rgba = img.into_raw();
-            
+
             let mut encoder = Encoder::new(&mut png_bytes, src_w, src_h);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header()
+            let mut writer = encoder
+                .write_header()
                 .map_err(|e| FrameForgeError::Probe(format!("png encoder failed: {e}")))?;
-            writer.write_image_data(&raw_rgba)
+            writer
+                .write_image_data(&raw_rgba)
                 .map_err(|e| FrameForgeError::Probe(format!("png write failed: {e}")))?;
             // writer is dropped here, releasing the borrow on png_bytes
         };
-        
+
         Ok(BASE64_STANDARD.encode(&png_bytes))
     } else {
         Err(FrameForgeError::Probe("no frame at timestamp".into()))

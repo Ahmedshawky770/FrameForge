@@ -6,7 +6,7 @@
 //! it suitable for matching repeated TV advertisements.
 
 use crate::{AdDetectorConfig, AdDetectorError};
-use ffmpeg_next::{format, codec, util::frame::Audio as AvAudio};
+use ffmpeg_next::{codec, format, util::frame::Audio as AvAudio};
 use std::path::Path;
 
 /// Number of audio windows to sample per segment.
@@ -88,7 +88,9 @@ pub fn extract_audio_hash(
                 Ok(()) => {}
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                     } else {
                         return Err(AdDetectorError::Decode(err_str));
                     }
@@ -111,7 +113,9 @@ pub fn extract_audio_hash(
                         sample_buffer.drain(..samples_per_window);
 
                         // Check if this window falls near our next target timestamp.
-                        if next_ts_idx < timestamps.len() && current_time >= timestamps[next_ts_idx] - 0.25 {
+                        if next_ts_idx < timestamps.len()
+                            && current_time >= timestamps[next_ts_idx] - 0.25
+                        {
                             let chroma = compute_chroma(&window_samples, sample_rate_f64);
                             let window_hash = chroma_to_hash(&chroma);
                             combined_hash ^= window_hash;
@@ -128,7 +132,9 @@ pub fn extract_audio_hash(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                         break;
                     }
                     if err_str.contains("Eof") {
@@ -186,8 +192,14 @@ fn extract_samples(frame: &AvAudio) -> Vec<f64> {
                     }
                     ffmpeg_next::format::Sample::F64(_) => {
                         let b = [
-                            data[idx], data[idx + 1], data[idx + 2], data[idx + 3],
-                            data[idx + 4], data[idx + 5], data[idx + 6], data[idx + 7],
+                            data[idx],
+                            data[idx + 1],
+                            data[idx + 2],
+                            data[idx + 3],
+                            data[idx + 4],
+                            data[idx + 5],
+                            data[idx + 6],
+                            data[idx + 7],
                         ];
                         f64::from_le_bytes(b)
                     }

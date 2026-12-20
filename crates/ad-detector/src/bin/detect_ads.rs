@@ -4,11 +4,13 @@
 //! chapters, ranges.json, CSV, JSON), and phase comparison.
 
 use clap::Parser;
+use frameforge_ad_detector::evaluation::{evaluate_iou, EvaluationResult};
 use frameforge_ad_detector::{
-    detect_ads, edl::{export_candidates, ExportFormat}, evaluation::compare_phases,
+    detect_ads,
+    edl::{export_candidates, ExportFormat},
+    evaluation::compare_phases,
     load_truth, AdCandidate, AdDetectorConfig,
 };
-use frameforge_ad_detector::evaluation::{evaluate_iou, EvaluationResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -175,11 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Scanning {}...", args.input.display());
     let candidates = frameforge_ad_detector::detect_ads(&args.input, &config, None)?;
 
-    let duration_sec = candidates
-        .iter()
-        .last()
-        .map(|c| c.end_sec)
-        .unwrap_or(0.0);
+    let duration_sec = candidates.iter().last().map(|c| c.end_sec).unwrap_or(0.0);
 
     // Evaluation against ground truth A
     let eval_a: Option<EvaluationResult> = if let Some(truth_path) = &args.truth {
@@ -195,11 +193,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if let Some(ref eval) = eval_a {
-        let truth_label = args.truth.as_deref().map_or("".to_string(), |p| p.to_string_lossy().to_string());
+        let truth_label = args
+            .truth
+            .as_deref()
+            .map_or("".to_string(), |p| p.to_string_lossy().to_string());
         println!("\nEvaluation against ground truth A ({}):", truth_label);
         println!(
             "  Hits: {}/{} (hit rate: {:.2}%)",
-            eval.hits, eval.total_gt, eval.hit_rate * 100.0
+            eval.hits,
+            eval.total_gt,
+            eval.hit_rate * 100.0
         );
         println!(
             "  Precision: {:.2}%  Recall: {:.2}%  F1: {:.2}%",
@@ -225,29 +228,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let eval_b = evaluate_iou(&candidates, &truth_b, args.iou_threshold, duration_sec);
 
         if let Some(eval_a) = eval_a.clone() {
-            let comp = compare_phases(
-                &args.phase_a_label,
-                &args.phase_b_label,
-                eval_a,
-                eval_b,
-            );
-            println!("\nPhase Comparison ({} vs {}):", comp.phase_a_label, comp.phase_b_label);
+            let comp = compare_phases(&args.phase_a_label, &args.phase_b_label, eval_a, eval_b);
             println!(
-                "  Recall change: {:+.2}%",
-                comp.recall_improvement * 100.0
+                "\nPhase Comparison ({} vs {}):",
+                comp.phase_a_label, comp.phase_b_label
             );
-            println!(
-                "  Precision change: {:+.2}%",
-                comp.precision_change * 100.0
-            );
-            println!(
-                "  F1 change: {:+.2}%",
-                comp.f1_change * 100.0
-            );
-            println!(
-                "  False alarms change: {:+.1}",
-                comp.fa_change
-            );
+            println!("  Recall change: {:+.2}%", comp.recall_improvement * 100.0);
+            println!("  Precision change: {:+.2}%", comp.precision_change * 100.0);
+            println!("  F1 change: {:+.2}%", comp.f1_change * 100.0);
+            println!("  False alarms change: {:+.1}", comp.fa_change);
         }
     }
 
@@ -269,7 +258,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let format = parse_export_format(&args.format);
         let content = export_candidates(&candidates, format);
         std::fs::write(output_path, &content)?;
-        println!("\nSaved {} export to {}", args.format, output_path.display());
+        println!(
+            "\nSaved {} export to {}",
+            args.format,
+            output_path.display()
+        );
 
         // Also save evaluation results if ground truth provided
         if let Some(eval) = eval_a.clone() {

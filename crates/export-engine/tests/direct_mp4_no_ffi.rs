@@ -18,16 +18,13 @@
 //! On failure prints: error text, first 6 bytes of first packets,
 //! extradata format and first byte, codec_tag.
 
+use ffmpeg_next::{codec, format, format::sample::Type, frame, media, packet::Packet, Rational};
 use frameforge_core_types::{
     Clip, Container, Edl, ExportMode, ItemId, Segment, SourceId, TimeRange, TimelineItem, Track,
     TrackKind,
 };
 use frameforge_edit_engine::plan_export;
 use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
-use ffmpeg_next::{
-    codec, format, frame, media, packet::Packet, Rational,
-    format::sample::Type,
-};
 use std::path::Path;
 
 fn ffmpeg_available() -> bool {
@@ -74,9 +71,7 @@ fn gen_bframe_mp4(path: &Path, frames: usize, gop: u32) -> Result<(), Box<dyn st
     let mut aenc = aenc_ctx.encoder().audio()?;
     aenc.set_rate(48000);
     aenc.set_channels(1);
-    aenc.set_channel_layout(
-        ffmpeg_next::channel_layout::ChannelLayout::MONO,
-    );
+    aenc.set_channel_layout(ffmpeg_next::channel_layout::ChannelLayout::MONO);
     aenc.set_format(format::Sample::F32(Type::Planar));
     aenc.set_time_base(Rational(1, 48000));
     let mut aopened = aenc.open_with(ffmpeg_next::Dictionary::new())?;
@@ -119,9 +114,8 @@ fn gen_bframe_mp4(path: &Path, frames: usize, gop: u32) -> Result<(), Box<dyn st
         );
         audio.set_rate(48000);
         let data = audio.data_mut(0);
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, n as usize)
-        };
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, n as usize) };
         for (i, s) in slice.iter_mut().enumerate() {
             let t = (sample_pts + i as i64) as f32 / 48000.0;
             *s = (t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.2;
@@ -187,9 +181,7 @@ fn gen_ts_annexb(path: &Path, frames: usize) -> Result<(), Box<dyn std::error::E
     let mut aenc = aenc_ctx.encoder().audio()?;
     aenc.set_rate(48000);
     aenc.set_channels(1);
-    aenc.set_channel_layout(
-        ffmpeg_next::channel_layout::ChannelLayout::MONO,
-    );
+    aenc.set_channel_layout(ffmpeg_next::channel_layout::ChannelLayout::MONO);
     aenc.set_format(format::Sample::I16(Type::Packed));
     aenc.set_time_base(Rational(1, 90000));
     let mut aopened = aenc.open_with(ffmpeg_next::Dictionary::new())?;
@@ -234,9 +226,8 @@ fn gen_ts_annexb(path: &Path, frames: usize) -> Result<(), Box<dyn std::error::E
         );
         audio.set_rate(48000);
         let data = audio.data_mut(0);
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut i16, n as usize)
-        };
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut i16, n as usize) };
         for (i, s) in slice.iter_mut().enumerate() {
             let t = (sample_pts + i as i64) as f64 / 48000.0;
             *s = ((t * 440.0 * 2.0 * std::f64::consts::PI).sin() * 0.2 * 32767.0) as i16;
@@ -388,9 +379,7 @@ fn decode_errors(path: &Path) -> usize {
         if let Err(e) = dec.send_packet(&pkt) {
             if !matches!(e, ffmpeg_next::Error::Eof) {
                 errors += 1;
-                eprintln!(
-                    "decode_errors: send_packet error on packet: {e}"
-                );
+                eprintln!("decode_errors: send_packet error on packet: {e}");
             }
         }
         while dec.receive_frame(&mut frame).is_ok() {}
@@ -401,15 +390,15 @@ fn decode_errors(path: &Path) -> usize {
 }
 
 /// Get first packet diagnostics for a stream.
-fn first_packet_diag(path: &Path, medium: media::Type) -> (Option<Vec<u8>>, Option<u32>, Option<u8>) {
+fn first_packet_diag(
+    path: &Path,
+    medium: media::Type,
+) -> (Option<Vec<u8>>, Option<u32>, Option<u8>) {
     let mut ictx = match format::input(path) {
         Ok(i) => i,
         Err(_) => return (None, None, None),
     };
-    let stream = match ictx
-        .streams()
-        .find(|s| s.parameters().medium() == medium)
-    {
+    let stream = match ictx.streams().find(|s| s.parameters().medium() == medium) {
         Some(s) => s,
         None => return (None, None, None),
     };
@@ -431,7 +420,11 @@ fn first_packet_diag(path: &Path, medium: media::Type) -> (Option<Vec<u8>>, Opti
             break;
         }
     }
-    (first_data, Some(codec_tag), extradata.map(|e| e.first().copied().unwrap_or(0)))
+    (
+        first_data,
+        Some(codec_tag),
+        extradata.map(|e| e.first().copied().unwrap_or(0)),
+    )
 }
 
 /// Check DTS monotonicity and get start/end times for a stream.
@@ -440,10 +433,7 @@ fn dts_info(path: &Path, medium: media::Type) -> Vec<f64> {
         Ok(i) => i,
         Err(_) => return Vec::new(),
     };
-    let tb = match ictx
-        .streams()
-        .find(|s| s.parameters().medium() == medium)
-    {
+    let tb = match ictx.streams().find(|s| s.parameters().medium() == medium) {
         Some(s) => s.time_base(),
         None => return Vec::new(),
     };
@@ -493,7 +483,8 @@ fn first_is_keyframe(path: &Path) -> bool {
             // AVCC: length-prefixed NAL units
             let mut i = 0;
             while i + 4 <= data.len() {
-                let len = u32::from_be_bytes([data[i], data[i+1], data[i+2], data[i+3]]) as usize;
+                let len =
+                    u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
                 if len == 0 || i + 4 + len > data.len() {
                     break;
                 }
@@ -510,9 +501,9 @@ fn first_is_keyframe(path: &Path) -> bool {
             // Annex B: start codes
             let mut i = 0;
             while i < data.len() {
-                let sc_len = if i + 4 <= data.len() && data[i..i+4] == [0, 0, 0, 1] {
+                let sc_len = if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
                     4
-                } else if i + 3 <= data.len() && data[i..i+3] == [0, 0, 1] {
+                } else if i + 3 <= data.len() && data[i..i + 3] == [0, 0, 1] {
                     3
                 } else {
                     i += 1;
@@ -522,7 +513,7 @@ fn first_is_keyframe(path: &Path) -> bool {
                 let mut j = nal_start;
                 while j < data.len() {
                     if j + 3 <= data.len()
-                        && (data[j..j+3] == [0, 0, 1] || data[j..j+4] == [0, 0, 0, 1])
+                        && (data[j..j + 3] == [0, 0, 1] || data[j..j + 4] == [0, 0, 0, 1])
                     {
                         break;
                     }
@@ -577,23 +568,26 @@ fn run_scenario(
     let gen_result = gen_src(&src);
     if gen_result.is_err() {
         let e = gen_result.err().unwrap();
-        return (format!("{name}_gen_source"), false, format!("source generation failed: {e}"));
+        return (
+            format!("{name}_gen_source"),
+            false,
+            format!("source generation failed: {e}"),
+        );
     }
 
     let edl = make_edl_streamcopy(&src, start, end);
     let plan = match plan_export(&edl) {
         Ok(p) => p,
         Err(e) => {
-            return (format!("{name}_plan"), false, format!("plan_export failed: {e}"));
+            return (
+                format!("{name}_plan"),
+                false,
+                format!("plan_export failed: {e}"),
+            );
         }
     };
 
-    let mut exec = SmartRenderExecutor::new(
-        edl.clips,
-        out.clone(),
-        "auto".into(),
-        "fast".into(),
-    );
+    let mut exec = SmartRenderExecutor::new(edl.clips, out.clone(), "auto".into(), "fast".into());
     let progress = |_p: f32| {};
     let cancel = CancelToken::new();
     let export_result = exec.run(&plan, &progress, &cancel);
@@ -611,24 +605,40 @@ fn run_scenario(
         eprintln!("codec_tag: {:?}", codec_tag);
         eprintln!("extradata first byte: {:?}", extradata_first);
         let _ = std::fs::remove_dir_all(&dir);
-        return (format!("{name}_export"), false, format!("export failed: {e}"));
+        return (
+            format!("{name}_export"),
+            false,
+            format!("export failed: {e}"),
+        );
     }
 
     // Validate output
     let errs = decode_errors(&out);
     if errs > 0 {
         let _ = std::fs::remove_dir_all(&dir);
-        return (format!("{name}_decode_errors"), false, format!("{errs} libav decode errors"));
+        return (
+            format!("{name}_decode_errors"),
+            false,
+            format!("{errs} libav decode errors"),
+        );
     }
 
     if !first_is_keyframe(&out) {
         let _ = std::fs::remove_dir_all(&dir);
-        return (format!("{name}_keyframe"), false, "first packet is not a keyframe".to_string());
+        return (
+            format!("{name}_keyframe"),
+            false,
+            "first packet is not a keyframe".to_string(),
+        );
     }
 
     if !all_samples_nonzero(&out) {
         let _ = std::fs::remove_dir_all(&dir);
-        return (format!("{name}_zero_samples"), false, "zero-size sample found".to_string());
+        return (
+            format!("{name}_zero_samples"),
+            false,
+            "zero-size sample found".to_string(),
+        );
     }
 
     let v_dts = dts_info(&out, media::Type::Video);
@@ -660,7 +670,8 @@ fn run_scenario(
     let audio_frame_sec = 1024.0 / 48000.0;
     if !v_dts.is_empty() && !a_dts.is_empty() {
         let start_diff = (v_dts[0] - a_dts[0]).abs();
-        let end_diff = (v_dts.last().copied().unwrap_or(0.0) - a_dts.last().copied().unwrap_or(0.0)).abs();
+        let end_diff =
+            (v_dts.last().copied().unwrap_or(0.0) - a_dts.last().copied().unwrap_or(0.0)).abs();
         if start_diff > audio_frame_sec {
             let _ = std::fs::remove_dir_all(&dir);
             return (
@@ -680,7 +691,11 @@ fn run_scenario(
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-    (format!("{name}_ok"), true, "all assertions passed".to_string())
+    (
+        format!("{name}_ok"),
+        true,
+        "all assertions passed".to_string(),
+    )
 }
 
 #[test]

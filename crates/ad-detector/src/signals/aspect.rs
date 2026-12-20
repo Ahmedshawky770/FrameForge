@@ -3,7 +3,7 @@
 //! Detects changes in video dimensions that often occur between content and ads.
 
 use crate::{AdDetectorConfig, AdDetectorError, SignalEvent, SignalType};
-use ffmpeg_next::{format, codec};
+use ffmpeg_next::{codec, format};
 use std::path::Path;
 
 /// Detect aspect ratio / stream property changes across the video stream.
@@ -29,8 +29,6 @@ pub fn detect_aspect_changes(
         .map_err(|e| AdDetectorError::Ffmpeg(e.to_string()))?;
     dec.set_parameters(par)
         .map_err(|e| AdDetectorError::Ffmpeg(e.to_string()))?;
-
-    
 
     let mut iter = ictx.packets();
     let mut exhausted = false;
@@ -61,7 +59,9 @@ pub fn detect_aspect_changes(
                 Ok(()) => {}
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                     } else {
                         return Err(AdDetectorError::Decode(err_str));
                     }
@@ -97,7 +97,9 @@ pub fn detect_aspect_changes(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                         break;
                     }
                     if err_str.contains("Eof") {

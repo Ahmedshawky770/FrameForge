@@ -1642,7 +1642,6 @@ mod tests {
         pub audio_codec: String,
     }
 
-
     #[tokio::test]
     async fn split_video_cuts_frame_accurately() {
         // Generate a 6s source whose keyframes are sparse (default GOP), so
@@ -1743,9 +1742,11 @@ pub async fn project_add_delete_ranges(
     if input.ranges.is_empty() {
         return Err("no ranges provided".into());
     }
-    
+
     let mut project = project_state.lock().map_err(|e| e.to_string())?;
-    project.add_delete_ranges(input.ranges).map_err(|e| e.to_string())
+    project
+        .add_delete_ranges(input.ranges)
+        .map_err(|e| e.to_string())
 }
 
 #[command]
@@ -1762,7 +1763,9 @@ pub async fn project_remove_delete_range(
     index: usize,
 ) -> Result<(), String> {
     let mut project = project_state.lock().map_err(|e| e.to_string())?;
-    project.remove_delete_range(index).map_err(|e| e.to_string())
+    project
+        .remove_delete_range(index)
+        .map_err(|e| e.to_string())
 }
 
 #[command]

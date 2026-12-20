@@ -40,7 +40,7 @@ tauri = { version = "2" }
 tauri-build = { version = "2" }
 
 # SQLite for ad fingerprint database
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

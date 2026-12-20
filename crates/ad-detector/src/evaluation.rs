@@ -95,12 +95,7 @@ fn compute_iou(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
 }
 
 /// Compute boundary error (mean of start and end offsets in seconds).
-fn compute_boundary_error(
-    cand_start: f64,
-    cand_end: f64,
-    gt_start: f64,
-    gt_end: f64,
-) -> f64 {
+fn compute_boundary_error(cand_start: f64, cand_end: f64, gt_start: f64, gt_end: f64) -> f64 {
     let start_offset = (cand_start - gt_start).abs();
     let end_offset = (cand_end - gt_end).abs();
     (start_offset + end_offset) / 2.0
@@ -127,12 +122,7 @@ pub fn evaluate_iou(
             }
             let iou = compute_iou(c.start_sec, c.end_sec, *gs, *ge);
             if iou >= iou_threshold {
-                let boundary_error = compute_boundary_error(
-                    c.start_sec,
-                    c.end_sec,
-                    *gs,
-                    *ge,
-                );
+                let boundary_error = compute_boundary_error(c.start_sec, c.end_sec, *gs, *ge);
                 match best_gt {
                     None => best_gt = Some((gi, iou, boundary_error)),
                     Some((_, bi, _)) if iou > bi => {
@@ -163,7 +153,11 @@ pub fn evaluate_iou(
     let total_gt = truth.len();
     let total_candidates = candidates.len();
 
-    let hit_rate = if total_gt > 0 { hits as f64 / total_gt as f64 } else { 0.0 };
+    let hit_rate = if total_gt > 0 {
+        hits as f64 / total_gt as f64
+    } else {
+        0.0
+    };
     let recall = hit_rate;
     let precision = if total_candidates > 0 {
         hits as f64 / total_candidates as f64
@@ -248,10 +242,7 @@ pub fn evaluate(
     // Convert midpoint tolerance to approximate IoU threshold.
     // For typical ad durations, IoU >= 0.5 roughly corresponds to midpoint within tolerance.
     let iou_threshold = 0.5;
-    let duration_sec = candidates
-        .last()
-        .map(|c| c.end_sec)
-        .unwrap_or(0.0);
+    let duration_sec = candidates.last().map(|c| c.end_sec).unwrap_or(0.0);
     evaluate_iou(candidates, truth, iou_threshold, duration_sec.max(1.0))
 }
 
@@ -281,14 +272,12 @@ mod tests {
 
     #[test]
     fn test_evaluate_iou_perfect_match() {
-        let candidates = vec![
-            AdCandidate {
-                start_sec: 10.0,
-                end_sec: 20.0,
-                confidence: 0.9,
-                signals: vec![],
-            },
-        ];
+        let candidates = vec![AdCandidate {
+            start_sec: 10.0,
+            end_sec: 20.0,
+            confidence: 0.9,
+            signals: vec![],
+        }];
         let truth = vec![(10.0, 20.0, "ad".to_string())];
         let result = evaluate_iou(&candidates, &truth, 0.5, 100.0);
         assert_eq!(result.hits, 1);
@@ -302,14 +291,12 @@ mod tests {
 
     #[test]
     fn test_evaluate_iou_no_match() {
-        let candidates = vec![
-            AdCandidate {
-                start_sec: 100.0,
-                end_sec: 110.0,
-                confidence: 0.9,
-                signals: vec![],
-            },
-        ];
+        let candidates = vec![AdCandidate {
+            start_sec: 100.0,
+            end_sec: 110.0,
+            confidence: 0.9,
+            signals: vec![],
+        }];
         let truth = vec![(10.0, 20.0, "ad".to_string())];
         let result = evaluate_iou(&candidates, &truth, 0.5, 100.0);
         assert_eq!(result.hits, 0);

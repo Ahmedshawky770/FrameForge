@@ -19,8 +19,8 @@ pub struct SegmentFingerprint {
     pub start_sec: f64,
     pub end_sec: f64,
     pub duration_sec: f64,
-    pub video_hash: String,   // hex-encoded dHash (64 bits = 16 hex chars)
-    pub audio_hash: String,   // hex-encoded chroma fingerprint (64 bits = 16 hex chars)
+    pub video_hash: String, // hex-encoded dHash (64 bits = 16 hex chars)
+    pub audio_hash: String, // hex-encoded chroma fingerprint (64 bits = 16 hex chars)
 }
 
 /// Extract a fingerprint from a media segment using real perceptual hashing.
@@ -35,7 +35,8 @@ pub fn extract_segment_fingerprint(
     end_sec: f64,
     config: &AdDetectorConfig,
 ) -> Result<SegmentFingerprint, AdDetectorError> {
-    let video_hash = video_hash::extract_video_hash(path, video_stream_idx, start_sec, end_sec, config)?;
+    let video_hash =
+        video_hash::extract_video_hash(path, video_stream_idx, start_sec, end_sec, config)?;
 
     let audio_hash = if let Some(audio_idx) = audio_stream_idx {
         audio_hash::extract_audio_hash(path, audio_idx, start_sec, end_sec, config)?

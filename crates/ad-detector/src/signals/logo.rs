@@ -5,7 +5,7 @@
 
 use crate::{AdDetectorConfig, AdDetectorError, SignalEvent, SignalType};
 use ffmpeg_next::{
-    format, codec,
+    codec, format,
     software::scaling::{Context as SwsCtx, Flags},
     util::frame::Video as AvVideo,
 };
@@ -67,7 +67,9 @@ pub fn detect_logo_changes(
                 Ok(()) => {}
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                     } else {
                         return Err(AdDetectorError::Decode(err_str));
                     }
@@ -102,7 +104,9 @@ pub fn detect_logo_changes(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                         break;
                     }
                     if err_str.contains("Eof") {

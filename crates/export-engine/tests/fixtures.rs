@@ -1,4 +1,4 @@
-![allow(dead_code)]
+#![allow(dead_code)]
 //! Test-only fixture generation using libav (ffmpeg-next), never the CLI.
 //!
 //! Fixtures plan:

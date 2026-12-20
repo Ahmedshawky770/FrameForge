@@ -6,7 +6,7 @@
 
 use crate::{AdDetectorConfig, AdDetectorError, SignalEvent, SignalType};
 use ffmpeg_next::{
-    format, codec,
+    codec, format,
     software::scaling::{Context as SwsCtx, Flags},
     util::frame::Video as AvVideo,
 };
@@ -26,8 +26,7 @@ pub fn detect_video_signals(
     config: &AdDetectorConfig,
     progress: Option<&dyn Fn(f64)>,
 ) -> Result<Vec<SignalEvent>, AdDetectorError> {
-    let mut ictx = format::input(path)
-        .map_err(|e| AdDetectorError::Ffmpeg(e.to_string()))?;
+    let mut ictx = format::input(path).map_err(|e| AdDetectorError::Ffmpeg(e.to_string()))?;
     let duration_sec = ictx.duration() as f64;
     let stream = ictx
         .stream(video_stream_idx)
@@ -82,7 +81,9 @@ pub fn detect_video_signals(
                 Ok(()) => {}
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                     } else {
                         return Err(AdDetectorError::Decode(err_str));
                     }
@@ -188,7 +189,9 @@ pub fn detect_video_signals(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                         break;
                     }
                     if err_str.contains("Eof") {
@@ -235,9 +238,12 @@ fn downscale_gray_160(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         Some(ref mut c) => c,
         None => {
             let c = SwsCtx::get(
-                src_fmt, src_w, src_h,
+                src_fmt,
+                src_w,
+                src_h,
                 ffmpeg_next::format::Pixel::GRAY8,
-                BLACK_W, BLACK_H,
+                BLACK_W,
+                BLACK_H,
                 Flags::FAST_BILINEAR,
             )
             .ok();
@@ -286,9 +292,12 @@ fn extract_corners_320(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         Some(ref mut c) => c,
         None => {
             let c = SwsCtx::get(
-                src_fmt, src_w, src_h,
+                src_fmt,
+                src_w,
+                src_h,
                 ffmpeg_next::format::Pixel::GRAY8,
-                LOGO_W, LOGO_H,
+                LOGO_W,
+                LOGO_H,
                 Flags::FAST_BILINEAR,
             )
             .ok();

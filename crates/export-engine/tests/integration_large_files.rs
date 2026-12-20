@@ -20,15 +20,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Local test fixtures (committed to repository).
-const FIXTURE_DIR_LOCAL: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/small"
-);
+const FIXTURE_DIR_LOCAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small");
 /// CI-generated large fixtures (gitignored).
-const FIXTURE_DIR_CI: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/large"
-);
+const FIXTURE_DIR_CI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/large");
 
 /// Resolve fixture path: local first, then CI.
 fn fixture_path(name: &str) -> Option<PathBuf> {
@@ -132,12 +126,8 @@ fn run_export_measured(
     let edl = make_edl_streamcopy(src, start, end);
     let plan = plan_export(&edl)?;
 
-    let mut exec = SmartRenderExecutor::new(
-        edl.clips,
-        out.to_path_buf(),
-        "auto".into(),
-        "fast".into(),
-    );
+    let mut exec =
+        SmartRenderExecutor::new(edl.clips, out.to_path_buf(), "auto".into(), "fast".into());
 
     let start_time = Instant::now();
     let progress = |_p: f32| {};
@@ -235,7 +225,8 @@ fn large_file_smart_vs_reencode() {
         assert!(
             t_smart <= t_reencode * 1.5,
             "smart copy ({:.2}s) should not be much slower than re-encode ({:.2}s)",
-            t_smart, t_reencode
+            t_smart,
+            t_reencode
         );
     }
 
@@ -259,12 +250,8 @@ fn large_file_av_sync_stability() {
     let edl = make_edl_streamcopy(&src, 2.0, 8.0);
     let plan = plan_export(&edl).expect("plan_export failed");
 
-    let mut exec = SmartRenderExecutor::new(
-        edl.clips,
-        out.to_path_buf(),
-        "auto".into(),
-        "fast".into(),
-    );
+    let mut exec =
+        SmartRenderExecutor::new(edl.clips, out.to_path_buf(), "auto".into(), "fast".into());
     let progress = |_p: f32| {};
     let cancel = CancelToken::new();
     exec.run(&plan, &progress, &cancel).expect("export failed");
@@ -272,8 +259,7 @@ fn large_file_av_sync_stability() {
     assert!(out.exists(), "AV sync test output missing");
 
     // Verify output is decodable (basic check via ffmpeg-next)
-    let mut ictx = ffmpeg_next::format::input(out)
-        .expect("cannot open output for decode check");
+    let mut ictx = ffmpeg_next::format::input(out).expect("cannot open output for decode check");
 
     // Check first packet DTS is non-negative
     let mut first_video_dts = None;

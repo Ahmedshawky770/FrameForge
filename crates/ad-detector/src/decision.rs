@@ -4,15 +4,10 @@
 //! constituent signal events. Blocks exceeding the confidence threshold
 //! are emitted as AdCandidate.
 
-use crate::{
-    AdBlock, AdCandidate, AdDetectorConfig, SignalType,
-};
+use crate::{AdBlock, AdCandidate, AdDetectorConfig, SignalType};
 
 /// Score all ad blocks and return candidates above the confidence threshold.
-pub fn score_blocks(
-    blocks: &[AdBlock],
-    config: &AdDetectorConfig,
-) -> Vec<AdCandidate> {
+pub fn score_blocks(blocks: &[AdBlock], config: &AdDetectorConfig) -> Vec<AdCandidate> {
     let mut candidates: Vec<AdCandidate> = Vec::new();
 
     for block in blocks {

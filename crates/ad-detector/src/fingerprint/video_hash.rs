@@ -7,7 +7,7 @@
 
 use crate::{AdDetectorConfig, AdDetectorError};
 use ffmpeg_next::{
-    format, codec,
+    codec, format,
     software::scaling::{Context as SwsCtx, Flags},
     util::frame::Video as AvVideo,
 };
@@ -92,7 +92,9 @@ pub fn extract_video_hash(
                 Ok(()) => {}
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                     } else {
                         return Err(AdDetectorError::Decode(err_str));
                     }
@@ -111,7 +113,8 @@ pub fn extract_video_hash(
                     // Process only keyframes near our target timestamps.
                     if next_ts_idx < timestamps.len() && pts_sec >= timestamps[next_ts_idx] {
                         let gray = downscale_to_gray(&frame, &mut sws);
-                        let frame_hash = compute_dhash(&gray, DISPLAY_W as usize, DISPLAY_H as usize);
+                        let frame_hash =
+                            compute_dhash(&gray, DISPLAY_W as usize, DISPLAY_H as usize);
                         combined_hash ^= frame_hash;
                         frames_processed += 1;
                         next_ts_idx += 1;
@@ -124,7 +127,9 @@ pub fn extract_video_hash(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if err_str.contains("EAGAIN") || err_str.contains("Resource temporarily unavailable") {
+                    if err_str.contains("EAGAIN")
+                        || err_str.contains("Resource temporarily unavailable")
+                    {
                         break;
                     }
                     if err_str.contains("Eof") {

@@ -165,8 +165,7 @@ pub fn get_fingerprints(
     query.push_str(" ORDER BY start_sec");
 
     let mut stmt = conn.prepare(&query)?;
-    let param_refs: Vec<&dyn rusqlite::ToSql> =
-        params.iter().map(|p| p.as_ref()).collect();
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let rows = stmt.query_map(&param_refs[..], |row| {
         Ok(AdFingerprint {
             id: row.get(0)?,
@@ -201,7 +200,10 @@ pub fn confirm_fingerprint(conn: &Connection, id: i64) -> SqlResult<()> {
 
 /// Delete a fingerprint by ID.
 pub fn delete_fingerprint(conn: &Connection, id: i64) -> SqlResult<()> {
-    conn.execute("DELETE FROM ad_fingerprints WHERE id = ?1", rusqlite::params![id])?;
+    conn.execute(
+        "DELETE FROM ad_fingerprints WHERE id = ?1",
+        rusqlite::params![id],
+    )?;
     Ok(())
 }
 

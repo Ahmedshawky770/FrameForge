@@ -3,8 +3,8 @@
 //! Each module extracts a specific class of signal from the media file and
 //! returns `Vec<SignalEvent>`. The main detector merges and scores them.
 
-pub mod audio;
 pub mod aspect;
+pub mod audio;
 pub mod black;
 pub mod cc;
 pub mod logo;
@@ -19,7 +19,13 @@ pub fn clamp_time(t: f64, duration_sec: f64) -> f64 {
 }
 
 /// Build a SignalEvent with clamped times.
-pub fn make_event(signal_type: SignalType, start_sec: f64, end_sec: f64, strength: f32, duration_sec: f64) -> SignalEvent {
+pub fn make_event(
+    signal_type: SignalType,
+    start_sec: f64,
+    end_sec: f64,
+    strength: f32,
+    duration_sec: f64,
+) -> SignalEvent {
     SignalEvent {
         signal_type,
         start_sec: clamp_time(start_sec, duration_sec),

@@ -57,9 +57,7 @@ pub fn candidates_to_edl(candidates: &[AdCandidate]) -> Vec<EdlEntry> {
 
 /// Convert EDL entries to delete-range pairs (start, end) in seconds.
 pub fn edl_to_delete_ranges(edl: &[EdlEntry]) -> Vec<(f64, f64)> {
-    edl.iter()
-        .map(|e| (e.start_sec, e.end_sec))
-        .collect()
+    edl.iter().map(|e| (e.start_sec, e.end_sec)).collect()
 }
 
 /// Convert seconds to HH:MM:SS.mmm format.
@@ -120,7 +118,8 @@ pub fn export_edl(candidates: &[AdCandidate]) -> String {
         .unwrap();
         writeln!(
             out,
-            "      * FROM CLIP NAME: Ad_{event_num:03}  Confidence: {:.0}%", c.confidence * 100.0
+            "      * FROM CLIP NAME: Ad_{event_num:03}  Confidence: {:.0}%",
+            c.confidence * 100.0
         )
         .unwrap();
         writeln!(out).unwrap();
@@ -152,7 +151,12 @@ pub fn export_csv(candidates: &[AdCandidate]) -> String {
     let mut out = String::new();
     writeln!(out, "start_sec,end_sec,duration_sec,confidence,signals").unwrap();
     for c in candidates {
-        let signals = c.signals.iter().map(|s| format!("{:?}", s)).collect::<Vec<_>>().join(";");
+        let signals = c
+            .signals
+            .iter()
+            .map(|s| format!("{:?}", s))
+            .collect::<Vec<_>>()
+            .join(";");
         writeln!(
             out,
             "{:.3},{:.3},{:.3},{:.3},{}",
@@ -168,18 +172,13 @@ pub fn export_csv(candidates: &[AdCandidate]) -> String {
 }
 
 /// Export candidates in the specified format.
-pub fn export_candidates(
-    candidates: &[AdCandidate],
-    format: ExportFormat,
-) -> String {
+pub fn export_candidates(candidates: &[AdCandidate], format: ExportFormat) -> String {
     match format {
         ExportFormat::RangesJson => export_ranges_json(candidates),
         ExportFormat::Edl => export_edl(candidates),
         ExportFormat::Chapters => export_chapters(candidates),
         ExportFormat::Csv => export_csv(candidates),
-        ExportFormat::Json => {
-            serde_json::to_string_pretty(candidates).unwrap_or_default()
-        }
+        ExportFormat::Json => serde_json::to_string_pretty(candidates).unwrap_or_default(),
     }
 }
 

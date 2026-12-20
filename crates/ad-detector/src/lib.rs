@@ -218,22 +218,15 @@ pub fn detect_ads(
         .iter()
         .find(|s| s.kind == StreamKind::Video)
         .ok_or_else(|| AdDetectorError::InvalidParam("no video stream".into()))?;
-    let audio_stream = probed
-        .streams
-        .iter()
-        .find(|s| s.kind == StreamKind::Audio);
+    let audio_stream = probed.streams.iter().find(|s| s.kind == StreamKind::Audio);
     let duration_sec = probed.format.duration_sec.unwrap_or(0.0);
 
     let video_stream_idx = video_stream.index as usize;
     let audio_stream_idx = audio_stream.map(|s| s.index as usize);
 
     // Phase 1: Single-pass video signals (black + scene + logo + aspect in one decode).
-    let video_events = signals::video_multi::detect_video_signals(
-        path,
-        video_stream_idx,
-        config,
-        progress,
-    )?;
+    let video_events =
+        signals::video_multi::detect_video_signals(path, video_stream_idx, config, progress)?;
 
     // Phase 2: Audio signals (silence + loudness jump) in a second decode pass.
     let audio_events = if let Some(audio_idx) = audio_stream_idx {
@@ -434,11 +427,17 @@ pub fn load_truth(path: &Path) -> Result<Vec<(f64, f64, String)>, AdDetectorErro
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
-            let start = parse_hhmmss_mmms(parts[0])
-                .ok_or_else(|| AdDetectorError::InvalidParam(format!("invalid start time: {}", parts[0])))?;
-            let end = parse_hhmmss_mmms(parts[1])
-                .ok_or_else(|| AdDetectorError::InvalidParam(format!("invalid end time: {}", parts[1])))?;
-            let label = if parts.len() >= 3 { parts[2].to_string() } else { "ad".to_string() };
+            let start = parse_hhmmss_mmms(parts[0]).ok_or_else(|| {
+                AdDetectorError::InvalidParam(format!("invalid start time: {}", parts[0]))
+            })?;
+            let end = parse_hhmmss_mmms(parts[1]).ok_or_else(|| {
+                AdDetectorError::InvalidParam(format!("invalid end time: {}", parts[1]))
+            })?;
+            let label = if parts.len() >= 3 {
+                parts[2].to_string()
+            } else {
+                "ad".to_string()
+            };
             out.push((start, end, label));
         }
     }
@@ -524,16 +523,9 @@ pub fn evaluate(
     } else {
         0.0
     };
-    let duration_sec = candidates
-        .last()
-        .map(|c| c.end_sec)
-        .unwrap_or(0.0);
+    let duration_sec = candidates.last().map(|c| c.end_sec).unwrap_or(0.0);
     let hours = duration_sec / 3600.0;
-    let fa_per_hour = if hours > 0.0 {
-        fa as f64 / hours
-    } else {
-        0.0
-    };
+    let fa_per_hour = if hours > 0.0 { fa as f64 / hours } else { 0.0 };
     let precision = if candidates.len() > 0 {
         hits as f64 / candidates.len() as f64
     } else {

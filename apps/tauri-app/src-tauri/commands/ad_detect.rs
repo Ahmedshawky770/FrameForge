@@ -1,6 +1,10 @@
 use frameforge_ad_detector::{
-    AdDetectorConfig, detect_ads as ad_detector_run,
-    fingerprint::db::{open_db, insert_fingerprint, get_fingerprints, confirm_fingerprint, delete_fingerprint, AdFingerprint},
+    detect_ads as ad_detector_run,
+    fingerprint::db::{
+        confirm_fingerprint, delete_fingerprint, get_fingerprints, insert_fingerprint, open_db,
+        AdFingerprint,
+    },
+    AdDetectorConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -92,68 +96,85 @@ pub async fn detect_ads(
     let config_owned = config;
     let app_handle = app.clone();
 
-    let result: Result<AdDetectionResult, String> = tokio::task::spawn_blocking(move || -> Result<AdDetectionResult, String> {
-        let path = Path::new(&source_path_clone);
+    let result: Result<AdDetectionResult, String> =
+        tokio::task::spawn_blocking(move || -> Result<AdDetectionResult, String> {
+            let path = Path::new(&source_path_clone);
 
-        let config = AdDetectorConfig {
-            min_ad_duration_sec: config_owned.min_ad_duration_sec,
-            max_ad_duration_sec: config_owned.max_ad_duration_sec,
-            confidence_threshold: config_owned.confidence_threshold,
-            merge_gap_sec: 2.0,
-            black_threshold: config_owned.black_threshold,
-            min_black_run_sec: config_owned.min_black_run_sec,
-            scene_change_threshold: config_owned.scene_change_threshold,
-            silence_rms_threshold: config_owned.silence_rms_threshold,
-            loudness_jump_threshold: config_owned.loudness_jump_threshold,
-            logo_change_threshold: config_owned.logo_change_threshold,
-            weight_black: config_owned.weight_black,
-            weight_scene: config_owned.weight_scene,
-            weight_silence: config_owned.weight_silence,
-            weight_loudness: config_owned.weight_loudness,
-            weight_aspect: config_owned.weight_aspect,
-            weight_logo: config_owned.weight_logo,
-            weight_cc: config_owned.weight_cc,
-            weight_fingerprint: config_owned.weight_fingerprint,
-            fingerprint_db_path: None, // fingerprint disabled during initial detection
-            enable_fingerprint: false, // only enabled on explicit user confirmation
-        };
+            let config = AdDetectorConfig {
+                min_ad_duration_sec: config_owned.min_ad_duration_sec,
+                max_ad_duration_sec: config_owned.max_ad_duration_sec,
+                confidence_threshold: config_owned.confidence_threshold,
+                merge_gap_sec: 2.0,
+                black_threshold: config_owned.black_threshold,
+                min_black_run_sec: config_owned.min_black_run_sec,
+                scene_change_threshold: config_owned.scene_change_threshold,
+                silence_rms_threshold: config_owned.silence_rms_threshold,
+                loudness_jump_threshold: config_owned.loudness_jump_threshold,
+                logo_change_threshold: config_owned.logo_change_threshold,
+                weight_black: config_owned.weight_black,
+                weight_scene: config_owned.weight_scene,
+                weight_silence: config_owned.weight_silence,
+                weight_loudness: config_owned.weight_loudness,
+                weight_aspect: config_owned.weight_aspect,
+                weight_logo: config_owned.weight_logo,
+                weight_cc: config_owned.weight_cc,
+                weight_fingerprint: config_owned.weight_fingerprint,
+                fingerprint_db_path: None, // fingerprint disabled during initial detection
+                enable_fingerprint: false, // only enabled on explicit user confirmation
+            };
 
-        // Probe the file first
-        let probed = frameforge_media_probe::probe(path)
-            .map_err(|e| format!("probe failed: {e}"))?;
+            // Probe the file first
+            let probed =
+                frameforge_media_probe::probe(path).map_err(|e| format!("probe failed: {e}"))?;
 
-        let video_stream = probed.streams.iter()
-            .find(|s| s.kind == frameforge_media_probe::StreamKind::Video)
-            .ok_or("no video stream found")?;
+            let video_stream = probed
+                .streams
+                .iter()
+                .find(|s| s.kind == frameforge_media_probe::StreamKind::Video)
+                .ok_or("no video stream found")?;
 
-        let audio_stream = probed.streams.iter()
-            .find(|s| s.kind == frameforge_media_probe::StreamKind::Audio);
+            let audio_stream = probed
+                .streams
+                .iter()
+                .find(|s| s.kind == frameforge_media_probe::StreamKind::Audio);
 
-        let video_codec = video_stream.codec.clone();
-        let audio_codec = audio_stream.map(|s| s.codec.clone()).unwrap_or_else(|| "none".to_string());
-        let duration_sec = probed.format.duration_sec.unwrap_or(0.0);
+            let video_codec = video_stream.codec.clone();
+            let audio_codec = audio_stream
+                .map(|s| s.codec.clone())
+                .unwrap_or_else(|| "none".to_string());
+            let duration_sec = probed.format.duration_sec.unwrap_or(0.0);
 
-        // Run ad detection with progress reporting
-        let candidates = ad_detector_run(path, &config, Some(&|pct| {
-            let _ = app_handle.emit("ad-detect-progress", serde_json::json!({ "progress": pct }));
-        }))
-        .map_err(|e| format!("ad detection failed: {e}"))?;
+            // Run ad detection with progress reporting
+            let candidates = ad_detector_run(
+                path,
+                &config,
+                Some(&|pct| {
+                    let _ = app_handle
+                        .emit("ad-detect-progress", serde_json::json!({ "progress": pct }));
+                }),
+            )
+            .map_err(|e| format!("ad detection failed: {e}"))?;
 
-        // Convert candidates
-        let candidates: Vec<AdCandidate> = candidates.into_iter().map(|c| AdCandidate {
-            start_sec: c.start_sec,
-            end_sec: c.end_sec,
-            confidence: c.confidence,
-            signals: c.signals.into_iter().map(|s| format!("{:?}", s)).collect(),
-        }).collect();
+            // Convert candidates
+            let candidates: Vec<AdCandidate> = candidates
+                .into_iter()
+                .map(|c| AdCandidate {
+                    start_sec: c.start_sec,
+                    end_sec: c.end_sec,
+                    confidence: c.confidence,
+                    signals: c.signals.into_iter().map(|s| format!("{:?}", s)).collect(),
+                })
+                .collect();
 
-        Ok(AdDetectionResult {
-            candidates,
-            duration_sec,
-            video_codec,
-            audio_codec,
+            Ok(AdDetectionResult {
+                candidates,
+                duration_sec,
+                video_codec,
+                audio_codec,
+            })
         })
-    }).await.map_err(|e| format!("task join error: {e}"))?;
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
 
     Ok(result?)
 }
@@ -213,18 +234,22 @@ pub struct FingerprintConfirmInput {
 /// Add a new confirmed ad fingerprint to the database.
 #[command]
 pub async fn fingerprint_add(input: FingerprintAddInput) -> Result<FingerprintAddResult, String> {
-    let conn = open_db(Path::new(&input.db_path))
-        .map_err(|e| format!("open fingerprint DB: {e}"))?;
+    let conn =
+        open_db(Path::new(&input.db_path)).map_err(|e| format!("open fingerprint DB: {e}"))?;
 
     // Extract real perceptual hashes if source_path is provided.
     let (video_hash, audio_hash) = if let Some(source_path) = input.source_path {
         let path = Path::new(&source_path);
-        let probed = frameforge_media_probe::probe(path)
-            .map_err(|e| format!("probe failed: {e}"))?;
-        let video_stream = probed.streams.iter()
+        let probed =
+            frameforge_media_probe::probe(path).map_err(|e| format!("probe failed: {e}"))?;
+        let video_stream = probed
+            .streams
+            .iter()
             .find(|s| s.kind == frameforge_media_probe::StreamKind::Video)
             .ok_or("no video stream found")?;
-        let audio_stream = probed.streams.iter()
+        let audio_stream = probed
+            .streams
+            .iter()
             .find(|s| s.kind == frameforge_media_probe::StreamKind::Audio);
 
         use frameforge_ad_detector::AdDetectorConfig;
@@ -271,10 +296,14 @@ pub async fn fingerprint_add(input: FingerprintAddInput) -> Result<FingerprintAd
         created_at: None,
     };
 
-    let id = insert_fingerprint(&conn, &fp)
-        .map_err(|e| format!("insert fingerprint: {e}"))?;
+    let id = insert_fingerprint(&conn, &fp).map_err(|e| format!("insert fingerprint: {e}"))?;
 
-    Ok(FingerprintAddResult { id, success: true, video_hash, audio_hash })
+    Ok(FingerprintAddResult {
+        id,
+        success: true,
+        video_hash,
+        audio_hash,
+    })
 }
 
 /// Get all fingerprints for a channel/program.
@@ -282,32 +311,34 @@ pub async fn fingerprint_add(input: FingerprintAddInput) -> Result<FingerprintAd
 pub async fn fingerprint_get_all(
     input: FingerprintGetAllInput,
 ) -> Result<Vec<AdFingerprint>, String> {
-    let conn = open_db(Path::new(&input.db_path))
-        .map_err(|e| format!("open fingerprint DB: {e}"))?;
+    let conn =
+        open_db(Path::new(&input.db_path)).map_err(|e| format!("open fingerprint DB: {e}"))?;
 
-    get_fingerprints(&conn, input.channel_id.as_deref(), input.program_id.as_deref())
-        .map_err(|e| format!("get fingerprints: {e}"))
+    get_fingerprints(
+        &conn,
+        input.channel_id.as_deref(),
+        input.program_id.as_deref(),
+    )
+    .map_err(|e| format!("get fingerprints: {e}"))
 }
 
 /// Delete a fingerprint by ID.
 #[command]
 pub async fn fingerprint_delete(input: FingerprintDeleteInput) -> Result<bool, String> {
-    let conn = open_db(Path::new(&input.db_path))
-        .map_err(|e| format!("open fingerprint DB: {e}"))?;
+    let conn =
+        open_db(Path::new(&input.db_path)).map_err(|e| format!("open fingerprint DB: {e}"))?;
 
-    delete_fingerprint(&conn, input.id)
-        .map_err(|e| format!("delete fingerprint: {e}"))?;
+    delete_fingerprint(&conn, input.id).map_err(|e| format!("delete fingerprint: {e}"))?;
     Ok(true)
 }
 
 /// Mark a fingerprint as user-confirmed.
 #[command]
 pub async fn fingerprint_confirm(input: FingerprintConfirmInput) -> Result<bool, String> {
-    let conn = open_db(Path::new(&input.db_path))
-        .map_err(|e| format!("open fingerprint DB: {e}"))?;
+    let conn =
+        open_db(Path::new(&input.db_path)).map_err(|e| format!("open fingerprint DB: {e}"))?;
 
-    confirm_fingerprint(&conn, input.id)
-        .map_err(|e| format!("confirm fingerprint: {e}"))?;
+    confirm_fingerprint(&conn, input.id).map_err(|e| format!("confirm fingerprint: {e}"))?;
     Ok(true)
 }
 
@@ -360,14 +391,17 @@ pub async fn ad_detect_export(input: AdExportInput) -> Result<AdExportResult, St
             start_sec: c.start_sec,
             end_sec: c.end_sec,
             confidence: c.confidence,
-            signals: c.signals.iter().map(|s| frameforge_ad_detector::signal_type_from_str(s)).collect(),
+            signals: c
+                .signals
+                .iter()
+                .map(|s| frameforge_ad_detector::signal_type_from_str(s))
+                .collect(),
         })
         .collect();
 
     let content = export_candidates(&candidates, format);
 
-    std::fs::write(&input.output_path, &content)
-        .map_err(|e| format!("write export: {e}"))?;
+    std::fs::write(&input.output_path, &content).map_err(|e| format!("write export: {e}"))?;
 
     Ok(AdExportResult {
         success: true,
@@ -406,12 +440,11 @@ pub struct AdEvaluateResult {
 #[command]
 pub async fn ad_detect_evaluate(input: AdEvaluateInput) -> Result<AdEvaluateResult, String> {
     use frameforge_ad_detector::{
-        evaluation::evaluate_iou, load_truth as eval_load_truth,
-        AdCandidate,
+        evaluation::evaluate_iou, load_truth as eval_load_truth, AdCandidate,
     };
 
-    let truth = eval_load_truth(Path::new(&input.truth_path))
-        .map_err(|e| format!("load truth: {e}"))?;
+    let truth =
+        eval_load_truth(Path::new(&input.truth_path)).map_err(|e| format!("load truth: {e}"))?;
 
     let candidates: Vec<AdCandidate> = input
         .candidates
@@ -420,16 +453,15 @@ pub async fn ad_detect_evaluate(input: AdEvaluateInput) -> Result<AdEvaluateResu
             start_sec: c.start_sec,
             end_sec: c.end_sec,
             confidence: c.confidence,
-            signals: c.signals.iter().map(|s| frameforge_ad_detector::signal_type_from_str(s)).collect(),
+            signals: c
+                .signals
+                .iter()
+                .map(|s| frameforge_ad_detector::signal_type_from_str(s))
+                .collect(),
         })
         .collect();
 
-    let eval = evaluate_iou(
-        &candidates,
-        &truth,
-        input.iou_threshold,
-        input.duration_sec,
-    );
+    let eval = evaluate_iou(&candidates, &truth, input.iou_threshold, input.duration_sec);
 
     Ok(AdEvaluateResult {
         hits: eval.hits,
@@ -465,8 +497,7 @@ pub struct AdLoadTruthResult {
 pub async fn ad_detect_load_truth(input: AdLoadTruthInput) -> Result<AdLoadTruthResult, String> {
     use frameforge_ad_detector::load_truth;
 
-    let truth = load_truth(Path::new(&input.truth_path))
-        .map_err(|e| format!("load truth: {e}"))?;
+    let truth = load_truth(Path::new(&input.truth_path)).map_err(|e| format!("load truth: {e}"))?;
 
     let ads: Vec<[f64; 2]> = truth.iter().map(|(s, e, _)| [*s, *e]).collect();
 
@@ -475,4 +506,3 @@ pub async fn ad_detect_load_truth(input: AdLoadTruthInput) -> Result<AdLoadTruth
         ads,
     })
 }
-
