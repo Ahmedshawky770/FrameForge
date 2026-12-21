@@ -2211,6 +2211,7 @@ const elsPlaceholder = document.getElementById('placeholder');
                 weightLogo: config.weight_logo,
                 weightCc: config.weight_cc,
                 weightFingerprint: config.weight_fingerprint,
+                enableFingerprint: false,
               },
             });
             

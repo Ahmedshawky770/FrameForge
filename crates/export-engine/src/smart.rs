@@ -380,10 +380,15 @@ fn build_sync_events(
             delta,
             restore_at: if delta < 0 { Some(end) } else { None },
         });
+        // The end event of a positive range offset is a catch-up drop that
+        // must only consume post-range audio.  When the range ends at the
+        // end of the export there is nothing after it to drop, so the drop
+        // carries a deadline at the range end and is discarded there instead
+        // of eating the tail (source-window sync semantics).
         events.push(SyncEvent {
             at: end,
             delta: -delta,
-            restore_at: None,
+            restore_at: if delta > 0 { Some(end) } else { None },
         });
     }
     events.sort_by_key(|ev| ev.at);
@@ -2927,10 +2932,12 @@ fn process_audio(
                     if of.samples() == 0 {
                         continue;
                     }
-                    enqueue_audio_frame(t, octx, &mut of)?;
+                    let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
+                    enqueue_audio_frame(t, octx, &mut of, seg_end_samples)?;
                 }
             } else {
-                enqueue_audio_frame(t, octx, &mut frame)?;
+                let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
+                enqueue_audio_frame(t, octx, &mut frame, seg_end_samples)?;
             }
         }
     }
@@ -2949,10 +2956,14 @@ fn process_audio(
 /// frames as the FIFO now contains. Applies any audio-sync events (global +
 /// per-range offsets) due at the frame's nominal (source) position, and
 /// consumes pending drops from the front of the incoming frame.
+/// `seg_end_samples` is the segment end in output-rate samples; catch-up
+/// drops are never applied to frames at or past it, so a range that ends at
+/// the segment end does not eat its own tail (source-window sync semantics).
 fn enqueue_audio_frame(
     t: &mut AudioTranscoder,
     octx: &mut format::context::Output,
     frame: &mut ffmpeg_next::util::frame::Audio,
+    seg_end_samples: i64,
 ) -> Result<()> {
     // 1. Advance the nominal (source-sample) counter by this frame and
     // apply sync events due at its start. Events and drop deadlines live
@@ -2981,7 +2992,10 @@ fn enqueue_audio_frame(
     // the samples it must remove are at or after that position — exactly
     // the incoming frame and its successors, never samples already
     // queued in the FIFO (those precede the drop position).
-    if t.sync.pending_drop() > 0 {
+    // Frames at or past seg_end are not eligible: a range ending at the
+    // segment end has no post-range audio to absorb the delay, so the
+    // output runs long instead of eating the range tail.
+    if t.sync.pending_drop() > 0 && frame_source_start < seg_end_samples {
         let drop = t.sync.take_drop(frame.samples());
         if drop > 0 {
             if drop >= frame.samples() {
@@ -3134,6 +3148,11 @@ fn flush_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output)
             t.sync.request_drop(-ev.delta, ev.restore_at);
         }
     }
+
+    // Expire drops whose range ended at the final source position: no
+    // post-range audio remains to absorb the correction, so the drop must
+    // not eat the tail (source-window sync semantics).
+    t.sync.begin_segment(t.source_pts);
 
     // Honor any remaining negative-delta drop by discarding that many
     // samples from the stream tail, so a correction that reaches the end
@@ -4122,7 +4141,7 @@ mod tests {
                 ev(240000, 48000, None),
                 // Range [10, 15] offset +2s: silence at start, drop at end.
                 ev(480000, 96000, None),
-                ev(720000, -96000, None),
+                ev(720000, -96000, Some(720000)),
             ]
         );
     }
@@ -4202,7 +4221,7 @@ mod tests {
         let events = build_sync_events(Some(&sync), 48000, &[(60.0, 90.0)]);
         assert_eq!(
             events,
-            vec![ev(0, 48000, None), ev(30 * 48000, -48000, None)]
+            vec![ev(0, 48000, None), ev(30 * 48000, -48000, Some(30 * 48000))]
         );
     }
 
