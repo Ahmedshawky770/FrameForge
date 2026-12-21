@@ -6,12 +6,11 @@
 use clap::Parser;
 use frameforge_ad_detector::evaluation::{evaluate_iou, EvaluationResult};
 use frameforge_ad_detector::{
-    detect_ads,
     edl::{export_candidates, ExportFormat},
     evaluation::compare_phases,
-    load_truth, AdCandidate, AdDetectorConfig,
+    load_truth, AdDetectorConfig,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -170,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         weight_logo: args.weight_logo,
         weight_cc: args.weight_cc,
         weight_fingerprint: args.weight_fingerprint,
-        fingerprint_db_path: args.fingerprint_db.map(PathBuf::from),
+        fingerprint_db_path: args.fingerprint_db,
         enable_fingerprint: false,
     };
 
@@ -221,22 +220,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Phase comparison if both ground truths provided
-    if let (Some(truth_a_path), Some(truth_b_path)) = (&args.truth, &args.truth_b) {
-        let truth_a = load_truth(truth_a_path)?;
-        let truth_b = load_truth(truth_b_path)?;
+    if args.truth.is_some() {
+        if let Some(truth_b_path) = &args.truth_b {
+            let truth_b = load_truth(truth_b_path)?;
 
-        let eval_b = evaluate_iou(&candidates, &truth_b, args.iou_threshold, duration_sec);
+            let eval_b = evaluate_iou(&candidates, &truth_b, args.iou_threshold, duration_sec);
 
-        if let Some(eval_a) = eval_a.clone() {
-            let comp = compare_phases(&args.phase_a_label, &args.phase_b_label, eval_a, eval_b);
-            println!(
-                "\nPhase Comparison ({} vs {}):",
-                comp.phase_a_label, comp.phase_b_label
-            );
-            println!("  Recall change: {:+.2}%", comp.recall_improvement * 100.0);
-            println!("  Precision change: {:+.2}%", comp.precision_change * 100.0);
-            println!("  F1 change: {:+.2}%", comp.f1_change * 100.0);
-            println!("  False alarms change: {:+.1}", comp.fa_change);
+            if let Some(eval_a) = eval_a.clone() {
+                let comp = compare_phases(&args.phase_a_label, &args.phase_b_label, eval_a, eval_b);
+                println!(
+                    "\nPhase Comparison ({} vs {}):",
+                    comp.phase_a_label, comp.phase_b_label
+                );
+                println!("  Recall change: {:+.2}%", comp.recall_improvement * 100.0);
+                println!("  Precision change: {:+.2}%", comp.precision_change * 100.0);
+                println!("  F1 change: {:+.2}%", comp.f1_change * 100.0);
+                println!("  False alarms change: {:+.1}", comp.fa_change);
+            }
         }
     }
 

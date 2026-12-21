@@ -80,8 +80,8 @@ pub fn detect_aspect_changes(
                     let width = frame.width();
                     let height = frame.height();
 
-                    let changed = prev_width.map_or(false, |pw| pw != width)
-                        || prev_height.map_or(false, |ph| ph != height);
+                    let changed = prev_width.is_some_and(|pw| pw != width)
+                        || prev_height.is_some_and(|ph| ph != height);
 
                     if changed {
                         events.push(SignalEvent {

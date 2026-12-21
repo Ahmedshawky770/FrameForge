@@ -526,7 +526,7 @@ pub fn evaluate(
     let duration_sec = candidates.last().map(|c| c.end_sec).unwrap_or(0.0);
     let hours = duration_sec / 3600.0;
     let fa_per_hour = if hours > 0.0 { fa as f64 / hours } else { 0.0 };
-    let precision = if candidates.len() > 0 {
+    let precision = if !candidates.is_empty() {
         hits as f64 / candidates.len() as f64
     } else {
         0.0

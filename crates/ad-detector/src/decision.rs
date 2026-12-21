@@ -75,7 +75,7 @@ fn compute_confidence(block: &AdBlock, config: &AdDetectorConfig) -> f32 {
 
     // Duration bonus: ads are typically 15-120 seconds
     let duration = block.end_sec - block.start_sec;
-    let duration_factor = if duration >= 15.0 && duration <= 120.0 {
+    let duration_factor = if (15.0..=120.0).contains(&duration) {
         1.0
     } else if duration < 15.0 {
         0.5

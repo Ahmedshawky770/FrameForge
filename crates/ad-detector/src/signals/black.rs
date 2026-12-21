@@ -170,7 +170,7 @@ fn mean_luminance(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> f64 {
         return 0.0;
     }
 
-    let stride = out.stride(0) as usize;
+    let stride = out.stride(0);
     let data = out.data(0);
     let h = DISPLAY_H as usize;
     let w = DISPLAY_W as usize;

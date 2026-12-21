@@ -183,7 +183,7 @@ fn downscale_to_gray(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         return vec![0; (DISPLAY_W * DISPLAY_H) as usize];
     }
 
-    let stride = out.stride(0) as usize;
+    let stride = out.stride(0);
     let data = out.data(0);
     let h = DISPLAY_H as usize;
     let w = DISPLAY_W as usize;

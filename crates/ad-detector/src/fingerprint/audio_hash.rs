@@ -156,7 +156,7 @@ pub fn extract_audio_hash(
 /// Extract mono f64 samples [-1, 1] from audio frame.
 fn extract_samples(frame: &AvAudio) -> Vec<f64> {
     let ch = frame.channels() as usize;
-    let nb = frame.samples() as usize;
+    let nb = frame.samples();
     let fmt = frame.format();
     let planes = if fmt.is_planar() { ch.max(1) } else { 1 };
 
@@ -240,7 +240,7 @@ fn compute_chroma(samples: &[f64], sample_rate: f64) -> [f64; CHROMA_BINS] {
     }
 
     // Compute FFT-like magnitude for each pitch class using Goertzel algorithm.
-    for bin in 0..CHROMA_BINS {
+    for (bin, chroma_bin) in chroma.iter_mut().enumerate().take(CHROMA_BINS) {
         // Center frequency for this pitch class across all octaves.
         // We sum energy from all octaves of this pitch class.
         let mut total_energy = 0.0;
@@ -274,7 +274,7 @@ fn compute_chroma(samples: &[f64], sample_rate: f64) -> [f64; CHROMA_BINS] {
             f *= semitone_ratio;
         }
 
-        chroma[bin] = total_energy.sqrt();
+        *chroma_bin = total_energy.sqrt();
     }
 
     // Normalize chroma vector.

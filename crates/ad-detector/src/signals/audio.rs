@@ -180,7 +180,7 @@ pub fn detect_audio_signals(
 /// Extract mono f64 samples [-1, 1] from audio frame.
 fn extract_samples(frame: &AvAudio) -> Vec<f64> {
     let ch = frame.channels() as usize;
-    let nb = frame.samples() as usize;
+    let nb = frame.samples();
     let fmt = frame.format();
     let planes = if fmt.is_planar() { ch.max(1) } else { 1 };
 

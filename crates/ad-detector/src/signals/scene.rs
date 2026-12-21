@@ -86,7 +86,7 @@ pub fn detect_scene_changes(
                     let pts_sec = pts as f64 * tb_f64;
 
                     let gray = downscale_to_gray(&frame, &mut sws);
-                    let gray_vec: Vec<u8> = gray.iter().copied().collect();
+                    let gray_vec: Vec<u8> = gray.to_vec();
 
                     let diff = match prev_y {
                         Some(p) => {
@@ -167,7 +167,7 @@ fn downscale_to_gray(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         return Vec::new();
     }
 
-    let stride = out.stride(0) as usize;
+    let stride = out.stride(0);
     let data = out.data(0);
     let h = DISPLAY_H as usize;
     let w = DISPLAY_W as usize;

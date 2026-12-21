@@ -162,8 +162,8 @@ pub fn detect_video_signals(
                     // --- Aspect change ---
                     let width = frame.width();
                     let height = frame.height();
-                    if prev_width.map_or(false, |pw| pw != width)
-                        || prev_height.map_or(false, |ph| ph != height)
+                    if prev_width.is_some_and(|pw| pw != width)
+                        || prev_height.is_some_and(|ph| ph != height)
                     {
                         events.push(SignalEvent {
                             signal_type: SignalType::AspectChange,
@@ -176,8 +176,8 @@ pub fn detect_video_signals(
                     prev_height = Some(height);
 
                     frame_count += 1;
-                    if let Some(p) = progress.as_deref() {
-                        if frame_count % 50 == 0 {
+                    if let Some(p) = progress {
+                        if frame_count.is_multiple_of(50) {
                             let pct = if duration_sec > 0.0 {
                                 pts_sec / duration_sec * 100.0
                             } else {
@@ -262,7 +262,7 @@ fn downscale_gray_160(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         return Vec::new();
     }
 
-    let stride = out.stride(0) as usize;
+    let stride = out.stride(0);
     let data = out.data(0);
     let h = BLACK_H as usize;
     let w = BLACK_W as usize;
@@ -316,7 +316,7 @@ fn extract_corners_320(frame: &AvVideo, sws: &mut Option<SwsCtx>) -> Vec<u8> {
         return Vec::new();
     }
 
-    let stride = out.stride(0) as usize;
+    let stride = out.stride(0);
     let data = out.data(0);
     let h = LOGO_H as usize;
     let w = LOGO_W as usize;
