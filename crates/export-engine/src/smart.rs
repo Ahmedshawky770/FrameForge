@@ -2100,23 +2100,20 @@ fn remux_copy(input: &Path, output: &Path, fmt: &str, timescale: Option<i64>) ->
         // Rebase DTS/PTS to be non-negative and monotonic within this stream.
         let pkt_dts = pkt.dts();
         let pkt_pts = pkt.pts();
-        match (pkt_dts, pkt_pts) {
-            (Some(dts), Some(pts)) => {
-                let new_dts = match last_dts[oi_usize] {
-                    Some(ld) if dts <= ld => ld + 1,
-                    _ => dts.max(0),
-                };
-                let new_pts = match last_dts[oi_usize] {
-                    Some(ld) if pts <= ld => ld + 1,
-                    _ => pts.max(0),
-                };
-                pkt.set_dts(Some(new_dts));
-                pkt.set_pts(Some(new_pts));
-                last_dts[oi_usize] = Some(new_dts);
-                base_offsets[oi_usize] = new_dts;
-                base_dts_offsets[oi_usize] = new_pts;
-            }
-            _ => {}
+        if let (Some(dts), Some(pts)) = (pkt_dts, pkt_pts) {
+            let new_dts = match last_dts[oi_usize] {
+                Some(ld) if dts <= ld => ld + 1,
+                _ => dts.max(0),
+            };
+            let new_pts = match last_dts[oi_usize] {
+                Some(ld) if pts <= ld => ld + 1,
+                _ => pts.max(0),
+            };
+            pkt.set_dts(Some(new_dts));
+            pkt.set_pts(Some(new_pts));
+            last_dts[oi_usize] = Some(new_dts);
+            base_offsets[oi_usize] = new_dts;
+            base_dts_offsets[oi_usize] = new_pts;
         }
 
         pkt.write_interleaved(&mut octx)
