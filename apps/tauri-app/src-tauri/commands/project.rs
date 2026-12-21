@@ -6,7 +6,8 @@ use frameforge_core_types::{
 use frameforge_edit_engine::{plan_export, validate_edl};
 use frameforge_export_engine::{
     clear_last_encoder_report, disk_space_free, last_encoder_report, output_format_from_extension,
-    ExportExecutor, ReencodeExecutor, SmartRenderExecutor, StreamCopyExecutor,
+    split_segment_internal, ExportExecutor, ReencodeExecutor, SmartRenderExecutor,
+    StreamCopyExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
@@ -1213,44 +1214,11 @@ pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Re
                 .to_owned();
             let tmp_path = split_tmp_path(&parent, batch, i, &extension);
 
-            // Frame-accurate cut: input seeking decodes from the preceding
-            // keyframe and discards frames before `start`, so the output
-            // begins exactly at the requested time. A packet copy (-c copy)
-            // cannot do this — it would start at the previous keyframe and
-            // silently deliver up to a GOP more than requested.
-            let status = std::process::Command::new("ffmpeg")
-                .arg("-y")
-                .arg("-v")
-                .arg("error")
-                .arg("-ss")
-                .arg(format!("{:.6}", seg.start))
-                .arg("-i")
-                .arg(&src)
-                .arg("-t")
-                .arg(format!("{:.6}", seg.end - seg.start))
-                .arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("veryfast")
-                .arg("-crf")
-                .arg("18")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg(&tmp_path)
-                .status()
-                .map_err(|e| format!("ffmpeg failed to start: {e}"));
-            let status = match status {
-                Ok(s) => s,
-                Err(e) => {
-                    cleanup_temps(&temp_paths, Some(&tmp_path));
-                    return Err(e);
-                }
-            };
-            if !status.success() {
+            // Frame-accurate cut implemented internally with ffmpeg-next
+            // (no external ffmpeg CLI dependency).
+            if let Err(e) = split_segment_internal(Path::new(&src), seg.start, seg.end, &tmp_path) {
                 cleanup_temps(&temp_paths, Some(&tmp_path));
-                return Err(format!("split segment {} failed: {}", i, status));
+                return Err(format!("split segment {} failed: {}", i, e));
             }
             temp_paths.push((tmp_path, out_path));
         }

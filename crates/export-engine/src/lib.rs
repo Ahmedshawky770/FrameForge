@@ -18,6 +18,9 @@ pub(crate) mod vaapi;
 mod smart;
 pub use smart::SmartRenderExecutor;
 
+mod split;
+pub use split::split_segment_internal;
+
 mod ui;
 pub use ui::{estimate_export_seconds, export_reason, lossless_badge_visible, ExportPath};
 
