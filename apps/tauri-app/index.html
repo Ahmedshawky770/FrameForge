@@ -129,6 +129,7 @@
         <button id="btn-undo" class="icon secondary" title="Undo (Ctrl+Z)" data-i18n-title="title.undo" data-i18n="btn.undo">↺</button>
         <button id="btn-redo" class="icon secondary" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="title.redo" data-i18n="btn.redo">↻</button>
         <button id="btn-show-merge" class="secondary" data-i18n="btn.merge">Merge Videos</button>
+        <button id="btn-show-convert" class="secondary" data-i18n="btn.convert">Convert TS to MP4</button>
         <button id="btn-ad-manager" class="secondary" data-i18n="tab.adManager">Ad Manager</button>
       </div>
 
@@ -316,6 +317,43 @@
             <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <p data-i18n="label.noVideosAdded">No videos added</p>
             <small data-i18n="label.clickAddVideos">Click "Add Videos" to select files</small>
+          </div>
+        </div>
+  </div>
+
+    <!-- Convert TS to MP4 page -->
+    <div id="convert-page" style="display:none; height:100%; overflow-y:auto; padding:var(--space-4);">
+      <header>
+        <button id="btn-back-convert" data-i18n="btn.convertBack">Back</button>
+        <h1 data-i18n="label.convertTitle">Convert TS to MP4</h1>
+        <button id="btn-convert-add" class="primary" data-i18n="btn.convertAdd">Add TS Files</button>
+        <button id="btn-convert-all" class="primary" data-i18n="btn.convertConvert">Convert All</button>
+       <button id="btn-convert-folder" data-i18n="msg.convert-choose-folder">Choose output folder</button>
+       <span id="convert-output-dir" style="font-size:0.85em;opacity:0.8;"></span>
+       <label style="font-size:0.85em;">Encoder:
+         <select id="convert-encoder">
+           <option value="copy">Copy</option>
+           <option value="auto">Auto</option>
+           <option value="libx264">H.264</option>
+         </select>
+       </label>
+       <label style="font-size:0.85em;">Preset:
+         <select id="convert-preset">
+           <option value="fast">Fast</option>
+           <option value="medium">Medium</option>
+           <option value="slow">Slow</option>
+         </select>
+       </label>
+       <progress id="convert-all-progress" value="0" max="100" style="width:160px;height:6px;"></progress>
+      </header>
+      <div id="convert-list" role="list" aria-label="Convert list" data-i18n-aria="aria.convertList">
+      <!-- Convert items inserted here by JS -->
+    </div>
+    <div id="convert-empty" role="status" aria-live="polite">
+          <div class="empty-state">
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <p data-i18n="label.noVideosAdded">No TS files added</p>
+            <small data-i18n="label.clickAddVideos">Click "Add TS Files" to select files</small>
           </div>
         </div>
   </div>

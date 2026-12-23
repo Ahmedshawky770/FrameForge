@@ -790,3 +790,90 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// Validate that `path` is a complete, decodable media file.
+pub fn validate_output(
+    path: &std::path::Path,
+    expected_duration: Option<f64>,
+) -> Result<(), FrameForgeError> {
+    let meta = std::fs::metadata(path).map_err(FrameForgeError::Io)?;
+    if meta.len() < 1024 {
+        return Err(FrameForgeError::Probe(format!(
+            "output file too small ({} bytes)",
+            meta.len()
+        )));
+    }
+
+    let probe = probe(path)?;
+    let has_video = probe
+        .streams
+        .iter()
+        .any(|s| matches!(s.kind, StreamKind::Video));
+    if !has_video {
+        return Err(FrameForgeError::Probe("output has no video stream".into()));
+    }
+    let duration = probe.format.duration_sec.unwrap_or(0.0);
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(FrameForgeError::Probe("output duration is not finite".into()));
+    }
+    if let Some(expected) = expected_duration {
+        if expected > 0.0 {
+            let tol = (expected * 0.15).max(1.0);
+            if (duration - expected).abs() > tol {
+                return Err(FrameForgeError::Probe(format!(
+                    "output duration {duration:.3}s differs from expected {expected:.3}s by more than {tol:.3}s"
+                )));
+            }
+        }
+    }
+
+    decode_one_frame(path, None)?;
+    if duration > 1.0 {
+        decode_one_frame(path, Some((duration - 1.0).max(0.0)))?;
+    }
+    Ok(())
+}
+
+fn decode_one_frame(
+    path: &std::path::Path,
+    seek_to: Option<f64>,
+) -> Result<(), FrameForgeError> {
+    ensure_ffmpeg_init()?;
+    let mut ictx = ffmpeg_next::format::input(path)
+        .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
+    let video_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .ok_or_else(|| FrameForgeError::Probe("no video stream found".into()))?;
+    let stream_index = video_stream.index();
+    let mut dec_ctx = ffmpeg_next::codec::Context::from_parameters(video_stream.parameters())
+        .map_err(|e| FrameForgeError::Probe(format!("decoder context failed: {e}")))?;
+    let mut decoder = dec_ctx
+        .decoder()
+        .video()
+        .map_err(|e| FrameForgeError::Probe(format!("video decoder failed: {e}")))?;
+
+    if let Some(t) = seek_to {
+        let ts = (t * 1_000_000.0) as i64;
+        let _ = ictx.seek(ts, i64::MIN..ts);
+    }
+
+    for (stream, mut packet) in ictx.packets() {
+        if stream.index() != stream_index {
+            continue;
+        }
+        if decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        let mut frame = ffmpeg_next::frame::Video::empty();
+        if decoder.receive_frame(&mut frame).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = decoder.send_eof();
+    let mut frame = ffmpeg_next::frame::Video::empty();
+    if decoder.receive_frame(&mut frame).is_ok() {
+        return Ok(());
+    }
+    Err(FrameForgeError::Probe("no decodable video frame".into()))
+}

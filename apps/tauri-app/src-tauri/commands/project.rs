@@ -276,6 +276,37 @@ pub async fn project_load(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| e.to_string())
 }
 
+/// Robust "same file" check used to prevent an export from overwriting one of
+/// its own inputs. Combines canonicalization, normalized (case-insensitive,
+/// separator-insensitive) string comparison and, when both paths exist, an
+/// inode/device comparison so that hardlinks/aliases are also caught.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+    if norm(a) == norm(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Run an export with progress reporting, cancellation support and a
 /// disk-space precheck.
 ///
@@ -313,11 +344,15 @@ pub async fn project_export(
     validate_edl(&edl).map_err(|e| e.to_string())?;
 
     let mut dest = PathBuf::from(&output_path);
-    // Ensure the destination has a recognized video extension so ffmpeg can
-    // select a muxer; fall back to mp4 when the user typed an unknown/missing
-    // extension instead of failing mid-export (which leaves a stray temp file).
     if output_format_from_extension(&dest).is_none() {
         dest = dest.with_extension("mp4");
+    }
+
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
     }
 
     // 3. Disk-space precheck: estimate required free space from the input/output
@@ -368,6 +403,31 @@ pub async fn project_export(
         let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
         let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref);
         let smart_container = is_mp4 || is_mkv || is_ts;
+        // TS sources carry ADTS audio that cannot be stream-copied into MP4/MOV
+        // without a bitstream filter; force the smart path (video copy + audio
+        // transcode) so audio survives conversion to MP4.
+        let source_is_ts = edl.clips.iter().any(|c| {
+            c.path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+                .unwrap_or(false)
+        });
+        // Stream-copying non-AAC audio (MP2/AC3/...) into MP4/MOV produces
+        // files many players cannot decode; force a transcode in that case.
+        let audio_copy_safe = if is_mp4 || is_mkv {
+            edl.clips.iter().all(|c| {
+                frameforge_media_probe::probe(&c.path)
+                    .map(|p| {
+                        p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| {
+                            s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        } else {
+            true
+        };
 
         // 6. Run the blocking ffmpeg pipeline.
         let (
@@ -396,7 +456,7 @@ pub async fn project_export(
             }
         };
 
-        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) {
+        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) && !(source_is_ts && (is_mp4 || is_mkv)) && audio_copy_safe {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
@@ -485,6 +545,17 @@ pub async fn project_export(
 
         result?;
 
+        // Post-write integrity gate: never report success for a corrupt/partial file.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
+
         // 7. Record which encoder actually ran so the UI can show it.
         match last_encoder_report() {
             Some(report) => match report.fallback_reason {
@@ -556,6 +627,13 @@ pub async fn project_export_with_sync(
     let mut dest = PathBuf::from(&output_path);
     if output_format_from_extension(&dest).is_none() {
         dest = dest.with_extension("mp4");
+    }
+
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
     }
 
     let estimated_bytes: u64 = edl
@@ -749,6 +827,17 @@ pub async fn project_export_with_sync(
             Err(e) => return Err(e.to_string()),
         }
 
+        // Post-write integrity gate.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
+
         // Record which encoder actually ran.
         match last_encoder_report() {
             Some(report) => match report.fallback_reason {
@@ -866,6 +955,13 @@ pub async fn open_video_files_dialog() -> Result<Option<Vec<String>>, String> {
             .map(|f| f.path().to_string_lossy().to_string())
             .collect()
     }))
+}
+
+/// Open a folder dialog for choosing an output directory (convert workflow).
+#[command]
+pub async fn open_folder_dialog() -> Result<Option<String>, String> {
+    let folder = rfd::AsyncFileDialog::new().pick_folder().await;
+    Ok(folder.map(|f| f.path().to_string_lossy().to_string()))
 }
 
 /// Probe a media file and return its duration in seconds.
@@ -1002,6 +1098,13 @@ pub async fn project_export_delete_ranges(
         dest = dest.with_extension("mp4");
     }
 
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
+    }
+
     let estimated_bytes = std::fs::metadata(&source_path)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -1041,7 +1144,18 @@ pub async fn project_export_delete_ranges(
                 s.progress = p;
             }
         };
-        let result = if encoder_pref == "copy" && plan.merge_plan.lossless {
+         let source_audio_safe = frameforge_media_probe::probe(std::path::Path::new(&source_path))
+            .map(|p| p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")))
+            .unwrap_or(false);
+         let result = if encoder_pref == "copy" && plan.merge_plan.lossless
+            && !(std::path::Path::new(&source_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+                .unwrap_or(false)
+                && (is_mp4_or_mov))
+            && source_audio_safe
+        {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
@@ -1085,6 +1199,17 @@ pub async fn project_export_delete_ranges(
                 .map_err(|e| e.to_string())
         };
         result?;
+
+        // Post-write integrity gate.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
 
         match last_encoder_report() {
             Some(report) => match report.fallback_reason {

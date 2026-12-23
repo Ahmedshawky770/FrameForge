@@ -113,6 +113,7 @@ fn main() {
             project::load_project_dialog,
             project::open_file_dialog,
             project::open_video_files_dialog,
+            project::open_folder_dialog,
             project::project_export_delete_ranges,
             project::project_add_delete_ranges,
             project::project_get_delete_ranges,

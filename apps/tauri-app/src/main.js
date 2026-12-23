@@ -79,6 +79,7 @@
       try { renderDeleteRanges(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
       try { renderMergeList(); } catch (e) { console.error('applyLanguage: renderMergeList failed', e); }
       try { renderSplitList(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
+      try { window.renderConvertList?.(); } catch (e) { console.error('applyLanguage: renderConvertList failed', e); }
       try { updateDurationCounter(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
       try {
         const elsMute = document.getElementById('btn-mute');
@@ -1214,6 +1215,10 @@
       if (cancelBtn) cancelBtn.style.display = busy ? 'inline' : 'none';
       if (prog) prog.value = 0;
       if (prog) prog.removeAttribute('aria-valuenow');
+      const convertAddBtn = document.getElementById('btn-convert-add');
+      const convertAllBtn = document.getElementById('btn-convert-all');
+      if (convertAddBtn) convertAddBtn.disabled = busy;
+      if (convertAllBtn) convertAllBtn.disabled = busy;
     }
 
     function startExportPoll() {
@@ -1249,8 +1254,25 @@
           prog.value = Math.max(0, Math.min(1, p)) * 100;
           prog.setAttribute('aria-valuenow', Math.round(prog.value));
         }
-        if (p >= 1.0) {
-          stopExportPoll();
+        if (convertingConvertIndex !== null) {
+          const item = convertList?.children[convertingConvertIndex];
+           if (item) {
+             const bar = item.querySelector('.convert-item-progress');
+             if (bar) {
+               bar.value = Math.max(0, Math.min(1, p)) * 100;
+             }
+             const pct = item.querySelector('.convert-pct');
+             if (pct) pct.textContent = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%';
+             const eta = item.querySelector('.convert-eta');
+             if (eta && p > 0.01 && p < 1) {
+               const elapsed = Date.now() - convertStartMs;
+               const remainingMs = elapsed * (1 - p) / p;
+               const sec = Math.round(remainingMs / 1000);
+               eta.textContent = sec > 0 ? ('~' + sec + 's') : '';
+             } else if (eta && p >= 1) {
+               eta.textContent = '';
+             }
+           }
         }
       } catch (e) {
         // Progress polling failure is non-fatal; the export owner reports errors.
@@ -3084,9 +3106,43 @@ function renderAdReview(candidates) {
       }
     });
   });
-}
+     }
 
-/* ============================================================
+     on('btn-convert-all', 'click', async () => {
+       if (exportInProgress) return;
+        if (convertClips.length === 0) { toast(t('msg.convert-empty')); return; }
+        // Collision guard: two clips must not target the same output file.
+        const seenOuts = new Set();
+        for (const c of convertClips) {
+          const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
+          const baseDir = convertOutputDir || srcDir || '.';
+          const safeBase = sanitizeSegmentName(c.outputName || 'output.mp4') || 'output.mp4';
+          const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
+          const op = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
+          const key = op.toLowerCase();
+          if (seenOuts.has(key)) { toast(t('msg.convert-failed', { error: 'duplicate output path: ' + safeName })); return; }
+          seenOuts.add(key);
+        }
+        convertCancelRequested = false;
+       const allBar = document.getElementById('convert-all-progress');
+       if (allBar) { allBar.value = 0; }
+       let done = 0;
+       for (let i = 0; i < convertClips.length; i++) {
+         if (convertCancelRequested) break;
+         if (allBar) allBar.value = (i / convertClips.length) * 100;
+         await convertSingleItem(i);
+         const st = convertList?.children[i]?.querySelector('.convert-status');
+         if (st?.classList.contains('done')) done += 1;
+         if (allBar) allBar.value = ((i + 1) / convertClips.length) * 100;
+       }
+       if (!convertCancelRequested) {
+         toast(t('msg.convert-complete', { done, total: convertClips.length }));
+       } else {
+         toast(t('msg.convert-cancelled'));
+       }
+     });
+
+    /* ============================================================
    DELETE RANGES FEATURE
    ============================================================ */
     let deleteRanges = []; // [{start, end}]
@@ -3209,8 +3265,8 @@ function renderAdReview(candidates) {
          try {
            const path = await resolveExportDest();
            if (!path) return;
-           const encoderPref = document.getElementById('export-encoder')?.value || 'copy';
-           const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
+       const encoderPref = document.getElementById('convert-encoder')?.value || 'copy';
+       const qualityPreset = document.getElementById('convert-preset')?.value || 'fast';
            setExportBusy(true);
            startExportPoll();
            const ranges = deleteRanges.map(r => [r.start, r.end]);
@@ -3514,6 +3570,246 @@ function renderAdReview(candidates) {
       } catch (e) { toast(t('msg.merge-failed', { error: e })); }
       finally { stopExportPoll(); setExportBusy(false); }
     });
+
+    /* ============================================================
+       CONVERT TS TO MP4 FEATURE — كل ملف TS يُصدَّر إلى MP4 مستقل باسم مخصص
+       ============================================================ */
+    let convertClips = []; // [{path, name, duration, outputName}]
+    let convertOutputDir = null;
+    const convertPage = document.getElementById('convert-page');
+    const convertList = document.getElementById('convert-list');
+    const convertEmpty = document.getElementById('convert-empty');
+     let convertingConvertIndex = null;
+     let convertCancelRequested = false;
+     let convertStartMs = 0;
+
+    function renderConvertList() {
+      if (!convertList) return;
+      convertList.innerHTML = '';
+      convertClips.forEach((c, idx) => {
+        const div = document.createElement('div');
+        div.className = 'convert-item';
+        div.dataset.convertIndex = idx;
+        const defaultOutput = (c.name || 'output').replace(/\.ts$/i, '.mp4');
+       const outputName = c.outputName || defaultOutput;
+       const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
+       const baseDir = convertOutputDir || srcDir || '.';
+       const safeBase = sanitizeSegmentName(outputName) || 'output.mp4';
+       const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
+       const outPathPreview = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
+       div.innerHTML = `
+          <div class="convert-index">${idx + 1}</div>
+          <span class="convert-status pending" aria-hidden="true"></span>
+          <div class="convert-name" title="${escHtml(c.name)}"><bdi>${escHtml(c.name)}</bdi></div>
+          <div class="convert-duration" title="${c.duration ? formatSeconds(c.duration) : '—'}">${c.duration ? formatSeconds(c.duration) : '—'}</div>
+           <div class="convert-output">
+             <input type="text" value="${escHtml(outputName)}" placeholder="output.mp4" data-index="${idx}" />
+           </div>
+           <div class="convert-outpath" title="${escHtml(outPathPreview)}" style="font-size:0.75em;opacity:0.7;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(outPathPreview)}</div>
+           <div class="convert-progress-wrap" style="flex:0 0 auto;min-width:110px;display:none;">
+             <progress class="convert-item-progress" value="0" max="100" style="width:100%;height:6px;border-radius:3px;background:var(--bg);border:1px solid var(--border);"></progress>
+             <span class="convert-pct" style="font-size:0.7em;">0%</span>
+             <span class="convert-eta" style="font-size:0.7em;margin-left:6px;"></span>
+           </div>
+          <div class="convert-actions">
+            <button class="convert-btn convert-convert-item" data-index="${idx}" title="${t('msg.convertItemTitle')}">${t('btn.convertItem')}</button>
+            <button class="convert-btn convert-cancel-item" data-index="${idx}" style="display:none;" title="${t('btn.cancel')}">${t('btn.cancel')}</button>
+            <button class="convert-btn convert-remove" data-index="${idx}">${t('btn.convertRemove')}</button>
+          </div>
+        `;
+        applyI18n(div);
+         div.querySelector('.convert-output input')?.addEventListener('input', (e) => {
+           const i = parseInt(e.target.dataset.index, 10);
+           if (isNaN(i)) return;
+           const val = e.target.value.trim();
+           convertClips[i].outputName = val;
+           const c = convertClips[i];
+           const srcNorm = String(c.path).replace(/\\/g, '/').toLowerCase();
+           const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
+           const baseDir = convertOutputDir || srcDir || '.';
+           const safeBase = sanitizeSegmentName(val || 'output.mp4') || 'output.mp4';
+           const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
+           const outPath = (String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName).toLowerCase();
+           const outPathEl = div?.querySelector('.convert-outpath');
+           if (outPathEl) {
+             outPathEl.textContent = outPath;
+             outPathEl.title = outPath;
+           }
+         });
+        div.querySelector('.convert-convert-item')?.addEventListener('click', async () => {
+          const i = parseInt(div.dataset.convertIndex, 10);
+          if (isNaN(i)) return;
+          await convertSingleItem(i);
+        });
+        div.querySelector('.convert-cancel-item')?.addEventListener('click', () => {
+          const i = parseInt(div.dataset.convertIndex, 10);
+          if (isNaN(i)) return;
+          convertCancelRequested = true;
+          const btn = div.querySelector('.convert-cancel-item');
+          if (btn) { btn.disabled = true; btn.textContent = t('btn.cancel'); }
+          invoke('project_export_cancel').catch(() => {});
+        });
+         div.querySelector('.convert-remove')?.addEventListener('click', () => {
+           if (exportInProgress) return;
+           convertClips.splice(idx, 1);
+          renderConvertList();
+        });
+        convertList.appendChild(div);
+      });
+      if (convertEmpty) convertEmpty.style.display = convertClips.length === 0 ? 'block' : 'none';
+    }
+    window.renderConvertList = renderConvertList;
+
+    on('btn-convert-folder', 'click', async () => {
+      try {
+        const dir = await invoke('open_folder_dialog');
+        if (dir) {
+          convertOutputDir = dir;
+          const el = document.getElementById('convert-output-dir');
+          if (el) el.textContent = dir;
+          toast(t('msg.convert-choose-folder') + ': ' + dir);
+        }
+      } catch (e) { reportInvokeError('open_folder_dialog', e); }
+    });
+
+    function updateConvertItemStatus(index, status) {
+      const item = convertList?.children[index];
+      if (!item) return;
+      const badge = item.querySelector('.convert-status');
+      if (!badge) return;
+      badge.className = 'convert-status';
+      badge.classList.add(status);
+      badge.setAttribute('aria-label', t('status.convert-' + status));
+    }
+
+    on('btn-show-convert', 'click', async () => {
+      try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+      catch (err) { reportInvokeError('player_set_fullscreen', err); }
+      document.getElementById('app').style.display = 'none';
+      convertPage.style.display = 'block';
+      renderConvertList();
+    });
+
+    on('btn-back-convert', 'click', async () => {
+      convertPage.style.display = 'none';
+      const app = document.getElementById('app');
+      app.style.removeProperty('display');
+      scheduleSync();
+    });
+
+    on('btn-convert-add', 'click', async () => {
+      const paths = await invoke('open_video_files_dialog');
+      if (!paths || paths.length === 0) return;
+      for (const path of paths) {
+        const name = path.split('/').pop() || path.split('\\').pop();
+        let duration = 0;
+        try {
+          duration = await invoke('media_probe_duration', { path });
+        } catch (e) { /* probe not available */ }
+        if (duration > 0) {
+          const stem = name.replace(/\.[^.]*$/, '');
+          const defaultOutput = stem + '.mp4';
+          convertClips.push({ path, name, duration, outputName: defaultOutput });
+        } else {
+          toast(t('msg.duration-failed', { name }));
+        }
+      }
+      renderConvertList();
+      toast(t('msg.convert-added'));
+    });
+    async function convertSingleItem(idx) {
+      if (exportInProgress) return;
+      const c = convertClips[idx];
+      if (!c) return;
+      if (!c.outputName || !c.outputName.trim()) {
+        toast(t('msg.convert-output-required', { name: c.name }));
+        return;
+      }
+
+      // Output folder: user-selected folder if provided, else source file folder
+      const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
+      const baseDir = convertOutputDir || srcDir || '.';
+      const safeBase = sanitizeSegmentName(c.outputName) || 'output.mp4';
+      const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
+      const outPath = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
+       const srcNorm = String(c.path).replace(/\\/g, '/').toLowerCase();
+       const outNorm = String(outPath).replace(/\\/g, '/').toLowerCase();
+       if (outNorm === srcNorm) {
+         toast(t('msg.convert-failed', { error: 'output path must differ from source' }));
+         return;
+       }
+
+      const encoderPref = document.getElementById('export-encoder')?.value || 'copy';
+      const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
+      const clips = [{
+        id: 1,
+        path: c.path,
+        segments: [{ start: 0, end: c.duration || 0 }],
+      }];
+      const edl = buildEdl({
+        clips,
+        mode: encoderPref === 'copy' ? 'stream-copy' : 'reencode',
+        preset: qualityPreset,
+        container: 'mp4',
+        destination: outPath,
+      });
+
+       convertingConvertIndex = idx;
+       convertCancelRequested = false;
+       convertStartMs = Date.now();
+      const item = convertList?.children[idx];
+      if (item) {
+        const progWrap = item.querySelector('.convert-progress-wrap');
+        const cancelBtn = item.querySelector('.convert-cancel-item');
+        const convertBtn = item.querySelector('.convert-convert-item');
+        if (progWrap) progWrap.style.display = 'block';
+        if (cancelBtn) { cancelBtn.style.display = 'inline-block'; cancelBtn.disabled = false; cancelBtn.textContent = t('btn.cancel'); }
+        if (convertBtn) convertBtn.disabled = true;
+      }
+      updateConvertItemStatus(idx, 'converting');
+      setExportBusy(true);
+      startExportPoll();
+
+      try {
+        await invoke('project_export', {
+          edlJson: JSON.stringify(edl),
+          outputPath: outPath,
+          encoderPref: encoderPref,
+          qualityPreset: qualityPreset,
+        });
+         if (!convertCancelRequested) {
+           try { await invoke('media_probe_duration', { path: outPath }); } catch (e) { throw e; }
+           updateConvertItemStatus(idx, 'done');
+           const bar = item?.querySelector('.convert-item-progress');
+           if (bar) bar.value = 100;
+           toast(t('msg.convert-complete', { done: 1, total: 1 }));
+        } else {
+          updateConvertItemStatus(idx, 'cancelled');
+          toast(t('msg.convert-cancelled'));
+        }
+      } catch (e) {
+        if (convertCancelRequested) {
+          updateConvertItemStatus(idx, 'cancelled');
+          toast(t('msg.convert-cancelled'));
+        } else {
+          updateConvertItemStatus(idx, 'failed');
+          toast(t('msg.convert-failed', { error: e }));
+        }
+      } finally {
+        stopExportPoll();
+        setExportBusy(false);
+        if (item) {
+          const progWrap = item.querySelector('.convert-progress-wrap');
+          const cancelBtn = item.querySelector('.convert-cancel-item');
+          const convertBtn = item.querySelector('.convert-convert-item');
+          if (progWrap) progWrap.style.display = 'none';
+          if (cancelBtn) cancelBtn.style.display = 'none';
+          if (convertBtn) convertBtn.disabled = false;
+        }
+        convertingConvertIndex = null;
+        convertCancelRequested = false;
+      }
+    }
 
     /* ============================================================
        SPLIT VIDEO FEATURE

@@ -245,6 +245,7 @@ fn remux_multiple_files(
     let input_streams: Vec<ffmpeg_next::Stream> = first_ictx.streams().collect();
     let mut stream_mapping = vec![-1; input_streams.len()];
 
+    let mut seen_video = false;
     for (ist_index, ist) in input_streams.iter().enumerate() {
         let medium = ist.parameters().medium();
         if medium != media::Type::Video
@@ -253,7 +254,19 @@ fn remux_multiple_files(
         {
             continue;
         }
+        // Skip attached pictures / duplicate video streams (common in TS)
+        // so only the primary real video stream is remuxed.
         if medium == media::Type::Video {
+            if ist
+                .disposition()
+                .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+            {
+                continue;
+            }
+            if seen_video {
+                continue;
+            }
+            seen_video = true;
             video_stream_idx = Some(ist_index);
         }
         stream_mapping[ist_index] = ost_index as i32;
@@ -347,6 +360,7 @@ fn remux_multiple_files(
         progress((seg_idx + 1) as f32 / total_segments);
     }
 
+    progress(0.99);
     octx.write_trailer()
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
 
@@ -1634,6 +1648,7 @@ fn reencode_multiple_files(
         }
     }
 
+    progress(0.99);
     octx.write_trailer()
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
 
