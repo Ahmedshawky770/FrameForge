@@ -317,6 +317,7 @@ fn map_sync_ranges_to_output(
 /// carry an audio-sync correction: applying an offset requires decoding,
 /// shifting samples, and re-encoding. When a sync plan is active the stream
 /// must go through the transcoder like every other codec.
+#[allow(clippy::too_many_arguments)]
 fn audio_stream_copied(
     is_ts: bool,
     is_mp2: bool,
@@ -2723,7 +2724,11 @@ fn reencode_part(
         &active_spec.name,
     )?;
     *active_spec = spec;
-    let seek_target_seconds = start_offset_seconds + part.start;
+    // Seek a little before the part start so the decoder lands on a
+    // keyframe that precedes it (ffmpeg seeks snap to keyframes). Frames
+    // before part.start are filtered out by feed_frame, so the output range
+    // stays exact while avoiding "no frames produced" on mid-GOP parts.
+    let seek_target_seconds = start_offset_seconds + (part.start - 30.0).max(0.0);
     let seek_pts = (seek_target_seconds * 1_000_000.0) as i64;
     ictx.seek(seek_pts, i64::MIN..seek_pts)
         .map_err(|e| FrameForgeError::Export(format!("seek failed: {e}")))?;
@@ -2804,7 +2809,7 @@ fn reencode_part(
             // 0-based for this part); DTS derives from the packet's own
             // reorder offset and never edits PTS. File-head packets
             // absorb the reorder delay into the base (see copy_part).
-            if *last_dts == i64::MIN {
+            if part.start <= 1e-9 && *last_dts == i64::MIN {
                 *base_pts += (enc_pts - enc_dts).max(0);
             }
             let new_pts = *base_pts + enc_pts;
@@ -2913,7 +2918,7 @@ fn reencode_part(
         out_pkt.rescale_ts(ist_tb, out_tb);
         let enc_pts = out_pkt.pts().unwrap_or(0);
         let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
-        if *last_dts == i64::MIN {
+        if part.start <= 1e-9 && *last_dts == i64::MIN {
             *base_pts += (enc_pts - enc_dts).max(0);
         }
         let new_pts = *base_pts + enc_pts;

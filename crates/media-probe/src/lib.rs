@@ -796,6 +796,17 @@ pub fn validate_output(
     path: &std::path::Path,
     expected_duration: Option<f64>,
 ) -> Result<(), FrameForgeError> {
+    validate_output_with_audio(path, expected_duration, false)
+}
+
+/// Like [`validate_output`] but also requires an audio stream when
+/// `require_audio` is true (used to catch exports that silently dropped
+/// audio).
+pub fn validate_output_with_audio(
+    path: &std::path::Path,
+    expected_duration: Option<f64>,
+    require_audio: bool,
+) -> Result<(), FrameForgeError> {
     let meta = std::fs::metadata(path).map_err(FrameForgeError::Io)?;
     if meta.len() < 1024 {
         return Err(FrameForgeError::Probe(format!(
@@ -812,6 +823,16 @@ pub fn validate_output(
     if !has_video {
         return Err(FrameForgeError::Probe("output has no video stream".into()));
     }
+    if require_audio {
+        let has_audio = probe
+            .streams
+            .iter()
+            .any(|s| matches!(s.kind, StreamKind::Audio));
+        if !has_audio {
+            return Err(FrameForgeError::Probe("output has no audio stream".into()));
+        }
+    }
+
     let duration = probe.format.duration_sec.unwrap_or(0.0);
     if !duration.is_finite() || duration <= 0.0 {
         return Err(FrameForgeError::Probe("output duration is not finite".into()));
@@ -846,7 +867,7 @@ fn decode_one_frame(
         .best(ffmpeg_next::media::Type::Video)
         .ok_or_else(|| FrameForgeError::Probe("no video stream found".into()))?;
     let stream_index = video_stream.index();
-    let mut dec_ctx = ffmpeg_next::codec::Context::from_parameters(video_stream.parameters())
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(video_stream.parameters())
         .map_err(|e| FrameForgeError::Probe(format!("decoder context failed: {e}")))?;
     let mut decoder = dec_ctx
         .decoder()
@@ -858,7 +879,7 @@ fn decode_one_frame(
         let _ = ictx.seek(ts, i64::MIN..ts);
     }
 
-    for (stream, mut packet) in ictx.packets() {
+    for (stream, packet) in ictx.packets() {
         if stream.index() != stream_index {
             continue;
         }

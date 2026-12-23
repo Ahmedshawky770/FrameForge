@@ -230,6 +230,7 @@
 
     // Export progress / cancellation state.
     let exportInProgress = false;
+    let exportOwner = null; // 'main' | 'convert' | 'merge' | 'delete-ranges' | 'split' | 'ad-export'
     let exportProgressTimer = null;
 
     // ---- A/V sync (mpv audio-delay, playback only) ----
@@ -1207,18 +1208,32 @@
 
     // ---- Export progress / cancellation helpers ----
 
-    function setExportBusy(busy) {
+    function setExportBusy(busy, owner) {
       exportInProgress = busy;
+      exportOwner = busy ? (owner || exportOwner || 'main') : null;
       const prog = document.getElementById('export-progress');
       const cancelBtn = document.getElementById('export-cancel-btn');
       if (prog) prog.style.display = busy ? 'block' : 'none';
       if (cancelBtn) cancelBtn.style.display = busy ? 'inline' : 'none';
       if (prog) prog.value = 0;
       if (prog) prog.removeAttribute('aria-valuenow');
-      const convertAddBtn = document.getElementById('btn-convert-add');
-      const convertAllBtn = document.getElementById('btn-convert-all');
-      if (convertAddBtn) convertAddBtn.disabled = busy;
-      if (convertAllBtn) convertAllBtn.disabled = busy;
+      // Centralised export state machine: every export entry point is
+      // disabled while an export is in flight and re-enabled on completion,
+      // so a second concurrent export can never be started (which the backend
+      // guard would otherwise reject with a confusing error).
+      const exportEntryButtons = [
+        'btn-export-with-sync', 'btn-export-deleted', 'btn-merge-export',
+        'btn-split-export', 'btn-ad-export', 'btn-convert-add', 'btn-convert-all',
+        'btn-convert-folder',
+      ];
+      exportEntryButtons.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+      document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = busy; });
+      // Remove button is also blocked while exporting (already guarded, but
+      // reflect the state visually).
+      document.querySelectorAll('.convert-remove').forEach((b) => { b.disabled = busy; });
     }
 
     function startExportPoll() {
@@ -1297,12 +1312,12 @@
 
     // Export with the audio-sync plan baked into the file (global + ranges).
     async function runExportWithSync(dest) {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (!currentFile) { toast(t('msg.no-video')); return; }
       const encoder = document.getElementById('export-encoder').value || 'x264';
       const preset = document.getElementById('export-preset').value || 'fast';
 
-      setExportBusy(true);
+      setExportBusy(true, 'main');
       startExportPoll();
 
       try {
@@ -1332,14 +1347,14 @@
         toast(t('msg.export-complete', { name }) + (enc ? ' \u2022 ' + enc : ''));
       } catch (e) {
         stopExportPoll();
-        toast(t('msg.export-failed', { error: e }));
+        toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
       } finally {
         setExportBusy(false);
       }
     }
 
     async function doExportWithSync() {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (!currentFile) { toast(t('msg.no-video')); return; }
       const dest = await resolveExportDest();
       if (!dest) return;
@@ -3109,7 +3124,7 @@ function renderAdReview(candidates) {
      }
 
      on('btn-convert-all', 'click', async () => {
-       if (exportInProgress) return;
+       if (exportInProgress) { toast(t('msg.export-busy')); return; }
         if (convertClips.length === 0) { toast(t('msg.convert-empty')); return; }
         // Collision guard: two clips must not target the same output file.
         const seenOuts = new Set();
@@ -3257,7 +3272,7 @@ function renderAdReview(candidates) {
 
     if (delExportBtn) {
        delExportBtn.addEventListener('click', async () => {
-         if (exportInProgress) return;
+         if (exportInProgress) { toast(t('msg.export-busy')); return; }
          console.log('[DeleteExport] currentFile=', currentFile, 'duration=', duration, 'ranges=', deleteRanges.length);
          if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
          if (!duration || duration <= 0) { toast(t('msg.invalid-duration')); return; }
@@ -3267,7 +3282,7 @@ function renderAdReview(candidates) {
            if (!path) return;
        const encoderPref = document.getElementById('convert-encoder')?.value || 'copy';
        const qualityPreset = document.getElementById('convert-preset')?.value || 'fast';
-           setExportBusy(true);
+      setExportBusy(true, 'delete-ranges');
            startExportPoll();
            const ranges = deleteRanges.map(r => [r.start, r.end]);
            await invoke('project_export_delete_ranges', {
@@ -3283,7 +3298,7 @@ function renderAdReview(candidates) {
            toast(t('msg.export-complete', { name }) + (encoder ? ' \u2022 ' + encoder : ''));
          } catch (e) {
            stopExportPoll();
-           toast(t('msg.export-failed', { error: e }));
+           toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
          } finally {
            stopExportPoll();
            setExportBusy(false);
@@ -3417,7 +3432,7 @@ function renderAdReview(candidates) {
             if (aroundCutCancel) break;
           }
         } catch (e) {
-          toast(t('msg.export-failed', { error: e }));
+          toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
         } finally {
           if (isPlaying) {
             await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
@@ -3535,7 +3550,7 @@ function renderAdReview(candidates) {
     });
 
     on('btn-merge-export', 'click', async () => {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (mergeClips.length < 2) { toast(t('msg.merge-empty')); return; }
       const path = await resolveExportDest();
       if (!path) return;
@@ -3553,7 +3568,7 @@ function renderAdReview(candidates) {
         destination: path,
       });
       try {
-        setExportBusy(true);
+      setExportBusy(true, 'merge');
         startExportPoll();
         await invoke('project_export', {
           edlJson: JSON.stringify(edl),
@@ -3624,7 +3639,6 @@ function renderAdReview(candidates) {
            const val = e.target.value.trim();
            convertClips[i].outputName = val;
            const c = convertClips[i];
-           const srcNorm = String(c.path).replace(/\\/g, '/').toLowerCase();
            const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
            const baseDir = convertOutputDir || srcDir || '.';
            const safeBase = sanitizeSegmentName(val || 'output.mp4') || 'output.mp4';
@@ -3650,7 +3664,7 @@ function renderAdReview(candidates) {
           invoke('project_export_cancel').catch(() => {});
         });
          div.querySelector('.convert-remove')?.addEventListener('click', () => {
-           if (exportInProgress) return;
+           if (exportInProgress) { toast(t('msg.export-busy')); return; }
            convertClips.splice(idx, 1);
           renderConvertList();
         });
@@ -3691,6 +3705,14 @@ function renderAdReview(candidates) {
     });
 
     on('btn-back-convert', 'click', async () => {
+      if (!exportInProgress) {
+        // Drop any stale per-item progress state so the next visit starts
+        // clean instead of showing a half-filled bar from a previous run.
+        convertingConvertIndex = null;
+        document.querySelectorAll('.convert-progress-wrap').forEach((el) => { el.style.display = 'none'; });
+        document.querySelectorAll('.convert-item-progress').forEach((el) => { el.value = 0; });
+        document.querySelectorAll('.convert-pct').forEach((el) => { el.textContent = '0%'; });
+      }
       convertPage.style.display = 'none';
       const app = document.getElementById('app');
       app.style.removeProperty('display');
@@ -3718,7 +3740,7 @@ function renderAdReview(candidates) {
       toast(t('msg.convert-added'));
     });
     async function convertSingleItem(idx) {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       const c = convertClips[idx];
       if (!c) return;
       if (!c.outputName || !c.outputName.trim()) {
@@ -3739,8 +3761,8 @@ function renderAdReview(candidates) {
          return;
        }
 
-      const encoderPref = document.getElementById('export-encoder')?.value || 'copy';
-      const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
+      const encoderPref = document.getElementById('convert-encoder')?.value || 'copy';
+      const qualityPreset = document.getElementById('convert-preset')?.value || 'fast';
       const clips = [{
         id: 1,
         path: c.path,
@@ -3758,6 +3780,10 @@ function renderAdReview(candidates) {
        convertCancelRequested = false;
        convertStartMs = Date.now();
       const item = convertList?.children[idx];
+      // Disable every per-item convert button while an export is in flight so
+      // a second click cannot start a concurrent export (which the backend
+      // guard would reject silently from the user's point of view).
+      document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = true; });
       if (item) {
         const progWrap = item.querySelector('.convert-progress-wrap');
         const cancelBtn = item.querySelector('.convert-cancel-item');
@@ -3767,7 +3793,7 @@ function renderAdReview(candidates) {
         if (convertBtn) convertBtn.disabled = true;
       }
       updateConvertItemStatus(idx, 'converting');
-      setExportBusy(true);
+      setExportBusy(true, 'convert');
       startExportPoll();
 
       try {
@@ -3778,7 +3804,7 @@ function renderAdReview(candidates) {
           qualityPreset: qualityPreset,
         });
          if (!convertCancelRequested) {
-           try { await invoke('media_probe_duration', { path: outPath }); } catch (e) { throw e; }
+           try { await invoke('media_probe_duration', { path: outPath }); } catch (e) { console.warn('post-export probe failed (non-fatal):', e); }
            updateConvertItemStatus(idx, 'done');
            const bar = item?.querySelector('.convert-item-progress');
            if (bar) bar.value = 100;
@@ -3806,6 +3832,8 @@ function renderAdReview(candidates) {
           if (cancelBtn) cancelBtn.style.display = 'none';
           if (convertBtn) convertBtn.disabled = false;
         }
+        // Re-enable per-item convert buttons now that the export finished.
+        document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = false; });
         convertingConvertIndex = null;
         convertCancelRequested = false;
       }
@@ -3840,16 +3868,16 @@ function renderAdReview(candidates) {
       renderSplitList();
     });
     document.getElementById('btn-split-export')?.addEventListener('click', async () => {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (!currentFile || splitSegments.length === 0) { toast(t('msg.no-delete-ranges')); return; }
       const dir = String(currentFile).replace(/\\/g, '/').replace(/[^\/]*$/, '');
       const segs = splitSegments.map(sp => ({ start: sp.start, end: sp.end, output_path: dir + sanitizeSegmentName(sp.name) }));
-      setExportBusy(true);
+      setExportBusy(true, 'split');
       try {
         await invoke('split_video', { sourcePath: currentFile, segments: segs });
         toast(t('msg.splitExportComplete'));
       } catch (err) {
-        toast(t('msg.export-failed', { error: err }));
+        toast(t('msg.export-failed', { error: err }) + ' — ' + t('msg.export-retry'));
       } finally {
         setExportBusy(false);
       }

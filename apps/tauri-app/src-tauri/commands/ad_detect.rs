@@ -176,7 +176,7 @@ pub async fn detect_ads(
         .await
         .map_err(|e| format!("task join error: {e}"))?;
 
-    Ok(result?)
+    result
 }
 
 /// Input for adding a new ad fingerprint (called after user confirms an ad).

@@ -343,6 +343,13 @@ pub async fn project_export(
     // 2. Validate the EDL (non-overlapping segments, monotonic times).
     validate_edl(&edl).map_err(|e| e.to_string())?;
 
+    eprintln!(
+        "[export] start output={} clips={} encoder={}",
+        output_path,
+        edl.clips.len(),
+        encoder_pref
+    );
+
     let mut dest = PathBuf::from(&output_path);
     if output_format_from_extension(&dest).is_none() {
         dest = dest.with_extension("mp4");
@@ -383,6 +390,8 @@ pub async fn project_export(
         s.cancel.clone()
     };
 
+    eprintln!("[export-delete-ranges] start output={} encoder={}", output_path, encoder_pref);
+
     let encoder_label = tokio::task::spawn_blocking(move || -> Result<String, String> {
         // 4. Plan the export (keyframe snapping + compatibility analysis).
         let plan = plan_export(&edl).map_err(|e| e.to_string())?;
@@ -401,8 +410,6 @@ pub async fn project_export(
         );
         let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
         let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
-        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref);
-        let smart_container = is_mp4 || is_mkv || is_ts;
         // TS sources carry ADTS audio that cannot be stream-copied into MP4/MOV
         // without a bitstream filter; force the smart path (video copy + audio
         // transcode) so audio survives conversion to MP4.
@@ -413,17 +420,21 @@ pub async fn project_export(
                 .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
                 .unwrap_or(false)
         });
+        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref) && !source_is_ts;
+        let smart_container = is_mp4 || is_mkv || is_ts;
         // Stream-copying non-AAC audio (MP2/AC3/...) into MP4/MOV produces
         // files many players cannot decode; force a transcode in that case.
         let audio_copy_safe = if is_mp4 || is_mkv {
             edl.clips.iter().all(|c| {
-                frameforge_media_probe::probe(&c.path)
-                    .map(|p| {
-                        p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| {
-                            s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")
-                        })
-                    })
-                    .unwrap_or(false)
+                match frameforge_media_probe::probe(&c.path) {
+                    Ok(p) => p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| {
+                        s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")
+                    }),
+                    Err(e) => {
+                        eprintln!("audio probe failed for {}: {e}; forcing transcode", c.path.display());
+                        false
+                    }
+                }
             })
         } else {
             true
@@ -456,7 +467,7 @@ pub async fn project_export(
             }
         };
 
-        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) && !(source_is_ts && (is_mp4 || is_mkv)) && audio_copy_safe {
+        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) && edl.clips.len() == 1 && !(source_is_ts && (is_mp4 || is_mkv)) && audio_copy_safe {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
@@ -476,6 +487,7 @@ pub async fn project_export(
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
+            .with_avc3(false)
             .with_normalization(
                 target_width,
                 target_height,
@@ -494,6 +506,7 @@ pub async fn project_export(
                     clear_last_encoder_report();
                     let mut fallback =
                         SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                            .with_avc3(false)
                             .with_normalization(
                                 target_width,
                                 target_height,
@@ -513,6 +526,7 @@ pub async fn project_export(
         } else if smart_container {
             let mut executor =
                 SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                    .with_avc3(false)
                     .with_normalization(
                         target_width,
                         target_height,
@@ -551,7 +565,12 @@ pub async fn project_export(
             .iter()
             .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
             .sum();
-        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
             let _ = std::fs::remove_file(&dest);
             return Err(e.to_string());
         }
@@ -568,6 +587,7 @@ pub async fn project_export(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -618,6 +638,13 @@ pub async fn project_export_with_sync(
         edl.export.container = c;
     }
     validate_edl(&edl).map_err(|e| e.to_string())?;
+
+    eprintln!(
+        "[export-sync] start output={} clips={} encoder={}",
+        output_path,
+        edl.clips.len(),
+        encoder_pref
+    );
 
     // Validate sync_global is finite.
     if !sync_global.is_finite() {
@@ -833,7 +860,12 @@ pub async fn project_export_with_sync(
             .iter()
             .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
             .sum();
-        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
             let _ = std::fs::remove_file(&dest);
             return Err(e.to_string());
         }
@@ -850,6 +882,7 @@ pub async fn project_export_with_sync(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -1161,13 +1194,19 @@ pub async fn project_export_delete_ranges(
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
         } else if is_mp4_or_mov || is_mkv || is_ts {
-            let force = !is_copy_pref(&encoder_pref);
+            let source_is_ts = std::path::Path::new(&source_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+                .unwrap_or(false);
+            let force = !is_copy_pref(&encoder_pref) || source_is_ts;
             let mut executor = SmartRenderExecutor::new(
                 clips.clone(),
                 dest.clone(),
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
+            .with_avc3(false)
             .with_force_reencode(force);
             match executor.run(&plan, &progress, &cancel_token) {
                 Ok(()) => Ok(()),
@@ -1180,6 +1219,7 @@ pub async fn project_export_delete_ranges(
                     clear_last_encoder_report();
                     let mut fallback =
                         SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                            .with_avc3(false)
                             .with_force_reencode(true);
                     fallback
                         .run(&plan, &progress, &cancel_token)
@@ -1206,7 +1246,12 @@ pub async fn project_export_delete_ranges(
             .iter()
             .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
             .sum();
-        if let Err(e) = frameforge_media_probe::validate_output(&dest, Some(expected_duration)) {
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
             let _ = std::fs::remove_file(&dest);
             return Err(e.to_string());
         }
@@ -1222,6 +1267,7 @@ pub async fn project_export_delete_ranges(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);

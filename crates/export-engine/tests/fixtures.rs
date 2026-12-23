@@ -666,3 +666,109 @@ pub fn make_edl(path: &Path, start: f64, end: f64, mode: ExportMode) -> Edl {
         },
     }
 }
+
+/// Generate a real .ts with H.264 video and AAC audio (mono, 48 kHz).
+pub fn gen_ts_aac(path: &std::path::Path, frames: usize) {
+    use ffmpeg_next::{codec, format, frame, packet::Packet, Dictionary, Rational};
+    ffmpeg_next::init().unwrap();
+    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+    let mut octx = format::output_as(path, "mpegts").unwrap();
+
+    let vcodec = codec::encoder::find(codec::Id::H264).expect("H264 encoder");
+    let mut vost = octx.add_stream(vcodec).unwrap();
+    let venc_ctx = codec::Context::new_with_codec(vcodec);
+    let mut venc = venc_ctx.encoder().video().unwrap();
+    venc.set_width(320);
+    venc.set_height(240);
+    venc.set_format(format::Pixel::YUV420P);
+    venc.set_frame_rate(Some(Rational(30, 1)));
+    venc.set_time_base(Rational(1, 90000));
+    let mut vopts = Dictionary::new();
+    vopts.set("preset", "ultrafast");
+    vopts.set("crf", "23");
+    vopts.set("g", "50");
+    let mut vopened = venc.open_with(vopts).unwrap();
+    vost.set_parameters(&vopened);
+    vost.set_time_base(Rational(1, 90000));
+    let video_index = vost.index();
+    let _ = vost;
+
+    let acodec = codec::encoder::find(codec::Id::AAC).expect("AAC encoder");
+    let mut aost = octx.add_stream(acodec).unwrap();
+    let aenc_ctx = codec::Context::new_with_codec(acodec);
+    let mut aenc = aenc_ctx.encoder().audio().unwrap();
+    aenc.set_rate(48000);
+    aenc.set_channels(1);
+    aenc.set_channel_layout(ffmpeg_next::channel_layout::ChannelLayout::MONO);
+    aenc.set_format(format::Sample::F32(format::sample::Type::Packed));
+    aenc.set_time_base(Rational(1, 90000));
+    let mut aopened = aenc.open_with(Dictionary::new()).unwrap();
+    aost.set_parameters(&aopened);
+    aost.set_time_base(Rational(1, 90000));
+    let audio_index = aost.index();
+    let _ = aost;
+
+    octx.write_header().unwrap();
+
+    let mut video = frame::Video::new(format::Pixel::YUV420P, 320, 240);
+    for i in 0..frames {
+        for (j, b) in video.data_mut(0).iter_mut().enumerate() {
+            *b = ((i * 8 + j / 16) % 255) as u8;
+        }
+        for plane in 1..3 {
+            video.data_mut(plane).fill(128);
+        }
+        video.set_pts(Some((i as i64) * 3000));
+        vopened.send_frame(&video).unwrap();
+        let mut pkt = Packet::empty();
+        while vopened.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(video_index);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+    }
+
+    let total_samples = (frames as f64 / 30.0 * 48000.0) as i64;
+    let frame_size = aopened.frame_size().max(1) as usize;
+    let mut sample_pts: i64 = 0;
+    while sample_pts < total_samples {
+        let n = frame_size.min((total_samples - sample_pts) as usize);
+        let mut audio = frame::Audio::new(
+            format::Sample::F32(format::sample::Type::Packed),
+            n,
+            ffmpeg_next::channel_layout::ChannelLayout::MONO,
+        );
+        audio.set_rate(48000);
+        let data = audio.data_mut(0);
+        let slice = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, n) };
+        for (i, s) in slice.iter_mut().enumerate() {
+            let t = (sample_pts + i as i64) as f32 / 48000.0;
+            *s = (t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.2;
+        }
+        audio.set_pts(Some(sample_pts * 90000 / 48000));
+        sample_pts += n as i64;
+        aopened.send_frame(&audio).unwrap();
+        let mut pkt = Packet::empty();
+        while aopened.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(audio_index);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+    }
+
+    vopened.send_eof().unwrap();
+    let mut pkt = Packet::empty();
+    while vopened.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(video_index);
+        pkt.set_position(-1);
+        pkt.write_interleaved(&mut octx).unwrap();
+    }
+    aopened.send_eof().unwrap();
+    let mut pkt = Packet::empty();
+    while aopened.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(audio_index);
+        pkt.set_position(-1);
+        pkt.write_interleaved(&mut octx).unwrap();
+    }
+    octx.write_trailer().unwrap();
+}
