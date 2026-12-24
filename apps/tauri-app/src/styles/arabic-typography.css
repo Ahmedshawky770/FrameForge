@@ -1,0 +1,47 @@
+    /* ============================================================
+       ARABIC TYPOGRAPHY — تحسين الخط العربي
+       ============================================================ */
+    :lang(ar), [dir="rtl"] {
+      font-family: var(--font-arabic);
+    }
+    [dir="rtl"] .timeline-thumb {
+      transform: translate(50%, -50%);
+    }
+    [dir="rtl"] #btn-mute svg {
+      transform: scaleX(-1);
+    }
+    [dir="rtl"] .timeline-thumb:hover {
+      transform: translate(50%, -50%) scale(1.15);
+    }
+    [lang="ar"] .clip-item .clip-name { text-align: start; }
+    [lang="ar"] .row label { text-align: start; }
+
+    /* Compact timeline density on desktop widths: buttons/icons scaled to
+       match the 32px seek bar. The two-row structure above owns all layout
+       (wrapping, flex bases, truncation) at every width — nothing here
+       reorders or forces a single line. */
+    @media (min-width: 1025px) {
+      #timeline button {
+        display: inline-flex;
+        align-items: center;
+        min-height: 32px;
+        padding: 0 var(--space-2);
+        font-size: var(--text-compact);
+      }
+      #timeline button.icon {
+        width: 24px;
+        min-width: 24px;
+        padding: 0;
+        aspect-ratio: auto;
+      }
+      #timeline button.icon svg { width: 14px; height: 14px; }
+      #timeline select,
+      #timeline input[type="number"] {
+        height: 24px;
+        min-height: 24px;
+        padding: 0 var(--space-1);
+        font-size: var(--text-compact);
+      }
+      #timeline .toolbar-divider { height: 16px; }
+    }
+

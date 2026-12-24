@@ -1,0 +1,33 @@
+    /* ============================================================
+       DRAG INDICATOR
+       ============================================================ */
+    #drag-indicator {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: var(--z-drag);
+      display: none;
+    }
+
+    #drag-indicator.visible {
+      display: block;
+    }
+
+    #drag-ghost {
+      position: absolute;
+      padding: var(--space-2);
+      background: var(--surface);
+      border: 2px solid var(--accent);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-lg);
+      color: var(--text);
+      font-size: var(--text-sm);
+      pointer-events: none;
+      min-width: 140px;
+      text-align: center;
+    }
+    
+

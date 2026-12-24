@@ -420,7 +420,7 @@ pub async fn project_export(
                 .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
                 .unwrap_or(false)
         });
-        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref) && !source_is_ts;
+        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref);
         let smart_container = is_mp4 || is_mkv || is_ts;
         // Stream-copying non-AAC audio (MP2/AC3/...) into MP4/MOV produces
         // files many players cannot decode; force a transcode in that case.
@@ -487,7 +487,7 @@ pub async fn project_export(
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
-            .with_avc3(false)
+            .with_avc3(true)
             .with_normalization(
                 target_width,
                 target_height,
@@ -506,7 +506,7 @@ pub async fn project_export(
                     clear_last_encoder_report();
                     let mut fallback =
                         SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-                            .with_avc3(false)
+                            .with_avc3(true)
                             .with_normalization(
                                 target_width,
                                 target_height,
@@ -526,7 +526,7 @@ pub async fn project_export(
         } else if smart_container {
             let mut executor =
                 SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-                    .with_avc3(false)
+                    .with_avc3(true)
                     .with_normalization(
                         target_width,
                         target_height,
@@ -1194,36 +1194,42 @@ pub async fn project_export_delete_ranges(
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
         } else if is_mp4_or_mov || is_mkv || is_ts {
-            let source_is_ts = std::path::Path::new(&source_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
-                .unwrap_or(false);
-            let force = !is_copy_pref(&encoder_pref) || source_is_ts;
+            // Allow smart-copy + fallback for TS sources instead of forcing
+            // a full re-encode with no recovery path.
+            let force = !is_copy_pref(&encoder_pref);
             let mut executor = SmartRenderExecutor::new(
                 clips.clone(),
                 dest.clone(),
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
-            .with_avc3(false)
+            .with_avc3(true)
             .with_force_reencode(force);
             match executor.run(&plan, &progress, &cancel_token) {
                 Ok(()) => Ok(()),
-                Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason))
-                    if !force =>
-                {
+                Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason)) => {
                     eprintln!(
                         "smart render unsupported ({reason}); falling back to full re-encode"
                     );
                     clear_last_encoder_report();
                     let mut fallback =
-                        SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-                            .with_avc3(false)
+                        SmartRenderExecutor::new(clips.clone(), dest.clone(), encoder_pref.clone(), quality_preset.clone())
+                            .with_avc3(true)
                             .with_force_reencode(true);
-                    fallback
-                        .run(&plan, &progress, &cancel_token)
-                        .map_err(|e| e.to_string())
+                    match fallback.run(&plan, &progress, &cancel_token) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            eprintln!("full re-encode fallback failed ({e}); trying plain re-encode");
+                            clear_last_encoder_report();
+                            let mut plain = frameforge_export_engine::ReencodeExecutor::new(
+                                clips,
+                                dest.clone(),
+                                encoder_pref,
+                                quality_preset,
+                            );
+                            plain.run(&plan, &progress, &cancel_token).map_err(|e2| e2.to_string())
+                        }
+                    }
                 }
                 Err(e) => Err(e.to_string()),
             }

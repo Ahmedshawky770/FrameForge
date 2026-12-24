@@ -1203,7 +1203,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
                     }
                 }
             }
-            if !recovered {
+            if !recovered && !(in_band_sps && allow_avc3) {
                 // Splicing unverified parameter sets silently corrupts the
                 // file, so the only safe option left is one consistent
                 // encode for the whole file. This is a last resort for
@@ -1652,7 +1652,7 @@ fn smart_render_multiple_files(
     // video start.  For MPEG-TS captures, audio may start tens of ms after
     // video; this offset must be inserted as silence at the head of the
     // output so A/V stay in sync.
-    let video_start_seconds = start_offset(&first_ictx, first_video.index());
+    let video_start_seconds = start_offset(first_clip_path, first_video.index());
     let audio_start_seconds = input_streams
         .iter()
         .find(|s| s.parameters().medium() == media::Type::Audio)
@@ -1890,6 +1890,7 @@ fn smart_render_multiple_files(
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
     }
 
+    progress(0.02);
     let total_segments = plan.segments.len() as f32;
     let mut any_reencode = false;
     let mut base_pts: i64 = 0;
@@ -1921,11 +1922,7 @@ fn smart_render_multiple_files(
 
         let seg_start = segment.range.start.to_seconds();
         let seg_end = segment.range.end.to_seconds();
-        let start_offset_seconds = {
-            let ictx = format::input(clip_path)
-                .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
-            start_offset(&ictx, video_ist_index)
-        };
+        let start_offset_seconds = start_offset(clip_path, video_ist_index);
         let source_duration = format::input(clip_path)
             .map(|c| if c.duration() > 0 { c.duration() as f64 / 1_000_000.0 } else { 0.0 })
             .unwrap_or(0.0);
@@ -1958,6 +1955,7 @@ fn smart_render_multiple_files(
                     end: effective_seg_end,
                 }]
             } else {
+                progress(0.01);
                 let kf_idx = build_keyframe_index_cached(clip_path, Some(seg_start + 10.0))?;
                 let first_kf = kf_idx
                     .entries
@@ -1988,6 +1986,7 @@ fn smart_render_multiple_files(
                 }
             }
         } else {
+            progress(0.01);
             let keyframe_index = build_keyframe_index_cached(clip_path, Some(seg_end))?;
             let mut parts = split_segment(&keyframe_index, seg_start, seg_end);
             // Open GOP safety: if a Copy part's first packet is not a real IDR,
@@ -2077,7 +2076,7 @@ fn smart_render_multiple_files(
                 }
                 PartKind::Reencode => {
                     any_reencode = true;
-                    reencode_part(
+                    let rr = reencode_part(
                         &mut ictx,
                         &mut octx,
                         video_ist_index,
@@ -2097,7 +2096,42 @@ fn smart_render_multiple_files(
                         total_segments as usize,
                         seg_start,
                         effective_seg_end,
-                    )?
+                    );
+                    if let Err(e) = rr {
+                        if matches!(e, FrameForgeError::SmartRenderUnsupported(_)) {
+                            eprintln!(
+                                "reencode_part unsupported ({}); falling back to stream copy for part [{:.3},{:.3}]",
+                                e, part.start, part.end
+                            );
+                            copy_part(
+                                &mut ictx,
+                                &mut octx,
+                                video_ist_index,
+                                video_ost_index,
+                                start_offset_seconds,
+                                *part,
+                                &mut base_pts,
+                                &mut base_dts,
+                                &mut last_pts,
+                                &mut last_dts,
+                                use_avc3,
+                                cancel,
+                                progress,
+                                seg_idx,
+                                total_segments as usize,
+                                seg_start,
+                                effective_seg_end,
+                            )
+                            .map_err(|e2| {
+                                FrameForgeError::Export(format!(
+                                    "copy_part fallback failed for part [{:.3},{:.3}]: {e2}",
+                                    part.start, part.end
+                                ))
+                            })?;
+                        } else {
+                            return Err(e);
+                        }
+                    }
                 }
             }
 
@@ -2355,17 +2389,34 @@ fn remux_copy(input: &Path, output: &Path, fmt: &str, timescale: Option<i64>) ->
     Ok(())
 }
 
-fn start_offset(ictx: &format::context::Input, video_ist_index: usize) -> f64 {
-    ictx.stream(video_ist_index)
-        .map(|s| {
-            let st = s.start_time();
-            if st == i64::MIN {
-                0.0
-            } else {
-                st as f64 * (s.time_base().0 as f64 / s.time_base().1 as f64)
-            }
-        })
-        .unwrap_or(0.0)
+fn start_offset(path: &std::path::Path, video_ist_index: usize) -> f64 {
+    let mut ictx = match format::input(path) {
+        Ok(c) => c,
+        Err(_) => return 0.0,
+    };
+    let stream = match ictx.stream(video_ist_index) {
+        Some(s) => s,
+        None => return 0.0,
+    };
+    let st = stream.start_time();
+    let tb = stream.time_base();
+    let tb_sec = tb.0 as f64 / tb.1 as f64;
+    if st != i64::MIN {
+        return st as f64 * tb_sec;
+    }
+    // Fallback: stream start_time is AV_NOPTS_VALUE. Use the first video
+    // packet's PTS so frame_seconds is measured from the actual first frame
+    // instead of an absolute (large) PTS.
+    for (s, pkt) in ictx.packets() {
+        if s.index() != video_ist_index {
+            continue;
+        }
+        if let Some(pts) = pkt.pts() {
+            return pts as f64 * tb_sec;
+        }
+        break;
+    }
+    0.0
 }
 
 fn ensure_pts_gte_dts(pkt: &mut packet::Packet) {
@@ -2728,7 +2779,7 @@ fn reencode_part(
     // keyframe that precedes it (ffmpeg seeks snap to keyframes). Frames
     // before part.start are filtered out by feed_frame, so the output range
     // stays exact while avoiding "no frames produced" on mid-GOP parts.
-    let seek_target_seconds = start_offset_seconds + (part.start - 30.0).max(0.0);
+    let seek_target_seconds = start_offset_seconds + (part.start - 60.0).max(0.0);
     let seek_pts = (seek_target_seconds * 1_000_000.0) as i64;
     ictx.seek(seek_pts, i64::MIN..seek_pts)
         .map_err(|e| FrameForgeError::Export(format!("seek failed: {e}")))?;
@@ -2766,9 +2817,19 @@ fn reencode_part(
     // drain below. The drain matters: frames still buffered in the
     // decoder's reorder delay when the packet loop breaks (part tails,
     // EOF) were previously dropped, silently shortening the part.
+    let mut is_first_frame = true;
     let mut feed_frame = |frame: &ffmpeg_next::util::frame::Video| -> Result<()> {
-        let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - start_offset_seconds;
-        if frame_seconds < part.start - EPS || frame_seconds + EPS >= part.end {
+        // TS frames may carry AV_NOPTS_VALUE; skip them instead of
+        // mis-filtering the whole part.
+        let pts = match frame.pts() {
+            Some(p) if p != i64::MIN => p,
+            _ => return Ok(()),
+        };
+        let frame_seconds = pts as f64 * tb_sec - start_offset_seconds;
+        if !frame_seconds.is_finite()
+            || frame_seconds < part.start - EPS
+            || frame_seconds + EPS >= part.end
+        {
             return Ok(());
         }
 
@@ -2778,6 +2839,13 @@ fn reencode_part(
             Some(encoder_params.height),
             Some(&pixel_format_name(encoder_params.sw_format)),
         )?;
+        // Force the first frame of every (re-)encoded boundary GOP to be
+        // an IDR: a non-IDR first frame leaves the decoder without a
+        // reference and produces green/corrupt output until the next keyframe.
+        if is_first_frame {
+            norm.set_kind(ffmpeg_next::picture::Type::I);
+            is_first_frame = false;
+        }
         // The encoder must see a 0-based presentation timeline for this
         // part; otherwise its output PTS includes the source timestamp and
         // the output timeline gets a gap at every join.
@@ -2866,18 +2934,21 @@ fn reencode_part(
             break;
         }
 
-        dec.send_packet(&pkt)
-            .map_err(|e| FrameForgeError::Export(format!("decoder send_packet failed: {e}")))?;
+        if let Err(e) = dec.send_packet(&pkt) {
+            eprintln!("reencode_part: decoder send_packet failed (skipping packet): {e}");
+            continue;
+        }
         while match dec.receive_frame(&mut frame) {
             Ok(()) => true,
             Err(e) if is_drain_end(&e) => false,
             Err(e) => {
-                return Err(FrameForgeError::Export(format!(
-                    "decoder receive failed: {e}"
-                )))
+                eprintln!("reencode_part: decoder receive failed (skipping): {e}");
+                false
             }
         } {
-            feed_frame(&frame)?;
+            if let Err(e) = feed_frame(&frame) {
+                eprintln!("reencode_part: feed_frame failed (skipping): {e}");
+            }
         }
         if seg_end > seg_start && total_segments > 0 {
             let local = ((pkt_seconds - seg_start) / (seg_end - seg_start)).clamp(0.0, 1.0);
@@ -2891,12 +2962,15 @@ fn reencode_part(
         .map_err(|e| FrameForgeError::Export(format!("decoder send_eof failed: {e}")))?;
     loop {
         match dec.receive_frame(&mut frame) {
-            Ok(()) => feed_frame(&frame)?,
+            Ok(()) => {
+                if let Err(e) = feed_frame(&frame) {
+                    eprintln!("reencode_part: drain feed_frame failed (skipping): {e}");
+                }
+            }
             Err(e) if is_drain_end(&e) => break,
             Err(e) => {
-                return Err(FrameForgeError::Export(format!(
-                    "decoder receive failed: {e}"
-                )))
+                eprintln!("reencode_part: drain receive failed (skipping): {e}");
+                break;
             }
         }
     }

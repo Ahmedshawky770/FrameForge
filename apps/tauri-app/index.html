@@ -7,7 +7,7 @@
   <title>FrameForge — Video Player</title>
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/NotoSansArabic-Regular.woff2" />
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/NotoSansArabic-Bold.woff2" />
-  <link rel="stylesheet" href="/src/styles.css" />
+  <link rel="stylesheet" href="/src/styles/index.css" />
 </head>
 <body>
   <a id="skip-to-content" href="#app" data-i18n="skip.content">Skip to main content</a>
@@ -45,7 +45,7 @@
          The hover tooltip and scrub preview stay direct children of #timeline
          because the JS positions them against the #timeline box. -->
     <div id="timeline" role="region" aria-label="Timeline scrubber" data-i18n-aria="aria.scrubber">
-     <div class="timeline-row timeline-row--primary">
+     <div class="timeline-row timeline-row--primary ff-stagger">
       <div class="toolbar-group transport-group">
         <button id="btn-open" class="primary" aria-label="Open video file" data-i18n="btn.open">Open File</button>
         <button id="btn-play-pause" disabled aria-label="Play/Pause" data-i18n="btn.play">Play/Pause</button>
@@ -54,6 +54,7 @@
         <button id="btn-scrub-next" disabled aria-label="Scrub next frame" data-i18n="btn.scrubNext">Next Frame</button>
       </div>
       <div class="timeline-bar" id="timeline-bar" role="slider" aria-label="Timeline seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0" data-i18n-aria="aria.timelineSeek">
+         <canvas id="timeline-waveform" aria-hidden="true"></canvas>
          <div id="deleted-overlay"></div>
          <div class="timeline-progress" id="timeline-progress"></div>
         <div class="timeline-markers" id="timeline-markers"></div>
@@ -502,7 +503,7 @@
   </div>
 
 
-<script type="module" src="/src/main.js"></script>
+<script type="module" src="/src/app/bootstrap.js"></script>
 
 </body>
 </html>

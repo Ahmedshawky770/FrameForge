@@ -1,0 +1,42 @@
+    /* ============================================================
+       LOADING STATES — حالات التحميل الجديدة
+       ============================================================ */
+    .skeleton {
+      background: linear-gradient(
+        90deg,
+        var(--surface) 25%,
+        var(--surface-hover) 50%,
+        var(--surface) 75%
+      );
+      background-size: 200% 100%;
+      animation: shimmer 1.5s infinite;
+      border-radius: var(--radius-sm);
+    }
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .skeleton-text {
+      height: 14px;
+      border-radius: var(--radius-sm);
+      margin-bottom: var(--space-2);
+    }
+    .skeleton-text.short { width: 60%; }
+    .skeleton-text.long { width: 100%; }
+    .skeleton-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-full);
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Headings — tighter leading for Arabic display type */
+    h1, h2, h3, h4, h5 { line-height: var(--lh-heading); }
+    [dir="rtl"] h1,
+    [dir="rtl"] h2,
+    [dir="rtl"] h3,
+    [dir="rtl"] h4,
+    [dir="rtl"] h5 {
+      font-family: var(--font-arabic);
+    }
+

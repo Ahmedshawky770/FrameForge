@@ -464,7 +464,7 @@ impl ExportExecutor for ReencodeExecutor {
                 self.audio_sample_rate,
                 self.audio_channels,
             )
-            .with_force_reencode(true);
+            .with_force_reencode(self.encoder_pref != "copy");
             return exec.run(plan, progress, cancel);
         }
 

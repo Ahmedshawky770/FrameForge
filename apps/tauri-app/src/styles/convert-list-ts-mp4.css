@@ -1,0 +1,120 @@
+    /* ============================================================
+       CONVERT LIST — قائمة تحويل TS إلى MP4 (كل ملف مخرج مستقل)
+       ============================================================ */
+    .convert-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-2);
+      background: var(--surface-hover);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      transition: background-color var(--transition-fast), border-color var(--transition-fast);
+      box-sizing: border-box;
+      min-width: 0;
+    }
+    .convert-item:hover {
+      border-color: var(--border-focus);
+      background: var(--surface-active);
+    }
+    .convert-item .convert-index {
+      flex: 0 0 auto;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      min-width: 24px;
+      text-align: center;
+    }
+    .convert-item .convert-name {
+      flex: 1;
+      font-size: var(--text-sm);
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .convert-item .convert-duration {
+      flex: 0 0 auto;
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      min-width: 70px;
+      text-align: end;
+      font-family: var(--font-mono);
+    }
+    .convert-item .convert-output {
+      flex: 0 0 auto;
+      min-width: 140px;
+    }
+    .convert-item .convert-output input {
+      width: 100%;
+      font-size: var(--text-sm);
+      font-family: var(--font-mono);
+    }
+    .convert-item .convert-actions {
+      flex: 0 0 auto;
+      display: flex;
+      gap: var(--space-1);
+    }
+    .convert-item .convert-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      padding: var(--space-1) var(--space-2);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: var(--text-xs);
+      font-weight: 500;
+    }
+    .convert-item .convert-btn:hover { background: var(--border); color: var(--text); }
+
+    .convert-item .convert-convert-item {
+      background: var(--success);
+      border-color: var(--success);
+      color: #fff;
+    }
+    .convert-item .convert-convert-item:hover:not(:disabled) {
+      background: var(--success-hover);
+      border-color: var(--success-hover);
+    }
+ .convert-item .convert-convert-item:disabled { opacity: 0.6; cursor: not-allowed; }
+
+ .convert-item .convert-progress-wrap { flex: 0 0 auto; min-width: 110px; }
+ .convert-item .convert-item-progress { width: 100%; height: 6px; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); }
+
+ .convert-item .convert-status {
+      flex: 0 0 auto;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid var(--border);
+      background: var(--surface);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: var(--text-xs);
+      font-weight: 600;
+    }
+    .convert-item .convert-status.pending { border-color: var(--text-muted); color: var(--text-muted); }
+    .convert-item .convert-status.converting {
+      border-color: var(--accent);
+      color: var(--accent);
+      animation: convertSpin 0.8s linear infinite;
+    }
+     .convert-item .convert-status.done {
+       border-color: var(--success);
+       background: var(--success);
+       color: #fff;
+     }
+     .convert-item .convert-status.cancelled {
+       border-color: #d97706;
+       background: #d97706;
+       color: #fff;
+     }
+
+    @keyframes convertSpin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Convert page header progress bar */
+    #convert-progress-wrapper { margin-top: var(--space-3); }
+

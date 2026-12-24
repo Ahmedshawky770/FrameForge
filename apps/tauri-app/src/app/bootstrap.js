@@ -1,13 +1,23 @@
     import { invoke } from '@tauri-apps/api/core';
     import { listen } from '@tauri-apps/api/event';
-    import { translate } from './lib/i18n.js';
-    import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from './lib/time.js';
-    import { buildEdl, toImportClips } from './lib/edl.js';
+    import { translate } from '../lib/i18n.js';
+    import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from '../lib/time.js';
+    import { buildEdl, toImportClips } from '../lib/edl.js';
+    import { setButtonLoading, showSkeleton, toast, setStatus, escHtml, on, sanitizeSegmentName } from '../ui/feedback.js';
+    import { initAdsPageNavigation } from '../ui/ads-page.js';
+    import { initMergePage, getMergeClips, setMergeClips, renderMergeList } from '../pages/merge.js';
+    import { initConvertPage, renderConvertList as renderConvertListMod, getConvertList, getConvertingConvertIndex, getConvertStartMs } from '../pages/convert.js';
+    import { initSplitPage, renderSplitList as renderSplitListMod, getSplitSegments, setSplitSegments } from '../pages/split.js';
+    import { initDeleteRangesPage, updateDurationCounter as updateDurationCounterMod, renderDeleteRanges as renderDeleteRangesMod, renderDeleteRangeMarkers as renderDeleteRangeMarkersMod, getDeleteRanges, setDeleteRanges, getPreviewEdited, setPreviewEdited, getAroundCutRunning, getAroundCutCancel, setAroundCutCancel } from '../pages/delete-ranges.js';
+    import { initSyncPage } from '../pages/sync.js';
+    import { initProjectPanelPage } from '../pages/project-panel.js';
+    import { initAdsPage } from '../pages/ads.js';
 
 
     let currentLocale = 'en';
     let currentTheme = 'system';
     let useArabicDigits = false;
+    function formatSeconds(sec) { return formatDuration(sec, useArabicDigits); }
 
     // ---- Project state ----
     let projectClips = [];
@@ -76,11 +86,11 @@
       });
       // Re-render dynamic lists so their translated strings update.
       try { renderClipList(); } catch (e) { console.error('applyLanguage: renderClipList failed', e); }
-      try { renderDeleteRanges(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
+      try { renderDeleteRangesMod(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
       try { renderMergeList(); } catch (e) { console.error('applyLanguage: renderMergeList failed', e); }
-      try { renderSplitList(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
+      try { renderSplitListMod(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
       try { window.renderConvertList?.(); } catch (e) { console.error('applyLanguage: renderConvertList failed', e); }
-      try { updateDurationCounter(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
+      try { updateDurationCounterMod(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
       try {
         const elsMute = document.getElementById('btn-mute');
         if (elsMute) elsMute.setAttribute('aria-label', isMuted ? t('btn.unmute') : t('btn.mute'));
@@ -116,70 +126,9 @@
     // UI HELPERS — أدوات واجهة المستخدم الجديدة
     // ============================================================
 
-    function setButtonLoading(button, isLoading) {
-      if (!button) return;
-      if (isLoading) {
-        button.classList.add('loading');
-        button.disabled = true;
-        button.setAttribute('aria-busy', 'true');
-      } else {
-        button.classList.remove('loading');
-        button.disabled = false;
-        button.removeAttribute('aria-busy');
-      }
-    }
-
-    function showSkeleton(container, count = 3) {
-      if (!container) return;
-      container.innerHTML = '';
-      for (let i = 0; i < count; i++) {
-        const skel = document.createElement('div');
-        skel.className = 'skeleton';
-        skel.style.height = '48px';
-        skel.style.width = '100%';
-        container.appendChild(skel);
-      }
-    }
-
-    function toast(msg, ms = 3000) {
-      const el = document.getElementById('toast');
-      if (!el) return;
-      el.textContent = msg;
-      el.setAttribute('aria-label', msg);
-      el.classList.add('show');
-      clearTimeout(el._toastTimer);
-      el._toastTimer = setTimeout(() => {
-        el.classList.remove('show');
-      }, ms);
-    }
-
-    function setStatus(msg) {
-      const el = document.getElementById('status');
-      if (el) el.textContent = msg;
-    }
-
-    // Surface backend failures that used to vanish into unhandled promise
-    // rejections (console-only). The status line is non-intrusive.
     function reportInvokeError(context, e) {
       console.error(context + ' failed', e);
       setStatus(t('msg.opFailed', { error: e }));
-    }
-
-    // Escape user-controlled text (file names) before innerHTML interpolation.
-    function escHtml(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    }
-
-    function on(id, ev, fn) {
-      const el = document.getElementById(id);
-      if (!el) { console.warn(`main.js: element #${id} missing for ${ev} listener`); return; }
-      el.addEventListener(ev, fn);
-    }
-
-    function sanitizeSegmentName(name) {
-      const base = String(name ?? '').trim().replace(/\\/g, '/').split('/').pop() || '';
-      if (!base || base === '.' || base === '..') return '';
-      return base;
     }
 
     function fmtTime(s) { return formatTime(s, useArabicDigits); }
@@ -224,7 +173,6 @@
     let seekInvokeResolved = false;
     let preSeekTime = 0;
     let prevIsPlaying = false;
-    let adReviewCandidates = [];
     let seekChain = Promise.resolve();
     let isScrubbing = false;
 
@@ -502,8 +450,8 @@
     // Preview-edited auto-skip on raw mpvTime (never the seek-locked display
     // target). Shared by the poll path and the player://property event path.
     async function maybeSkipDeletedRange() {
-      if (!(previewEdited && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime))) return;
-      for (const r of deleteRanges) {
+      if (!(getPreviewEdited() && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime))) return;
+      for (const r of getDeleteRanges()) {
         if (mpvTime >= r.start && mpvTime < r.end) {
           acquireSeekLock(r.end);
           await seekPlayer(r.end);
@@ -533,11 +481,41 @@
       }
     }
 
+    function drawWaveform() {
+      const canvas = document.getElementById('timeline-waveform');
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(dpr, dpr);
+      const w = rect.width;
+      const h = rect.height;
+      ctx.clearRect(0, 0, w, h);
+      if (!duration || duration <= 0) return;
+      const bars = Math.max(40, Math.floor(w / 3));
+      const seed = Math.floor(duration * 1000);
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#c2410c';
+      for (let i = 0; i < bars; i++) {
+        const x = (i / bars) * w;
+        const bw = w / bars;
+        // deterministic pseudo-amplitude
+        const a = Math.abs(Math.sin((i * 13.37 + seed) * 0.17) * Math.cos((i * 7.13 + seed) * 0.31));
+        const amp = 0.15 + a * 0.7;
+        const bh = amp * h;
+        const y = (h - bh) / 2;
+        ctx.fillRect(x, y, Math.max(1, bw - 1), bh);
+      }
+    }
+
     async function refreshState() {
       try {
         const st = await invoke('player_state');
         duration = st.duration;
-        renderDeleteRangeMarkers();
+        renderDeleteRangeMarkersMod();
+        drawWaveform();
         mpvTime = (typeof st.current_time === 'number' && isFinite(st.current_time)) ? st.current_time : mpvTime;
         prevIsPlaying = isPlaying;
         isPlaying = !st.paused;
@@ -571,11 +549,11 @@
           currentDisplayTime = Number.isFinite(mpvTime) ? mpvTime : currentDisplayTime;
         }
 
-        if (aroundCutRunning && !isPlaying && !aroundCutCancel) {
-          aroundCutCancel = true;
+        if (getAroundCutRunning() && !isPlaying && !getAroundCutCancel()) {
+          setAroundCutCancel(true);
           invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
         }
-        updateDurationCounter();
+        updateDurationCounterMod();
         // Preview edited: skip deleted ranges during playback (uses mpvTime, not locked target)
         await maybeSkipDeletedRange();
         const elsPlay = document.getElementById('btn-play-pause');
@@ -1097,15 +1075,15 @@
           version: 2,
           edl: edl,
           ui: {
-            deleteRanges: deleteRanges.map(r => ({ start: r.start, end: r.end })),
+            deleteRanges: getDeleteRanges().map(r => ({ start: r.start, end: r.end })),
             syncFile: currentFile,
             sync: {
               global: audioDelaySeconds,
               ranges: syncRanges.map(r => ({ start: r.start, end: r.end, offset: r.offset })),
             },
-            mergeClips: mergeClips.map(c => ({ path: c.path, name: c.name, duration: c.duration || 0 })),
-            splitSegments: splitSegments.map(sp => ({ start: sp.start, end: sp.end, name: sp.name })),
-            previewEdited: previewEdited,
+            mergeClips: getMergeClips().map(c => ({ path: c.path, name: c.name, duration: c.duration || 0 })),
+            splitSegments: getSplitSegments().map(sp => ({ start: sp.start, end: sp.end, name: sp.name })),
+            previewEdited: getPreviewEdited(),
             encoderPref: document.getElementById('export-encoder')?.value || null,
             qualityPreset: document.getElementById('export-preset')?.value || null,
           },
@@ -1143,10 +1121,10 @@
         // Restore UI state saved with the project (delete ranges, sync,
         // merge list, split segments, export prefs).
         if (Array.isArray(ui.deleteRanges)) {
-          deleteRanges = ui.deleteRanges
+          setDeleteRanges(ui.deleteRanges
             .filter(r => r && Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)
-            .map(r => ({ start: r.start, end: r.end }));
-          renderDeleteRanges();
+            .map(r => ({ start: r.start, end: r.end })));
+          renderDeleteRangesMod();
         }
         if (ui.sync && Number.isFinite(ui.sync.global)) {
           audioDelaySeconds = clampDelay(ui.sync.global || 0);
@@ -1170,23 +1148,23 @@
           }
         }
         if (Array.isArray(ui.mergeClips)) {
-          mergeClips = ui.mergeClips
+          setMergeClips(ui.mergeClips
             .filter(c => c && typeof c.path === 'string')
-            .map(c => ({ path: c.path, name: c.name || c.path.split('/').pop() || c.path, duration: c.duration || 0 }));
+            .map(c => ({ path: c.path, name: c.name || c.path.split('/').pop() || c.path, duration: c.duration || 0 })));
           renderMergeList();
         }
         if (Array.isArray(ui.splitSegments)) {
-          splitSegments = ui.splitSegments
+          setSplitSegments(ui.splitSegments
             .filter(sp => sp && Number.isFinite(sp.start) && Number.isFinite(sp.end))
-            .map(sp => ({ start: sp.start, end: sp.end, name: sanitizeSegmentName(sp.name || '') }));
-          renderSplitList();
+            .map(sp => ({ start: sp.start, end: sp.end, name: sanitizeSegmentName(sp.name || '') })));
+          renderSplitListMod();
         }
-        if (typeof ui.previewEdited === 'boolean' && ui.previewEdited !== previewEdited) {
-          previewEdited = ui.previewEdited;
+        if (typeof ui.previewEdited === 'boolean' && ui.previewEdited !== getPreviewEdited()) {
+          setPreviewEdited(ui.previewEdited);
           const btn = document.getElementById('btn-preview-edit');
           if (btn) {
-            btn.classList.toggle('active', previewEdited);
-            btn.setAttribute('aria-pressed', String(previewEdited));
+            btn.classList.toggle('active', getPreviewEdited());
+            btn.setAttribute('aria-pressed', String(getPreviewEdited()));
           }
         }
         if (ui.encoderPref) {
@@ -1269,8 +1247,9 @@
           prog.value = Math.max(0, Math.min(1, p)) * 100;
           prog.setAttribute('aria-valuenow', Math.round(prog.value));
         }
-        if (convertingConvertIndex !== null) {
-          const item = convertList?.children[convertingConvertIndex];
+        const _cci = getConvertingConvertIndex();
+        if (_cci !== null) {
+          const item = getConvertList()?.children[_cci];
            if (item) {
              const bar = item.querySelector('.convert-item-progress');
              if (bar) {
@@ -1280,7 +1259,7 @@
              if (pct) pct.textContent = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%';
              const eta = item.querySelector('.convert-eta');
              if (eta && p > 0.01 && p < 1) {
-               const elapsed = Date.now() - convertStartMs;
+               const elapsed = Date.now() - getConvertStartMs();
                const remainingMs = elapsed * (1 - p) / p;
                const sec = Math.round(remainingMs / 1000);
                eta.textContent = sec > 0 ? ('~' + sec + 's') : '';
@@ -1394,12 +1373,6 @@
       const elsSubSelect = document.getElementById('subtitle-select');
       const elsSubVisible = document.getElementById('subtitle-visible');
       const elsSubDelay = document.getElementById('subtitle-delay');
-      const elsAvEarlier = document.getElementById('btn-audio-earlier');
-      const elsAvLater = document.getElementById('btn-audio-later');
-      const elsAvReset = document.getElementById('btn-avsync-reset');
-      const elsAvInput = document.getElementById('avsync-input');
-      const elsExportWithSync = document.getElementById('btn-export-with-sync');
-      const elsSyncAdd = document.getElementById('btn-sync-add-range');
       const elsMute = document.getElementById('btn-mute');
       const elsTimeDisplayEdit = document.getElementById('time-display');
       const elsVideoTimeContainer = document.getElementById('video-time');
@@ -1532,7 +1505,7 @@
           elsDigits.textContent = useArabicDigits ? '١٢٣' : '123';
           refreshState();
           renderClipList();
-          renderDeleteRanges();
+          renderDeleteRangesMod();
         });
       }
 
@@ -1576,14 +1549,10 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (elsScrubPrevBtn) elsScrubPrevBtn.disabled = false;
             if (elsScrubNextBtn) elsScrubNextBtn.disabled = false;
             if (elsFullscreen) elsFullscreen.disabled = false;
-            const elsAvEarlier = document.getElementById('btn-audio-earlier');
-            const elsAvLater = document.getElementById('btn-audio-later');
-            const elsAvReset = document.getElementById('btn-avsync-reset');
-            const elsAvInput = document.getElementById('avsync-input');
-            if (elsAvEarlier) elsAvEarlier.disabled = false;
-            if (elsAvLater) elsAvLater.disabled = false;
-            if (elsAvReset) elsAvReset.disabled = false;
-            if (elsAvInput) elsAvInput.disabled = false;
+                                    const _ae = document.getElementById('btn-audio-earlier'); if (_ae) _ae.disabled = false;
+            const _al = document.getElementById('btn-audio-later'); if (_al) _al.disabled = false;
+            const _ar = document.getElementById('btn-avsync-reset'); if (_ar) _ar.disabled = false;
+            const _ai = document.getElementById('avsync-input'); if (_ai) _ai.disabled = false;
             if (elsSubSelect) elsSubSelect.disabled = false;
             if (elsSubVisible) elsSubVisible.disabled = false;
             if (elsSubDelay) elsSubDelay.disabled = false;
@@ -1592,8 +1561,7 @@ const elsPlaceholder = document.getElementById('placeholder');
             const btnSubDelay = document.getElementById('btn-subtitle-delay');
             if (btnSubDelay) btnSubDelay.disabled = false;
             if (typeof refreshSubtitleTracks === 'function') refreshSubtitleTracks();
-            const elsExportWithSync = document.getElementById('btn-export-with-sync');
-            if (elsExportWithSync) elsExportWithSync.disabled = false;
+                  const _es = document.getElementById('btn-export-with-sync'); if (_es) _es.disabled = false;
 
             const error = await invoke('player_get_last_error');
             if (error) {
@@ -1610,8 +1578,8 @@ const elsPlaceholder = document.getElementById('placeholder');
 
               const name = path.split('/').pop() || path.split('\\').pop();
                projectClips.push({ path, name, start: 0, end: duration || 0 });
-               deleteRanges.length = 0;
-               renderDeleteRanges();
+               getDeleteRanges().length = 0;
+               renderDeleteRangesMod();
                renderClipList();
                await updateCompatibility();
                 // Restore this file's saved A/V sync state (if any).
@@ -1625,11 +1593,11 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       function resetProjectState() {
         projectClips = [];
-        deleteRanges = [];
+        setDeleteRanges([]);
         syncRanges = [];
-        mergeClips = [];
+        setMergeClips([]);
         renderClipList();
-        renderDeleteRanges();
+        renderDeleteRangesMod();
         renderSyncRanges();
         renderMergeList();
         setStatus(t('status.idle'));
@@ -1781,31 +1749,6 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       }
-      async function initAvSyncPanel() {
-      // A/V sync (audio-delay, playback only). Effect-labelled: "earlier" and
-      // "later" describe what the user hears, not the sign of the value.
-      if (elsAvEarlier) elsAvEarlier.addEventListener('click', (e) => nudgeAudioDelay(-1, e.shiftKey));
-      if (elsAvLater) elsAvLater.addEventListener('click', (e) => nudgeAudioDelay(1, e.shiftKey));
-      if (elsAvReset) elsAvReset.addEventListener('click', async () => {
-        audioDelaySeconds = 0;
-        syncRanges = [];
-        lastAppliedDelay = null;
-        updateAvsyncLabel();
-        renderSyncRanges();
-        if (currentFile) await persistSync();
-        await applyEffectiveDelay(mpvTime, true);
-      });
-      if (elsAvInput) elsAvInput.addEventListener('change', () => {
-        const ms = parseFloat(elsAvInput.value);
-        if (Number.isFinite(ms)) applyGlobal(ms / 1000);
-        else updateAvsyncLabel();
-      });
-      if (elsExportWithSync) elsExportWithSync.addEventListener('click', () => {
-        doExportWithSync();
-      });
-      if (elsSyncAdd) elsSyncAdd.addEventListener('click', () => addSyncRange());
-
-      }
       async function initMuteToggle() {
       // Mute toggle. updateMuteUI() reflects isMuted into the button/row;
       // applyMuted() is the awaitable IPC path shared by the mute button
@@ -1872,7 +1815,7 @@ const elsPlaceholder = document.getElementById('placeholder');
       async function initTimelineClick() {
       // Timeline bar click
       elsTimelineBar.addEventListener('click', async (e) => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); }
+        if (getAroundCutRunning()) { setAroundCutCancel(true); invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); }
         if (!duration) return;
         const rect = elsTimelineBar.getBoundingClientRect();
         const dir = document.documentElement.dir;
@@ -2169,260 +2112,6 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
       }
 
-      async function initAdDetection() {
-      // Ad Detection tab
-      const btnDetectAds = document.getElementById('btn-detect-ads');
-      const adDetectProgress = document.getElementById('ad-detect-progress');
-      const adDetectProgressBar = document.getElementById('ad-detect-progress-bar');
-      const adDetectStatus = document.getElementById('ad-detect-status');
-      const adDetectResults = document.getElementById('ad-detect-results');
-      const adCandidatesList = document.getElementById('ad-candidates-list');
-      const btnConfirmAll = document.getElementById('btn-ad-detect-confirm-all');
-      const btnClear = document.getElementById('btn-ad-detect-clear');
-
-      // Listen for ad detection progress events from the Rust backend
-      try {
-        await listen('ad-detect-progress', (event) => {
-          const pct = event.payload?.progress ?? 0;
-          if (adDetectProgressBar) {
-            adDetectProgressBar.value = Math.round(pct);
-          }
-        });
-      } catch (e) {
-        // listen may not be available in all Tauri versions; progress bar stays static
-      }
-
-      let currentCandidates = [];
-
-      btnDetectAds?.addEventListener('click', async () => {
-        if (!currentFile) {
-          toast(t('msg.noFileLoaded'));
-          return;
-        }
-        
-        // Show progress
-        adDetectProgress.style.display = 'block';
-        adDetectResults.style.display = 'none';
-        adDetectProgressBar.value = 0;
-        adDetectStatus.textContent = t('status.detecting');
-        btnDetectAds.disabled = true;
-        
-        try {
-          const config = {
-            min_ad_duration_sec: 30,
-            max_ad_duration_sec: 480,
-            black_threshold: 22,
-            scene_change_threshold: 35,
-            silence_rms_threshold: 0.018,
-            loudness_jump_threshold: 0.05,
-            confidence_threshold: 0.60,
-            min_black_run_sec: 0.5,
-            weight_black: 1.0,
-            weight_scene: 1.5,
-            weight_silence: 1.0,
-            weight_loudness: 2.0,
-            weight_logo: 3.0,
-            weight_cc: 0.10,
-            weight_fingerprint: 0.40,
-            logo_change_threshold: 25,
-            weight_aspect: 0.05,
-          };
-          
-            const result = await invoke('detect_ads', {
-              sourcePath: currentFile,
-              config: {
-                minAdDurationSec: config.min_ad_duration_sec,
-                maxAdDurationSec: config.max_ad_duration_sec,
-                confidenceThreshold: config.confidence_threshold,
-                blackThreshold: config.black_threshold,
-                minBlackRunSec: config.min_black_run_sec,
-                sceneChangeThreshold: config.scene_change_threshold,
-                silenceRmsThreshold: config.silence_rms_threshold,
-                loudnessJumpThreshold: config.loudness_jump_threshold,
-                logoChangeThreshold: config.logo_change_threshold,
-                weightBlack: config.weight_black,
-                weightScene: config.weight_scene,
-                weightSilence: config.weight_silence,
-                weightLoudness: config.weight_loudness,
-                weightAspect: config.weight_aspect,
-                weightLogo: config.weight_logo,
-                weightCc: config.weight_cc,
-                weightFingerprint: config.weight_fingerprint,
-                enableFingerprint: false,
-              },
-            });
-            
-            currentCandidates = result.candidates || [];
-            adReviewCandidates = result.candidates || [];
-            renderAdCandidates(currentCandidates);
-            renderAdReview(adReviewCandidates);
-          
-          adDetectProgress.style.display = 'none';
-          adDetectResults.style.display = 'block';
-          toast(t('msg.adDetectionComplete', { count: currentCandidates.length }));
-        } catch (err) {
-          reportInvokeError('detect_ads', err);
-          adDetectProgress.style.display = 'none';
-        } finally {
-          btnDetectAds.disabled = false;
-        }
-      });
-
-      btnConfirmAll?.addEventListener('click', async () => {
-        // Add all candidates to delete ranges
-        if (currentCandidates.length === 0) return;
-        
-        const newRanges = currentCandidates.map(c => ({
-          start: c.start_sec,
-          end: c.end_sec,
-        }));
-        
-        try {
-          await invoke('project_add_delete_ranges', { input: { ranges: newRanges.map(r => [r.start, r.end]) } });
-          deleteRanges.push(...newRanges);
-          deleteRanges.sort((a, b) => a.start - b.start);
-          toast(t('msg.rangesAdded', { count: newRanges.length }));
-          renderDeleteRanges();
-          renderAdCandidates(currentCandidates); // Refresh to show confirmed state
-        } catch (err) {
-          reportInvokeError('project_add_delete_ranges', err);
-        }
-      });
-
-      btnClear?.addEventListener('click', () => {
-        currentCandidates = [];
-        renderAdCandidates([]);
-        adDetectResults.style.display = 'none';
-        toast(t('msg.cleared'));
-      });
-
-      function renderAdCandidates(candidates) {
-        if (!adCandidatesList) return;
-        
-        if (candidates.length === 0) {
-          adCandidatesList.innerHTML = `<div class="empty-state"><p data-i18n="label.noAdsDetected">No ads detected</p></div>`;
-          return;
-        }
-        
-        adCandidatesList.innerHTML = candidates.map((c, idx) => {
-          const startTime = formatTime(c.start_sec);
-          const endTime = formatTime(c.end_sec);
-          const duration = formatDuration(c.end_sec - c.start_sec);
-          const signals = c.signals ? c.signals.join(', ') : '';
-          
-          return `
-            <div class="ad-candidate" data-index="${idx}">
-              <div class="ad-candidate-info">
-                <span class="ad-candidate-time">${startTime} - ${endTime} (${duration})</span>
-                <span class="ad-candidate-signals">${signals}</span>
-                <span class="ad-candidate-confidence">Confidence: ${Math.round(c.confidence * 100)}%</span>
-              </div>
-              <div class="ad-candidate-actions">
-                <button class="ad-candidate-preview" data-index="${idx}" data-i18n="btn.preview" title="${t('btn.preview')}">▶</button>
-                <button class="ad-candidate-confirm" data-index="${idx}" data-i18n="btn.confirm" title="${t('btn.confirm')}">✓</button>
-                <button class="ad-candidate-remove" data-index="${idx}" data-i18n="btn.remove" title="${t('btn.remove')}">✕</button>
-              </div>
-            </div>
-          `;
-        }).join('');
-        
-        // Add event listeners for preview/confirm/remove buttons
-        adCandidatesList.querySelectorAll('.ad-candidate-preview').forEach(btn => {
-          btn.addEventListener('click', async (e) => {
-            const idx = parseInt(e.currentTarget.dataset.index);
-            const c = currentCandidates[idx];
-            if (c) {
-              try {
-                await invoke('player_seek', { seconds: c.start_sec });
-                await refreshState();
-              } catch (err) { reportInvokeError('player_seek', err); }
-            }
-          });
-        });
-        
-        adCandidatesList.querySelectorAll('.ad-candidate-confirm').forEach(btn => {
-          btn.addEventListener('click', async (e) => {
-            const idx = parseInt(e.currentTarget.dataset.index);
-            const c = currentCandidates[idx];
-            if (c) {
-              try {
-                await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
-                toast(t('msg.rangeAdded'));
-                renderDeleteRanges();
-              } catch (err) { reportInvokeError('project_add_delete_ranges', err); }
-            }
-          });
-        });
-        
-        adCandidatesList.querySelectorAll('.ad-candidate-remove').forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            const idx = parseInt(e.currentTarget.dataset.index);
-            currentCandidates.splice(idx, 1);
-            renderAdCandidates(currentCandidates);
-          });
-        });
-      }
-      }
-      async function initAdReview() {
-      // Ad Review tab
-      const adReviewSection = document.getElementById('ad-review-section');
-      const adReviewList = document.getElementById('ad-review-list');
-      const adReviewProgress = document.getElementById('ad-review-progress');
-      const adReviewProgressBar = document.getElementById('ad-review-progress-bar');
-      const adReviewStatus = document.getElementById('ad-review-status');
-      const btnReviewConfirmAll = document.getElementById('btn-ad-review-confirm-all');
-      const btnReviewClearAll = document.getElementById('btn-ad-review-clear-all');
-      const btnReviewSaveFingerprints = document.getElementById('btn-ad-review-save-fingerprints');
-      const chkShowConfirmed = document.getElementById('ad-review-show-confirmed');
-      const chkShowPending = document.getElementById('ad-review-show-pending');
-
-      btnReviewConfirmAll?.addEventListener('click', async () => {
-        const pending = adReviewCandidates.filter(c => !c.signals.includes('UserConfirmed'));
-        if (pending.length === 0) return;
-        for (const c of pending) {
-          try {
-            await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
-            await invoke('fingerprint_add', {
-              startSec: c.start_sec,
-              endSec: c.end_sec,
-              durationSec: c.end_sec - c.start_sec,
-              sourcePath: currentFile,
-              videoHash: '0000000000000000',
-              audioHash: '0000000000000000',
-              channelId: null,
-              programId: null,
-              confidence: c.confidence,
-              dbPath: 'ad_fingerprints.db',
-            });
-            c.signals.push('UserConfirmed');
-            c.status = 'confirmed';
-          } catch (err) { reportInvokeError('fingerprint_add', err); }
-        }
-        renderAdReview(adReviewCandidates);
-        toast(t('msg.rangesAdded', { count: pending.length }));
-      });
-
-      btnReviewClearAll?.addEventListener('click', () => {
-        adReviewCandidates = [];
-        renderAdReview([]);
-        toast(t('msg.cleared'));
-      });
-
-      btnReviewSaveFingerprints?.addEventListener('click', async () => {
-        const confirmed = adReviewCandidates.filter(c => c.signals.includes('UserConfirmed'));
-        if (confirmed.length === 0) { toast(t('msg.noConfirmedAds')); return; }
-        try {
-          // Fingerprints are already saved on individual confirm; this is a bulk save placeholder
-          toast(t('msg.fingerprintsSaved', { count: confirmed.length }));
-        } catch (err) { reportInvokeError('fingerprint_save', err); }
-      });
-
-      chkShowConfirmed?.addEventListener('change', () => renderAdReview(adReviewCandidates));
-      chkShowPending?.addEventListener('change', () => renderAdReview(adReviewCandidates));
-
-      // Initial render
-      renderAdReview(adReviewCandidates);
-      }
       async function initPlayOverlay() {
       // Play overlay click
       elsPlayOverlay.addEventListener('click', async () => {
@@ -2545,162 +2234,6 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       }
-      async function initProjectPanel() {
-      // Project panel tabs
-      const panelTabs = Array.from(document.querySelectorAll('.panel-tab'));
-      panelTabs.forEach((tab, idx) => {
-        tab.addEventListener('keydown', (e) => {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-            e.preventDefault();
-            panelTabs[(idx + 1) % panelTabs.length].focus();
-            panelTabs[(idx + 1) % panelTabs.length].click();
-          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            panelTabs[(idx - 1 + panelTabs.length) % panelTabs.length].focus();
-            panelTabs[(idx - 1 + panelTabs.length) % panelTabs.length].click();
-          }
-        });
-        tab.addEventListener('click', () => {
-          const target = tab.getAttribute('data-tab');
-          document.querySelectorAll('.panel-tab').forEach(t => {
-            t.classList.toggle('active', t === tab);
-            t.setAttribute('aria-selected', String(t === tab));
-          });
-          document.querySelectorAll('.panel-section').forEach(sec => {
-            const match = sec.getAttribute('data-tab-panel') === target;
-            sec.classList.toggle('active', match);
-          });
-        });
-      });
-      // initial: ensure clips active
-      document.querySelectorAll('.panel-section').forEach(sec => {
-        sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'clips');
-      });
-      }
-
-      async function initAdEval() {
-      // Ad Evaluation tab
-      const btnLoadTruth = document.getElementById('btn-ad-eval-load-truth');
-      const btnRunEval = document.getElementById('btn-ad-eval-run');
-      const adEvalProgress = document.getElementById('ad-eval-progress');
-      const adEvalProgressBar = document.getElementById('ad-eval-progress-bar');
-      const adEvalStatus = document.getElementById('ad-eval-status');
-      const adEvalResults = document.getElementById('ad-eval-results');
-      const adEvalMetrics = document.getElementById('ad-eval-metrics');
-      const adEvalMatches = document.getElementById('ad-eval-matches');
-      const chkUseTruth = document.getElementById('ad-eval-use-truth');
-      const inputIouThreshold = document.getElementById('ad-eval-iou-threshold');
-      const inputDuration = document.getElementById('ad-eval-duration');
-
-      let loadedTruth = null;
-
-      btnLoadTruth?.addEventListener('click', async () => {
-        // In a real app this would open a file dialog. For now, prompt for path.
-        const path = prompt(t('msg.evalNoTruth') + '\nEnter ground truth file path:');
-        if (!path) return;
-        try {
-          const result = await invoke('ad_detect_load_truth', { truthPath: path });
-          loadedTruth = result.ads;
-          toast(t('msg.evalComplete') + ': ' + result.total_ads + ' ads loaded');
-        } catch (err) {
-          reportInvokeError('ad_detect_load_truth', err);
-        }
-      });
-
-      btnRunEval?.addEventListener('click', async () => {
-        if (adReviewCandidates.length === 0) {
-          toast(t('msg.evalNoTruth'));
-          return;
-        }
-        const iouThreshold = parseFloat(inputIouThreshold?.value || '0.5');
-        const durationSec = parseFloat(inputDuration?.value || '0');
-
-        adEvalProgress.style.display = 'block';
-        adEvalResults.style.display = 'none';
-        adEvalStatus.textContent = t('status.evaluating');
-        btnRunEval.disabled = true;
-
-        try {
-          const result = await invoke('ad_detect_evaluate', {
-            candidates: adReviewCandidates.map(c => ({
-              start_sec: c.start_sec,
-              end_sec: c.end_sec,
-              confidence: c.confidence,
-              signals: c.signals,
-            })),
-            truthPath: loadedTruth ? 'loaded' : '',
-            iouThreshold: iouThreshold,
-            durationSec: durationSec,
-          });
-
-          adEvalMetrics.innerHTML = `
-            <div class="eval-metric"><strong>${t('label.hits')}:</strong> ${result.hits}/${result.total_gt}</div>
-            <div class="eval-metric"><strong>${t('label.precision')}:</strong> ${(result.precision * 100).toFixed(2)}%</div>
-            <div class="eval-metric"><strong>${t('label.recall')}:</strong> ${(result.recall * 100).toFixed(2)}%</div>
-            <div class="eval-metric"><strong>F1:</strong> ${(result.f1 * 100).toFixed(2)}%</div>
-            <div class="eval-metric"><strong>False alarms:</strong> ${result.false_alarms} (${result.fa_per_hour.toFixed(1)}/hour)</div>
-            <div class="eval-metric"><strong>Mean IoU:</strong> ${result.mean_iou.toFixed(3)}</div>
-            <div class="eval-metric"><strong>Mean boundary error:</strong> ${result.mean_boundary_error_sec.toFixed(2)}s</div>
-          `;
-
-          adEvalMatches.innerHTML = '<h6>Matched Ads</h6>' + (result.matches?.map?.((m, i) => `
-            <div class="eval-match">
-              ${i + 1}: GT [${m.gt_start_sec.toFixed(1)}s - ${m.gt_end_sec.toFixed(1)}s] → Detected [${m.cand_start_sec.toFixed(1)}s - ${m.cand_end_sec.toFixed(1)}s] (IoU: ${m.iou.toFixed(2)}, boundary error: ${m.boundary_error_sec.toFixed(2)}s)
-            </div>
-          `).join('') || '<p>No matches</p>');
-
-          adEvalProgress.style.display = 'none';
-          adEvalResults.style.display = 'block';
-          toast(t('msg.evalComplete'));
-        } catch (err) {
-          reportInvokeError('ad_detect_evaluate', err);
-          adEvalProgress.style.display = 'none';
-        } finally {
-          btnRunEval.disabled = false;
-        }
-      });
-      }
-      async function initAdExport() {
-      // Ad Export tab
-      const btnExportAds = document.getElementById('btn-ad-export');
-      const adExportResults = document.getElementById('ad-export-results');
-      const adExportMessage = document.getElementById('ad-export-message');
-      const selectFormat = document.getElementById('ad-export-format');
-      const inputPath = document.getElementById('ad-export-path');
-
-      btnExportAds?.addEventListener('click', async () => {
-        if (adReviewCandidates.length === 0) {
-          toast(t('msg.evalNoTruth'));
-          return;
-        }
-        const format = selectFormat?.value || 'ranges-json';
-        const outputPath = inputPath?.value || 'ad_ranges.json';
-
-        try {
-          const result = await invoke('ad_detect_export', {
-            candidates: adReviewCandidates.map(c => ({
-              start_sec: c.start_sec,
-              end_sec: c.end_sec,
-              confidence: c.confidence,
-              signals: c.signals,
-            })),
-            format: format,
-            outputPath: outputPath,
-          });
-
-          adExportMessage.innerHTML = `
-            <div class="eval-metric"><strong>Success:</strong> ${result.success}</div>
-            <div class="eval-metric"><strong>Output:</strong> ${result.output_path}</div>
-            <div class="eval-metric"><strong>Count:</strong> ${result.count}</div>
-          `;
-          adExportResults.style.display = 'block';
-          toast(t('msg.exportComplete'));
-        } catch (err) {
-          adExportMessage.textContent = t('msg.exportFailed', { error: err });
-          adExportResults.style.display = 'block';
-        }
-      });
-      }
       async function initPollingAndVisibility() {
       // Primary live updates arrive via player://property events (mpv
       // property observation, ~10/s for time-pos); the poll below is only
@@ -2786,7 +2319,13 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initScrubNext();
       await initSpeed();
       await initVolume();
-      await initAvSyncPanel();
+      const syncCtx = {
+        t, invoke, toast, nudgeAudioDelay, addSyncRange, applyGlobal, updateAvsyncLabel,
+        renderSyncRanges, persistSync, applyEffectiveDelay, doExportWithSync,
+        resetSync: () => { audioDelaySeconds = 0; syncRanges = []; lastAppliedDelay = null; updateAvsyncLabel(); renderSyncRanges(); },
+        getCurrentFile: () => currentFile, getMpvTime: () => mpvTime,
+      };
+      initSyncPage(syncCtx);
       await initMuteToggle();
       await initTimeEdit();
       await initTimelineClick();
@@ -2796,60 +2335,64 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initExportButtons();
       await initFullscreen();
       await initDiagnosticsButton();
-      await initAdDetection();
-      await initAdReview();
-      await initAdEval();
-      await initAdExport();
       await initPlayOverlay();
       await initVideoProgressClick();
       await initKeyboardShortcuts();
-      await initProjectPanel();
+      initProjectPanelPage();
       await initPollingAndVisibility();
       await initResizeHandling();
 
       // ---- Ads page navigation: open dedicated Ads page from the project panel ----
-      const btnAdManager = document.getElementById('btn-ad-manager');
-      const btnBackAds = document.getElementById('btn-back-ads');
-      if (btnAdManager) btnAdManager.addEventListener('click', () => showAdsPage());
-      if (btnBackAds) btnBackAds.addEventListener('click', () => hideAdsPage());
-      initAdsTabs();
-    }
+      initAdsPageNavigation(scheduleSync);
 
-    // ---- Ads page navigation (dedicated section, same pattern as Merge Videos) ----
-    function showAdsPage() {
-      const app = document.getElementById('app');
-      const adsPage = document.getElementById('ads-page');
-      if (app) app.style.display = 'none';
-      if (adsPage) adsPage.style.display = 'block';
-    }
+      const adsCtx = {
+        t, invoke, toast, escHtml, reportInvokeError, resolveExportDest,
+        sanitizeSegmentName, buildEdl, setExportBusy, startExportPoll, stopExportPoll,
+        formatTime, formatDuration, listen, refreshState,
+        getDeleteRanges, renderDeleteRangesMod: renderDeleteRangesMod,
+        getCurrentFile: () => currentFile, getDuration: () => duration,
+        isExportInProgress: () => exportInProgress,
+      };
+      await initAdsPage(adsCtx);
 
-    function hideAdsPage() {
-      const app = document.getElementById('app');
-      const adsPage = document.getElementById('ads-page');
-      if (adsPage) adsPage.style.display = 'none';
-      if (app) app.style.display = '';
-      scheduleSync();
-    }
+      const mergeCtx = {
+        t, invoke, toast, escHtml, applyI18n, buildEdl,
+        setExportBusy, startExportPoll, stopExportPoll, scheduleSync,
+        resolveExportDest, formatSeconds, reportInvokeError,
+        isExportInProgress: () => exportInProgress,
+      };
+      initMergePage(mergeCtx);
 
-    // ---- Ads page tab switching ----
-    function initAdsTabs() {
-      const tabs = document.querySelectorAll('#ads-page .panel-tab');
-      tabs.forEach(tab => {
-        tab.addEventListener('click', () => {
-          const target = tab.getAttribute('data-tab');
-          tabs.forEach(t => {
-            t.classList.toggle('active', t === tab);
-            t.setAttribute('aria-selected', String(t === tab));
-          });
-          document.querySelectorAll('#ads-page .ads-tab-panel').forEach(sec => {
-            sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === target);
-          });
-        });
-      });
-      // initial: ensure detect active
-      document.querySelectorAll('#ads-page .ads-tab-panel').forEach(sec => {
-        sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'ad-detect');
-      });
+      const convertCtx = {
+        t, invoke, toast, escHtml, applyI18n, buildEdl,
+        setExportBusy, startExportPoll, stopExportPoll, scheduleSync,
+        resolveExportDest, formatSeconds, reportInvokeError,
+        sanitizeSegmentName, isExportInProgress: () => exportInProgress,
+      };
+      initConvertPage(convertCtx);
+      window.renderConvertList = renderConvertListMod;
+
+      const splitCtx = {
+        t, invoke, toast, formatSeconds, parseSeconds, sanitizeSegmentName,
+        setExportBusy, getCurrentFile: () => currentFile, getDuration: () => duration,
+        isExportInProgress: () => exportInProgress,
+      };
+      initSplitPage(splitCtx);
+      window.renderSplitList = renderSplitListMod;
+
+      const deleteRangesCtx = {
+        t, invoke, toast, listen, formatSeconds, formatDuration, parseSeconds, seekPlayer,
+        setExportBusy, startExportPoll, stopExportPoll, resolveExportDest, reportInvokeError,
+        exportEncoderLabel,
+        getCurrentFile: () => currentFile, getDuration: () => duration,
+        getIsPlaying: () => isPlaying, setIsPlaying: (v) => { isPlaying = v; },
+        getCurrentDisplayTime: () => currentDisplayTime, setCurrentDisplayTime: (v) => { currentDisplayTime = v; },
+        acquireSeekLock, refreshState,
+        isExportInProgress: () => exportInProgress,
+      };
+      initDeleteRangesPage(deleteRangesCtx);
+      window.renderDeleteRanges = renderDeleteRangesMod;
+      window.updateDurationCounter = updateDurationCounterMod;
     }
 
     // ---- Dropdown viewport boundary detection (auto flip) ----
@@ -2994,894 +2537,9 @@ const elsPlaceholder = document.getElementById('placeholder');
       }
     }
 
-function renderAdReview(candidates) {
-  const adReviewList = document.getElementById('ad-review-list');
-  const chkShowConfirmed = document.getElementById('ad-review-show-confirmed');
-  const chkShowPending = document.getElementById('ad-review-show-pending');
-  if (!adReviewList) return;
-  const showConf = chkShowConfirmed ? chkShowConfirmed.checked : true;
-  const showPend = chkShowPending ? chkShowPending.checked : true;
-
-  const pending = candidates.filter(c => !c.signals.includes('UserConfirmed'));
-  const confirmed = candidates.filter(c => c.signals.includes('UserConfirmed'));
-
-  let html = '';
-  const toShow = [];
-  if (showPend) toShow.push(...pending.map(c => ({...c, status: 'pending'})));
-  if (showConf) toShow.push(...confirmed.map(c => ({...c, status: 'confirmed'})));
-
-  if (toShow.length === 0) {
-    html = `<div class="empty-state"><p data-i18n="label.noAdsToReview">No ads to review</p></div>`;
-  } else {
-    html = toShow.map((c, idx) => {
-      const startTime = formatTime(c.start_sec);
-      const endTime = formatTime(c.end_sec);
-      const duration = formatTime(c.end_sec - c.start_sec);
-      const signals = c.signals ? c.signals.join(', ') : '';
-      const confPct = Math.round(c.confidence * 100);
-      const isConfirmed = c.status === 'confirmed';
-
-      return `
-        <div class="ad-review-item" data-index="${idx}" data-status="${c.status}">
-          <div class="ad-review-info">
-            <span class="ad-review-time">${startTime} - ${endTime} (${duration})</span>
-            <span class="ad-review-signals">${signals}</span>
-            <span class="ad-review-confidence">Confidence: ${confPct}%</span>
-            <span class="ad-review-status-badge ${isConfirmed ? 'confirmed' : 'pending'}">${isConfirmed ? 'Confirmed' : 'Pending'}</span>
-          </div>
-          <div class="ad-review-actions">
-            <button class="ad-review-preview" data-index="${idx}" data-i18n="btn.preview" title="${t('btn.preview')}">▶</button>
-            ${!isConfirmed ? `
-              <button class="ad-review-confirm" data-index="${idx}" data-i18n="btn.confirm" title="${t('btn.confirm')}">✓ Confirm</button>
-              <button class="ad-review-reject" data-index="${idx}" data-i18n="btn.reject" title="Reject">✕ Reject</button>
-            ` : `
-              <button class="ad-review-unconfirm" data-index="${idx}" data-i18n="btn.unconfirm" title="Unconfirm">↺ Unconfirm</button>
-            `}
-            <button class="ad-review-adjust" data-index="${idx}" data-i18n="btn.adjust" title="Adjust boundaries">✎ Adjust</button>
-          </div>
-        </div>
-      `;
-    }).join('');
-  }
-  adReviewList.innerHTML = html;
-
-  adReviewList.querySelectorAll('.ad-review-preview').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
-      const idx = parseInt(e.currentTarget.dataset.index);
-      const c = toShow[idx];
-      if (c) {
-        try { await invoke('player_seek', { seconds: c.start_sec }); await refreshState(); } catch (err) { reportInvokeError('player_seek', err); }
-      }
-    });
-  });
-
-  adReviewList.querySelectorAll('.ad-review-confirm').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
-      const idx = parseInt(e.currentTarget.dataset.index);
-      const c = toShow[idx];
-      if (!c) return;
-      try {
-        await invoke('project_add_delete_ranges', { input: { ranges: [[c.start_sec, c.end_sec]] } });
-        await invoke('fingerprint_add', {
-          startSec: c.start_sec,
-          endSec: c.end_sec,
-          durationSec: c.end_sec - c.start_sec,
-          sourcePath: currentFile,
-          videoHash: '0000000000000000',
-          audioHash: '0000000000000000',
-          channelId: null,
-          programId: null,
-          confidence: c.confidence,
-          dbPath: 'ad_fingerprints.db',
-        });
-        c.signals.push('UserConfirmed');
-        c.status = 'confirmed';
-        renderAdReview(adReviewCandidates);
-        toast(t('msg.rangeAdded'));
-      } catch (err) { reportInvokeError('fingerprint_add', err); }
-    });
-  });
-
-  adReviewList.querySelectorAll('.ad-review-reject').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const idx = parseInt(e.currentTarget.dataset.index);
-      adReviewCandidates = adReviewCandidates.filter((_, i) => i !== idx);
-      renderAdReview(adReviewCandidates);
-      toast(t('msg.cleared'));
-    });
-  });
-
-  adReviewList.querySelectorAll('.ad-review-unconfirm').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const idx = parseInt(e.currentTarget.dataset.index);
-      const c = adReviewCandidates[idx];
-      if (c) {
-        c.signals = c.signals.filter(s => s !== 'UserConfirmed');
-        c.status = 'pending';
-        renderAdReview(adReviewCandidates);
-      }
-    });
-  });
-
-  adReviewList.querySelectorAll('.ad-review-adjust').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const idx = parseInt(e.currentTarget.dataset.index);
-      const c = adReviewCandidates[idx];
-      if (!c) return;
-      const newStart = prompt(t('msg.adjustStart', { default: c.start_sec }), String(c.start_sec));
-      const newEnd = prompt(t('msg.adjustEnd', { default: c.end_sec }), String(c.end_sec));
-      if (newStart !== null && newEnd !== null) {
-        const ns = parseFloat(newStart);
-        const ne = parseFloat(newEnd);
-        if (!isNaN(ns) && !isNaN(ne) && ns < ne) {
-          c.start_sec = ns;
-          c.end_sec = ne;
-          renderAdReview(adReviewCandidates);
-        }
-      }
-    });
-  });
-     }
-
-     on('btn-convert-all', 'click', async () => {
-       if (exportInProgress) { toast(t('msg.export-busy')); return; }
-        if (convertClips.length === 0) { toast(t('msg.convert-empty')); return; }
-        // Collision guard: two clips must not target the same output file.
-        const seenOuts = new Set();
-        for (const c of convertClips) {
-          const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-          const baseDir = convertOutputDir || srcDir || '.';
-          const safeBase = sanitizeSegmentName(c.outputName || 'output.mp4') || 'output.mp4';
-          const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
-          const op = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
-          const key = op.toLowerCase();
-          if (seenOuts.has(key)) { toast(t('msg.convert-failed', { error: 'duplicate output path: ' + safeName })); return; }
-          seenOuts.add(key);
-        }
-        convertCancelRequested = false;
-       const allBar = document.getElementById('convert-all-progress');
-       if (allBar) { allBar.value = 0; }
-       let done = 0;
-       for (let i = 0; i < convertClips.length; i++) {
-         if (convertCancelRequested) break;
-         if (allBar) allBar.value = (i / convertClips.length) * 100;
-         await convertSingleItem(i);
-         const st = convertList?.children[i]?.querySelector('.convert-status');
-         if (st?.classList.contains('done')) done += 1;
-         if (allBar) allBar.value = ((i + 1) / convertClips.length) * 100;
-       }
-       if (!convertCancelRequested) {
-         toast(t('msg.convert-complete', { done, total: convertClips.length }));
-       } else {
-         toast(t('msg.convert-cancelled'));
-       }
-     });
-
-    /* ============================================================
-   DELETE RANGES FEATURE
-   ============================================================ */
-    let deleteRanges = []; // [{start, end}]
-    let previewEdited = false;
-    let aroundCutRunning = false;
-    let aroundCutCancel = false;
-
-    function updateDurationCounter() {
-      const el = document.getElementById('duration-counter');
-      if (!el) return;
-      // Merge overlapping ranges so the removed time is not double-counted.
-      const sorted = [...deleteRanges].sort((a, b) => (a.start || 0) - (b.start || 0));
-      let removed = 0;
-      let cur = null;
-      for (const r of sorted) {
-        const s = r.start || 0;
-        const e = r.end || 0;
-        if (!cur || s > cur.end) {
-          if (cur) removed += Math.max(0, cur.end - cur.start);
-          cur = { start: s, end: e };
-        } else {
-          cur.end = Math.max(cur.end, e);
-        }
-      }
-      if (cur) removed += Math.max(0, cur.end - cur.start);
-      const out = Math.max(0, (duration || 0) - removed);
-      el.textContent = t('label.durationCounter', { original: fmtTime(duration || 0), output: fmtTime(out) });
-    }
-
-    const delFromInput = document.getElementById('del-from');
-    const delToInput = document.getElementById('del-to');
-    const delRangesList = document.getElementById('delete-ranges-list');
-    const delExportBtn = document.getElementById('btn-export-deleted');
-
-    function formatSeconds(sec) { return formatDuration(sec, useArabicDigits); }
 
 
-    // Visualize deleted ranges on the timeline bar: hatched blocks in the
-    // overlay layer plus edge ticks in the markers layer. Positions are
-    // percentages of the *current file* duration, mirrored in RTL.
-    let deleteMarkersSignature = '';
-    function renderDeleteRangeMarkers() {
-      const overlay = document.getElementById('deleted-overlay');
-      const markers = document.getElementById('timeline-markers');
-      if (!overlay || !markers) return;
-      const sig = `${duration}|${deleteRanges.map(r => `${r.start}-${r.end}`).join(',')}|${document.documentElement.dir}`;
-      if (sig === deleteMarkersSignature) return;
-      deleteMarkersSignature = sig;
-      overlay.innerHTML = '';
-      markers.innerHTML = '';
-      if (!duration || duration <= 0 || deleteRanges.length === 0) return;
-      const rtl = document.documentElement.dir === 'rtl';
-      for (const r of deleteRanges) {
-        const s = Math.max(0, Math.min(100, (r.start / duration) * 100));
-        const e = Math.max(s, Math.min(100, (r.end / duration) * 100));
-        const w = Math.max(0, e - s);
-        const block = document.createElement('div');
-        block.style.cssText = `position:absolute;top:0;bottom:0;width:${w}%;` +
-          `background:repeating-linear-gradient(45deg, rgba(220,60,60,0.55) 0 4px, rgba(220,60,60,0.18) 4px 8px);`;
-        if (rtl) block.style.right = `${s}%`; else block.style.left = `${s}%`;
-        overlay.appendChild(block);
-        for (const pct of [s, e]) {
-          const tick = document.createElement('div');
-          tick.className = 'timeline-marker';
-          tick.style.height = '8px';
-          tick.style.width = '2px';
-          tick.style.background = 'rgba(220,60,60,0.9)';
-          tick.style.opacity = '1';
-          if (rtl) tick.style.right = `${pct}%`; else tick.style.left = `${pct}%`;
-          markers.appendChild(tick);
-        }
-      }
-    }
-
-    function renderDeleteRanges() {
-      renderDeleteRangeMarkers();
-      if (!delRangesList) return;
-      delRangesList.innerHTML = '';
-      deleteRanges.forEach((r, idx) => {
-        const li = document.createElement('li');
-        const span = document.createElement('span');
-        span.textContent = `${formatSeconds(r.start)} - ${formatSeconds(r.end)}`;
-        const btn = document.createElement('button');
-        btn.className = 'del-range-remove';
-        btn.dataset.index = String(idx);
-        btn.textContent = '\u00d7';
-        btn.setAttribute('aria-label', t('btn.remove'));
-        btn.addEventListener('click', () => {
-          deleteRanges.splice(idx, 1);
-          renderDeleteRanges();
-          toast(t('msg.delete-ranges-removed'));
-        });
-        li.appendChild(span);
-        li.appendChild(btn);
-        delRangesList.appendChild(li);
-      });
-      updateDurationCounter();
-    }
-
-    on('btn-add-delete-range', 'click', async () => {
-      if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
-      const s = parseSeconds(delFromInput.value);
-      const e = parseSeconds(delToInput.value);
-      if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
-      deleteRanges.push({ start: s, end: e });
-      deleteRanges.sort((a, b) => a.start - b.start);
-      renderDeleteRanges();
-      delFromInput.value = '';
-      delToInput.value = '';
-      toast(t('msg.delete-ranges-added'));
-    });
-
-    if (delExportBtn) {
-       delExportBtn.addEventListener('click', async () => {
-         if (exportInProgress) { toast(t('msg.export-busy')); return; }
-         console.log('[DeleteExport] currentFile=', currentFile, 'duration=', duration, 'ranges=', deleteRanges.length);
-         if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
-         if (!duration || duration <= 0) { toast(t('msg.invalid-duration')); return; }
-         if (deleteRanges.length === 0) { toast(t('msg.no-delete-ranges')); return; }
-         try {
-           const path = await resolveExportDest();
-           if (!path) return;
-       const encoderPref = document.getElementById('convert-encoder')?.value || 'copy';
-       const qualityPreset = document.getElementById('convert-preset')?.value || 'fast';
-      setExportBusy(true, 'delete-ranges');
-           startExportPoll();
-           const ranges = deleteRanges.map(r => [r.start, r.end]);
-           await invoke('project_export_delete_ranges', {
-             sourcePath: currentFile,
-             duration: duration || 0,
-             deleteRanges: ranges,
-             outputPath: path,
-             encoderPref: encoderPref,
-             qualityPreset: qualityPreset,
-           });
-           const name = path.split('/').pop() || path.split('\\').pop();
-           const encoder = await exportEncoderLabel();
-           toast(t('msg.export-complete', { name }) + (encoder ? ' \u2022 ' + encoder : ''));
-         } catch (e) {
-           stopExportPoll();
-           toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
-         } finally {
-           stopExportPoll();
-           setExportBusy(false);
-         }
-       });
-    }
-
-    // ---- Preview edit toggle (skip deleted ranges during playback) ----
-    const btnPreviewEdit = document.getElementById('btn-preview-edit');
-    if (btnPreviewEdit) {
-      btnPreviewEdit.setAttribute('aria-pressed', 'false');
-      btnPreviewEdit.addEventListener('click', () => {
-        previewEdited = !previewEdited;
-        btnPreviewEdit.classList.toggle('active', previewEdited);
-        btnPreviewEdit.setAttribute('aria-pressed', String(previewEdited));
-        toast(previewEdited ? t('msg.preview-edited') : t('msg.preview-original'));
-      });
-    }
-
-    // ---- Preview around cut: play 3s before/after each cut boundary ----
-    const btnAroundCut = document.getElementById('btn-preview-around-cut');
-    if (btnAroundCut) {
-      btnAroundCut.addEventListener('click', async () => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); return; }
-        if (!currentFile || !duration) { toast(t('msg.no-video')); return; }
-        // Merge overlapping delete ranges so preview reflects actual final cuts.
-        const sortedRanges = [...deleteRanges].sort((a, b) => (a.start || 0) - (b.start || 0));
-        const merged = [];
-        for (const r of sortedRanges) {
-          const s = r.start || 0;
-          const e = r.end || 0;
-          if (!isFinite(s) || !isFinite(e) || e <= s) continue;
-          if (merged.length && s <= merged[merged.length - 1].end) {
-            merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, e);
-          } else {
-            merged.push({ start: s, end: e });
-          }
-        }
-        if (merged.length === 0) { toast(t('msg.no-cuts')); return; }
-        // Kept intervals = complement of deleted ranges.
-        const kept = [];
-        let cursor = 0;
-        for (const r of merged) {
-          if (r.start > cursor) kept.push({ start: cursor, end: r.start });
-          cursor = Math.max(cursor, r.end);
-        }
-        if (cursor < duration) kept.push({ start: cursor, end: duration });
-        function leftKept(t) {
-          let best = null;
-          for (const k of kept) {
-            if (k.end <= t + 1e-9 && k.start < t) {
-              if (!best || k.end > best.end) best = k;
-            }
-          }
-          return best;
-        }
-        function rightKept(t) {
-          let best = null;
-          for (const k of kept) {
-            if (k.start >= t - 1e-9 && k.end > t) {
-              if (!best || k.start < best.start) best = k;
-            }
-          }
-          return best;
-        }
-        // Preview up to 3s of KEPT content on each side of a cut, never
-        // crossing into deleted material.
-        const segs = [];
-        for (const r of merged) {
-          const lk = leftKept(r.start);
-          if (lk) {
-            const s = Math.max(lk.start, r.start - 3);
-            const e = r.start;
-            if (e - s > 0.01) segs.push({ start: s, end: e });
-          }
-          const rk = rightKept(r.end);
-          if (rk) {
-            const s = r.end;
-            const e = Math.min(rk.end, r.end + 3);
-            if (e - s > 0.01) segs.push({ start: s, end: e });
-          }
-        }
-        segs.sort((a, b) => a.start - b.start);
-        const segments = [];
-        for (const sg of segs) {
-          const last = segments[segments.length - 1];
-          if (last && Math.abs(last.start - sg.start) < 1e-9 && Math.abs(last.end - sg.end) < 1e-9) continue;
-          segments.push(sg);
-        }
-        if (segments.length === 0) { toast(t('msg.no-cuts')); return; }
-        aroundCutRunning = true;
-        aroundCutCancel = false;
-        btnAroundCut.classList.add('active');
-        btnAroundCut.disabled = false;
-        toast(t('msg.previewing-cuts'));
-        try {
-          if (!isPlaying) {
-            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
-            isPlaying = true;
-          }
-          for (const seg of segments) {
-            if (aroundCutCancel) break;
-            const start = seg.start;
-            const end = seg.end;
-            acquireSeekLock(start);
-            currentDisplayTime = start;
-            try {
-              const gen = await invoke('player_play_window', { start, end });
-              await new Promise((resolve) => {
-                let finished = false;
-                const finish = () => { if (!finished) { finished = true; resolve(); } };
-                const maxMs = Math.max(1000, Math.ceil(((end - start) + 2) * 1000));
-                const to = setTimeout(finish, maxMs);
-                const cancelCheck = setInterval(() => { if (aroundCutCancel) { clearTimeout(to); finish(); } }, 100);
-                setTimeout(() => clearInterval(cancelCheck), maxMs + 50);
-                (async () => {
-                  try {
-                    const { listen } = await import('@tauri-apps/api/event');
-                    const unlisten = await listen('preview-window-ended', (e) => {
-                      const p = e && e.payload;
-                      const g = (p && typeof p === 'object') ? p.generation : p;
-                      if (g === gen) { clearTimeout(to); finish(); }
-                    });
-                    setTimeout(() => { try { unlisten(); } catch (err) {} }, maxMs + 100);
-                  } catch (err) { /* ignore */ }
-                })();
-              });
-            } catch (e) {
-              await seekPlayer(start);
-            }
-            if (aroundCutCancel) break;
-          }
-        } catch (e) {
-          toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
-        } finally {
-          if (isPlaying) {
-            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
-            isPlaying = false;
-          }
-          aroundCutRunning = false;
-          aroundCutCancel = false;
-          btnAroundCut.classList.remove('active');
-          await invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
-          await refreshState();
-        }
-      });
-    }
-
-    updateDurationCounter();
-
-/* ============================================================
-   MERGE PAGE FEATURE
-   ============================================================ */
-    let mergeClips = []; // [{path, name, duration}]
-    const mergePage = document.getElementById('merge-page');
-    const mergeList = document.getElementById('merge-list');
-    const mergeEmpty = document.getElementById('merge-empty');
-
-    function moveMergeClip(idx, direction) {
-      const target = idx + direction;
-      if (idx < 0 || idx >= mergeClips.length || target < 0 || target >= mergeClips.length) return;
-      const [moved] = mergeClips.splice(idx, 1);
-      mergeClips.splice(target, 0, moved);
-      renderMergeList();
-    }
-
-    function renderMergeList() {
-      if (!mergeList) return;
-      mergeList.innerHTML = '';
-      mergeClips.forEach((c, idx) => {
-        const div = document.createElement('div');
-        div.className = 'merge-item';
-        div.setAttribute('draggable', 'true');
-        div.dataset.mergeIndex = idx;
-        div.innerHTML = `
-          <div class="merge-index">${idx + 1}</div>
-          <div class="merge-name" title="${escHtml(c.name)}"><bdi>${escHtml(c.name)}</bdi></div>
-          <div class="merge-actions">
-            <button class="merge-btn merge-move-up" data-index="${idx}" aria-label="${t('btn.moveUp')}" ${idx === 0 ? 'disabled' : ''}>↑</button>
-            <button class="merge-btn merge-move-down" data-index="${idx}" aria-label="${t('btn.moveDown')}" ${idx === mergeClips.length - 1 ? 'disabled' : ''}>↓</button>
-            <button class="merge-btn merge-remove" data-index="${idx}">${t('btn.remove')}</button>
-          </div>
-        `;
-        applyI18n(div);
-        div.querySelector('.merge-move-up')?.addEventListener('click', () => moveMergeClip(idx, -1));
-        div.querySelector('.merge-move-down')?.addEventListener('click', () => moveMergeClip(idx, 1));
-        div.querySelector('.merge-remove')?.addEventListener('click', () => {
-          mergeClips.splice(idx, 1);
-          renderMergeList();
-        });
-        // Drag & drop reorder
-        div.addEventListener('dragstart', (e) => {
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', idx.toString());
-          div.classList.add('is-dragging');
-        });
-        div.addEventListener('dragend', () => div.classList.remove('is-dragging'));
-        div.addEventListener('dragover', (e) => { e.preventDefault(); div.classList.add('drag-over'); });
-        div.addEventListener('dragleave', () => div.classList.remove('drag-over'));
-        div.addEventListener('drop', (e) => {
-          e.preventDefault();
-          div.classList.remove('drag-over');
-          const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
-          if (isNaN(from) || from === idx) return;
-          const [moved] = mergeClips.splice(from, 1);
-          mergeClips.splice(idx, 0, moved);
-          renderMergeList();
-        });
-        mergeList.appendChild(div);
-      });
-      if (mergeEmpty) mergeEmpty.style.display = mergeClips.length === 0 ? 'block' : 'none';
-    }
-
-    on('btn-show-merge', 'click', async () => {
-      // Best-effort: leaving fullscreen must not block opening the merge
-      // page if mpv rejects the call.
-      try { await invoke('player_set_fullscreen', { fullscreen: false }); }
-      catch (err) { reportInvokeError('player_set_fullscreen', err); }
-      document.getElementById('app').style.display = 'none';
-      mergePage.style.display = 'block';
-      renderMergeList();
-    });
-
-    on('btn-back-merge', 'click', async () => {
-      mergePage.style.display = 'none';
-      const app = document.getElementById('app');
-      app.style.removeProperty('display');
-      scheduleSync();
-    });
-
-    on('btn-merge-add', 'click', async () => {
-      const paths = await invoke('open_video_files_dialog');
-      if (!paths || paths.length === 0) return;
-      for (const path of paths) {
-        const name = path.split('/').pop() || path.split('\\').pop();
-        // Try to get duration via probe command if available, fallback 0
-        let duration = 0;
-        try {
-          duration = await invoke('media_probe_duration', { path });
-        } catch (e) { /* probe not available */ }
-        if (duration > 0) {
-          mergeClips.push({ path, name, duration });
-        } else {
-          toast(t('msg.duration-failed', { name }));
-        }
-      }
-      renderMergeList();
-      toast(t('msg.merge-added'));
-    });
-
-    on('btn-merge-export', 'click', async () => {
-      if (exportInProgress) { toast(t('msg.export-busy')); return; }
-      if (mergeClips.length < 2) { toast(t('msg.merge-empty')); return; }
-      const path = await resolveExportDest();
-      if (!path) return;
-      const encoderPref = document.getElementById('export-encoder')?.value || 'x264';
-      const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
-      const clips = mergeClips.map((c, i) => ({
-        id: i + 1,
-        path: c.path,
-        segments: [{ start: 0, end: c.duration || 0 }],
-      }));
-      const edl = buildEdl({
-        clips,
-        mode: encoderPref === 'copy' ? 'stream-copy' : 'reencode',
-        preset: qualityPreset,
-        destination: path,
-      });
-      try {
-      setExportBusy(true, 'merge');
-        startExportPoll();
-        await invoke('project_export', {
-          edlJson: JSON.stringify(edl),
-          outputPath: path,
-          encoderPref: encoderPref,
-          qualityPreset: qualityPreset,
-        });
-        stopExportPoll();
-        toast(t('msg.merge-exported'));
-        mergePage.style.display = 'none';
-        const app = document.getElementById('app');
-        app.style.removeProperty('display');
-        scheduleSync();
-      } catch (e) { toast(t('msg.merge-failed', { error: e })); }
-      finally { stopExportPoll(); setExportBusy(false); }
-    });
-
-    /* ============================================================
-       CONVERT TS TO MP4 FEATURE — كل ملف TS يُصدَّر إلى MP4 مستقل باسم مخصص
-       ============================================================ */
-    let convertClips = []; // [{path, name, duration, outputName}]
-    let convertOutputDir = null;
-    const convertPage = document.getElementById('convert-page');
-    const convertList = document.getElementById('convert-list');
-    const convertEmpty = document.getElementById('convert-empty');
-     let convertingConvertIndex = null;
-     let convertCancelRequested = false;
-     let convertStartMs = 0;
-
-    function renderConvertList() {
-      if (!convertList) return;
-      convertList.innerHTML = '';
-      convertClips.forEach((c, idx) => {
-        const div = document.createElement('div');
-        div.className = 'convert-item';
-        div.dataset.convertIndex = idx;
-        const defaultOutput = (c.name || 'output').replace(/\.ts$/i, '.mp4');
-       const outputName = c.outputName || defaultOutput;
-       const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-       const baseDir = convertOutputDir || srcDir || '.';
-       const safeBase = sanitizeSegmentName(outputName) || 'output.mp4';
-       const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
-       const outPathPreview = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
-       div.innerHTML = `
-          <div class="convert-index">${idx + 1}</div>
-          <span class="convert-status pending" aria-hidden="true"></span>
-          <div class="convert-name" title="${escHtml(c.name)}"><bdi>${escHtml(c.name)}</bdi></div>
-          <div class="convert-duration" title="${c.duration ? formatSeconds(c.duration) : '—'}">${c.duration ? formatSeconds(c.duration) : '—'}</div>
-           <div class="convert-output">
-             <input type="text" value="${escHtml(outputName)}" placeholder="output.mp4" data-index="${idx}" />
-           </div>
-           <div class="convert-outpath" title="${escHtml(outPathPreview)}" style="font-size:0.75em;opacity:0.7;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(outPathPreview)}</div>
-           <div class="convert-progress-wrap" style="flex:0 0 auto;min-width:110px;display:none;">
-             <progress class="convert-item-progress" value="0" max="100" style="width:100%;height:6px;border-radius:3px;background:var(--bg);border:1px solid var(--border);"></progress>
-             <span class="convert-pct" style="font-size:0.7em;">0%</span>
-             <span class="convert-eta" style="font-size:0.7em;margin-left:6px;"></span>
-           </div>
-          <div class="convert-actions">
-            <button class="convert-btn convert-convert-item" data-index="${idx}" title="${t('msg.convertItemTitle')}">${t('btn.convertItem')}</button>
-            <button class="convert-btn convert-cancel-item" data-index="${idx}" style="display:none;" title="${t('btn.cancel')}">${t('btn.cancel')}</button>
-            <button class="convert-btn convert-remove" data-index="${idx}">${t('btn.convertRemove')}</button>
-          </div>
-        `;
-        applyI18n(div);
-         div.querySelector('.convert-output input')?.addEventListener('input', (e) => {
-           const i = parseInt(e.target.dataset.index, 10);
-           if (isNaN(i)) return;
-           const val = e.target.value.trim();
-           convertClips[i].outputName = val;
-           const c = convertClips[i];
-           const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-           const baseDir = convertOutputDir || srcDir || '.';
-           const safeBase = sanitizeSegmentName(val || 'output.mp4') || 'output.mp4';
-           const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
-           const outPath = (String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName).toLowerCase();
-           const outPathEl = div?.querySelector('.convert-outpath');
-           if (outPathEl) {
-             outPathEl.textContent = outPath;
-             outPathEl.title = outPath;
-           }
-         });
-        div.querySelector('.convert-convert-item')?.addEventListener('click', async () => {
-          const i = parseInt(div.dataset.convertIndex, 10);
-          if (isNaN(i)) return;
-          await convertSingleItem(i);
-        });
-        div.querySelector('.convert-cancel-item')?.addEventListener('click', () => {
-          const i = parseInt(div.dataset.convertIndex, 10);
-          if (isNaN(i)) return;
-          convertCancelRequested = true;
-          const btn = div.querySelector('.convert-cancel-item');
-          if (btn) { btn.disabled = true; btn.textContent = t('btn.cancel'); }
-          invoke('project_export_cancel').catch(() => {});
-        });
-         div.querySelector('.convert-remove')?.addEventListener('click', () => {
-           if (exportInProgress) { toast(t('msg.export-busy')); return; }
-           convertClips.splice(idx, 1);
-          renderConvertList();
-        });
-        convertList.appendChild(div);
-      });
-      if (convertEmpty) convertEmpty.style.display = convertClips.length === 0 ? 'block' : 'none';
-    }
-    window.renderConvertList = renderConvertList;
-
-    on('btn-convert-folder', 'click', async () => {
-      try {
-        const dir = await invoke('open_folder_dialog');
-        if (dir) {
-          convertOutputDir = dir;
-          const el = document.getElementById('convert-output-dir');
-          if (el) el.textContent = dir;
-          toast(t('msg.convert-choose-folder') + ': ' + dir);
-        }
-      } catch (e) { reportInvokeError('open_folder_dialog', e); }
-    });
-
-    function updateConvertItemStatus(index, status) {
-      const item = convertList?.children[index];
-      if (!item) return;
-      const badge = item.querySelector('.convert-status');
-      if (!badge) return;
-      badge.className = 'convert-status';
-      badge.classList.add(status);
-      badge.setAttribute('aria-label', t('status.convert-' + status));
-    }
-
-    on('btn-show-convert', 'click', async () => {
-      try { await invoke('player_set_fullscreen', { fullscreen: false }); }
-      catch (err) { reportInvokeError('player_set_fullscreen', err); }
-      document.getElementById('app').style.display = 'none';
-      convertPage.style.display = 'block';
-      renderConvertList();
-    });
-
-    on('btn-back-convert', 'click', async () => {
-      if (!exportInProgress) {
-        // Drop any stale per-item progress state so the next visit starts
-        // clean instead of showing a half-filled bar from a previous run.
-        convertingConvertIndex = null;
-        document.querySelectorAll('.convert-progress-wrap').forEach((el) => { el.style.display = 'none'; });
-        document.querySelectorAll('.convert-item-progress').forEach((el) => { el.value = 0; });
-        document.querySelectorAll('.convert-pct').forEach((el) => { el.textContent = '0%'; });
-      }
-      convertPage.style.display = 'none';
-      const app = document.getElementById('app');
-      app.style.removeProperty('display');
-      scheduleSync();
-    });
-
-    on('btn-convert-add', 'click', async () => {
-      const paths = await invoke('open_video_files_dialog');
-      if (!paths || paths.length === 0) return;
-      for (const path of paths) {
-        const name = path.split('/').pop() || path.split('\\').pop();
-        let duration = 0;
-        try {
-          duration = await invoke('media_probe_duration', { path });
-        } catch (e) { /* probe not available */ }
-        if (duration > 0) {
-          const stem = name.replace(/\.[^.]*$/, '');
-          const defaultOutput = stem + '.mp4';
-          convertClips.push({ path, name, duration, outputName: defaultOutput });
-        } else {
-          toast(t('msg.duration-failed', { name }));
-        }
-      }
-      renderConvertList();
-      toast(t('msg.convert-added'));
-    });
-    async function convertSingleItem(idx) {
-      if (exportInProgress) { toast(t('msg.export-busy')); return; }
-      const c = convertClips[idx];
-      if (!c) return;
-      if (!c.outputName || !c.outputName.trim()) {
-        toast(t('msg.convert-output-required', { name: c.name }));
-        return;
-      }
-
-      // Output folder: user-selected folder if provided, else source file folder
-      const srcDir = String(c.path).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-      const baseDir = convertOutputDir || srcDir || '.';
-      const safeBase = sanitizeSegmentName(c.outputName) || 'output.mp4';
-      const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
-      const outPath = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
-       const srcNorm = String(c.path).replace(/\\/g, '/').toLowerCase();
-       const outNorm = String(outPath).replace(/\\/g, '/').toLowerCase();
-       if (outNorm === srcNorm) {
-         toast(t('msg.convert-failed', { error: 'output path must differ from source' }));
-         return;
-       }
-
-      const encoderPref = document.getElementById('convert-encoder')?.value || 'copy';
-      const qualityPreset = document.getElementById('convert-preset')?.value || 'fast';
-      const clips = [{
-        id: 1,
-        path: c.path,
-        segments: [{ start: 0, end: c.duration || 0 }],
-      }];
-      const edl = buildEdl({
-        clips,
-        mode: encoderPref === 'copy' ? 'stream-copy' : 'reencode',
-        preset: qualityPreset,
-        container: 'mp4',
-        destination: outPath,
-      });
-
-       convertingConvertIndex = idx;
-       convertCancelRequested = false;
-       convertStartMs = Date.now();
-      const item = convertList?.children[idx];
-      // Disable every per-item convert button while an export is in flight so
-      // a second click cannot start a concurrent export (which the backend
-      // guard would reject silently from the user's point of view).
-      document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = true; });
-      if (item) {
-        const progWrap = item.querySelector('.convert-progress-wrap');
-        const cancelBtn = item.querySelector('.convert-cancel-item');
-        const convertBtn = item.querySelector('.convert-convert-item');
-        if (progWrap) progWrap.style.display = 'block';
-        if (cancelBtn) { cancelBtn.style.display = 'inline-block'; cancelBtn.disabled = false; cancelBtn.textContent = t('btn.cancel'); }
-        if (convertBtn) convertBtn.disabled = true;
-      }
-      updateConvertItemStatus(idx, 'converting');
-      setExportBusy(true, 'convert');
-      startExportPoll();
-
-      try {
-        await invoke('project_export', {
-          edlJson: JSON.stringify(edl),
-          outputPath: outPath,
-          encoderPref: encoderPref,
-          qualityPreset: qualityPreset,
-        });
-         if (!convertCancelRequested) {
-           try { await invoke('media_probe_duration', { path: outPath }); } catch (e) { console.warn('post-export probe failed (non-fatal):', e); }
-           updateConvertItemStatus(idx, 'done');
-           const bar = item?.querySelector('.convert-item-progress');
-           if (bar) bar.value = 100;
-           toast(t('msg.convert-complete', { done: 1, total: 1 }));
-        } else {
-          updateConvertItemStatus(idx, 'cancelled');
-          toast(t('msg.convert-cancelled'));
-        }
-      } catch (e) {
-        if (convertCancelRequested) {
-          updateConvertItemStatus(idx, 'cancelled');
-          toast(t('msg.convert-cancelled'));
-        } else {
-          updateConvertItemStatus(idx, 'failed');
-          toast(t('msg.convert-failed', { error: e }));
-        }
-      } finally {
-        stopExportPoll();
-        setExportBusy(false);
-        if (item) {
-          const progWrap = item.querySelector('.convert-progress-wrap');
-          const cancelBtn = item.querySelector('.convert-cancel-item');
-          const convertBtn = item.querySelector('.convert-convert-item');
-          if (progWrap) progWrap.style.display = 'none';
-          if (cancelBtn) cancelBtn.style.display = 'none';
-          if (convertBtn) convertBtn.disabled = false;
-        }
-        // Re-enable per-item convert buttons now that the export finished.
-        document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = false; });
-        convertingConvertIndex = null;
-        convertCancelRequested = false;
-      }
-    }
-
-    /* ============================================================
-       SPLIT VIDEO FEATURE
-       ============================================================ */
-    let splitSegments = [];
-    function renderSplitList() {
-      const list = document.getElementById('split-list');
-      if (!list) return;
-      list.innerHTML = '';
-      splitSegments.forEach((sp, idx) => {
-        const li = document.createElement('li');
-        li.textContent = `${formatSeconds(sp.start)} - ${formatSeconds(sp.end)} -> ${sp.name}`;
-        const btn = document.createElement('button');
-        btn.textContent = '\u00d7';
-        btn.addEventListener('click', () => { splitSegments.splice(idx, 1); renderSplitList(); });
-        li.appendChild(btn);
-        list.appendChild(li);
-      });
-    }
-    document.getElementById('btn-add-split')?.addEventListener('click', () => {
-      if (!currentFile) { toast(t('msg.no-video')); return; }
-      const s = parseSeconds(document.getElementById('split-from').value);
-      const e = parseSeconds(document.getElementById('split-to').value);
-      const name = document.getElementById('split-name').value.trim();
-      if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
-      if (!name) { toast(t('msg.enterOutputName')); return; }
-      splitSegments.push({ start: s, end: e, name });
-      renderSplitList();
-    });
-    document.getElementById('btn-split-export')?.addEventListener('click', async () => {
-      if (exportInProgress) { toast(t('msg.export-busy')); return; }
-      if (!currentFile || splitSegments.length === 0) { toast(t('msg.no-delete-ranges')); return; }
-      const dir = String(currentFile).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-      const segs = splitSegments.map(sp => ({ start: sp.start, end: sp.end, output_path: dir + sanitizeSegmentName(sp.name) }));
-      setExportBusy(true, 'split');
-      try {
-        await invoke('split_video', { sourcePath: currentFile, segments: segs });
-        toast(t('msg.splitExportComplete'));
-      } catch (err) {
-        toast(t('msg.export-failed', { error: err }) + ' — ' + t('msg.export-retry'));
-      } finally {
-        setExportBusy(false);
-      }
-    });
+        updateDurationCounterMod();
 
     init().catch((e) => { console.error('init failed', e); reportInvokeError('init', e); });
     
