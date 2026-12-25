@@ -1,4 +1,4 @@
-use crate::state::{CompatibilityInfo, ExportState};
+use crate::state::{CompatibilityInfo, ExportState, ProjectState};
 use frameforge_core_types::{
     Clip, Container, Edl, ExportMode, ExportSettings, ItemId, Segment, SourceId, TimeRange,
     Timebase, TimelineItem, Timestamp, Track, TrackKind,
@@ -6,11 +6,13 @@ use frameforge_core_types::{
 use frameforge_edit_engine::{plan_export, validate_edl};
 use frameforge_export_engine::{
     clear_last_encoder_report, disk_space_free, last_encoder_report, output_format_from_extension,
-    ExportExecutor, ReencodeExecutor, SmartRenderExecutor, StreamCopyExecutor,
+    split_segment_internal, ExportExecutor, ReencodeExecutor, SmartRenderExecutor,
+    StreamCopyExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{command, State};
 
@@ -23,6 +25,36 @@ const IMPORT_TIMEBASE: Timebase = Timebase::new(1, 1_000_000);
 
 /// Minimum free disk space required before starting an export (10 MiB).
 const MIN_FREE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Estimate the output size of an export from probe metadata instead of the
+/// (much larger) source file size, so the disk-space precheck does not reject
+/// exports that would comfortably fit.
+fn estimate_export_bytes(edl: &Edl) -> u64 {
+    let mut total = 0u64;
+    for c in &edl.clips {
+        let duration: f64 = c
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        let (br, src_size) = frameforge_media_probe::probe(&c.path)
+            .map(|p| {
+                (
+                    p.format.bit_rate.unwrap_or(0) as f64,
+                    std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0.0, std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(0)));
+        let est = if br > 0.0 && duration > 0.0 {
+            (br / 8.0 * duration * 1.1) as u64
+        } else {
+            // Fall back to the source size when no bitrate is available.
+            src_size
+        };
+        total += est.max(MIN_FREE_BYTES);
+    }
+    total.max(MIN_FREE_BYTES)
+}
 
 // ---------------------------------------------------------------------------
 // Import DTOs
@@ -216,6 +248,25 @@ fn seconds_to_timestamp(seconds: f64) -> Timestamp {
     Timestamp::from_seconds(seconds, IMPORT_TIMEBASE)
 }
 
+/// True when the UI encoder preference asks for a pure stream copy.
+fn is_copy_pref(pref: &str) -> bool {
+    pref.trim().eq_ignore_ascii_case("copy")
+}
+
+/// True when the encoder preference can drive smart rendering (copying
+/// H.264 GOPs, re-encoding only boundaries). Any H.264 encoder qualifies
+/// — the boundary encoder resolves and, when its parameter sets cannot
+/// match the source, the engine itself falls back to a full re-encode.
+/// Only non-H.264 codecs (HEVC/AV1) are excluded, since copied H.264
+/// GOPs cannot share a stream with them. Unknown preferences resolve to
+/// software H.264 in the engine, so they qualify as well.
+fn is_h264_smart_pref(pref: &str) -> bool {
+    !matches!(
+        pref.trim().to_lowercase().as_str(),
+        "x265" | "h265" | "hevc" | "libx265" | "svtav1" | "av1" | "libsvtav1"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -255,6 +306,37 @@ pub async fn project_load(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| e.to_string())
 }
 
+/// Robust "same file" check used to prevent an export from overwriting one of
+/// its own inputs. Combines canonicalization, normalized (case-insensitive,
+/// separator-insensitive) string comparison and, when both paths exist, an
+/// inode/device comparison so that hardlinks/aliases are also caught.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+    if norm(a) == norm(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Run an export with progress reporting, cancellation support and a
 /// disk-space precheck.
 ///
@@ -291,22 +373,28 @@ pub async fn project_export(
     // 2. Validate the EDL (non-overlapping segments, monotonic times).
     validate_edl(&edl).map_err(|e| e.to_string())?;
 
+    eprintln!(
+        "[export] start output={} clips={} encoder={}",
+        output_path,
+        edl.clips.len(),
+        encoder_pref
+    );
+
     let mut dest = PathBuf::from(&output_path);
-    // Ensure the destination has a recognized video extension so ffmpeg can
-    // select a muxer; fall back to mp4 when the user typed an unknown/missing
-    // extension instead of failing mid-export (which leaves a stray temp file).
     if output_format_from_extension(&dest).is_none() {
         dest = dest.with_extension("mp4");
     }
 
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
+    }
+
     // 3. Disk-space precheck: estimate required free space from the input/output
     // size (sum of source clip sizes) instead of a fixed 10 MiB threshold.
-    let estimated_bytes: u64 = edl
-        .clips
-        .iter()
-        .filter_map(|c| std::fs::metadata(&c.path).ok())
-        .map(|m| m.len())
-        .sum();
+    let estimated_bytes = estimate_export_bytes(&edl);
     let required_bytes = estimated_bytes.max(MIN_FREE_BYTES);
     let free_bytes = disk_space_free(&dest).map_err(|e| format!("disk space check failed: {e}"))?;
     if free_bytes < required_bytes {
@@ -327,6 +415,8 @@ pub async fn project_export(
         s.cancel.clone()
     };
 
+    eprintln!("[export-delete-ranges] start output={} encoder={}", output_path, encoder_pref);
+
     let encoder_label = tokio::task::spawn_blocking(move || -> Result<String, String> {
         // 4. Plan the export (keyframe snapping + compatibility analysis).
         let plan = plan_export(&edl).map_err(|e| e.to_string())?;
@@ -344,7 +434,36 @@ pub async fn project_export(
             Some("mp4") | Some("mov")
         );
         let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
-        let use_smart = plan.merge_plan.copy_compatible;
+        let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
+        // TS sources carry ADTS audio that cannot be stream-copied into MP4/MOV
+        // without a bitstream filter; force the smart path (video copy + audio
+        // transcode) so audio survives conversion to MP4.
+        let source_is_ts = edl.clips.iter().any(|c| {
+            c.path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+                .unwrap_or(false)
+        });
+        let use_smart = plan.merge_plan.copy_compatible && is_h264_smart_pref(&encoder_pref);
+        let smart_container = is_mp4 || is_mkv || is_ts;
+        // Stream-copying non-AAC audio (MP2/AC3/...) into MP4/MOV produces
+        // files many players cannot decode; force a transcode in that case.
+        let audio_copy_safe = if is_mp4 || is_mkv {
+            edl.clips.iter().all(|c| {
+                match frameforge_media_probe::probe(&c.path) {
+                    Ok(p) => p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| {
+                        s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")
+                    }),
+                    Err(e) => {
+                        eprintln!("audio probe failed for {}: {e}; forcing transcode", c.path.display());
+                        false
+                    }
+                }
+            })
+        } else {
+            true
+        };
 
         // 6. Run the blocking ffmpeg pipeline.
         let (
@@ -368,17 +487,17 @@ pub async fn project_export(
         let quality_preset = quality_preset.clone();
 
         let progress = move |p: f32| {
-            if let Ok(mut s) = state_arc.lock() {
-                s.progress = p;
+            if let Ok(s) = state_arc.lock() {
+                s.progress.store(p.to_bits(), Ordering::Relaxed);
             }
         };
 
-        let result = if plan.merge_plan.lossless {
+        let result = if plan.merge_plan.lossless && is_copy_pref(&encoder_pref) && edl.clips.len() == 1 && !(source_is_ts && (is_mp4 || is_mkv)) && audio_copy_safe {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
-        } else if is_mp4 && use_smart {
+        } else if smart_container && use_smart {
             frameforge_export_engine::set_last_encoder_report(
                 frameforge_export_engine::EncoderReport {
                     requested: encoder_pref.clone(),
@@ -393,6 +512,7 @@ pub async fn project_export(
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
+            .with_avc3(true)
             .with_normalization(
                 target_width,
                 target_height,
@@ -404,13 +524,19 @@ pub async fn project_export(
             );
             match executor.run(&plan, &progress, &cancel_token) {
                 Ok(()) => Ok(()),
-                Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason)) => {
-                    eprintln!(
-                        "smart render unsupported ({reason}); falling back to full re-encode"
-                    );
+                Err(e) => {
+                    // Do not attempt a (doomed) full re-encode when the failure
+                    // is a non-recoverable disk-space shortage.
+                    if e.to_string().contains("insufficient disk space")
+                        || e.to_string().contains("export cancelled")
+                    {
+                        return Err(e.to_string());
+                    }
+                    eprintln!("smart render failed ({e}); falling back to full re-encode");
                     clear_last_encoder_report();
                     let mut fallback =
                         SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                            .with_avc3(true)
                             .with_normalization(
                                 target_width,
                                 target_height,
@@ -423,13 +549,13 @@ pub async fn project_export(
                             .with_force_reencode(true);
                     fallback
                         .run(&plan, &progress, &cancel_token)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e2| e2.to_string())
                 }
-                Err(e) => Err(e.to_string()),
             }
-        } else if is_mp4 || is_mkv {
+        } else if smart_container {
             let mut executor =
                 SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                    .with_avc3(true)
                     .with_normalization(
                         target_width,
                         target_height,
@@ -462,6 +588,24 @@ pub async fn project_export(
 
         result?;
 
+        // Post-write integrity gate: never report success for a corrupt/partial file.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
+            // Keep the output file for inspection instead of silently deleting it;
+            // report the validation failure to the caller so the UI can show it.
+            eprintln!("[export] validation failed (file kept): {e}");
+            return Err(e.to_string());
+        }
+
         // 7. Record which encoder actually ran so the UI can show it.
         match last_encoder_report() {
             Some(report) => match report.fallback_reason {
@@ -474,6 +618,7 @@ pub async fn project_export(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -491,8 +636,10 @@ pub struct SyncRangeDto {
 }
 
 /// Export with the audio-sync plan baked into the output file (global + per-range
-/// offsets). Forces a full re-encode (audio must be re-encoded to apply the
-/// delay) via the smart renderer. Playback is unaffected; only the file changes.
+/// offsets) via the smart renderer: video GOPs are stream-copied/remuxed
+/// and only the audio is re-encoded/shifted to apply the delays (boundary
+/// GOPs re-encoded as needed by smart render). Playback is unaffected;
+/// only the exported file changes.
 #[command]
 #[allow(clippy::too_many_arguments)]
 pub async fn project_export_with_sync(
@@ -523,17 +670,31 @@ pub async fn project_export_with_sync(
     }
     validate_edl(&edl).map_err(|e| e.to_string())?;
 
+    eprintln!(
+        "[export-sync] start output={} clips={} encoder={}",
+        output_path,
+        edl.clips.len(),
+        encoder_pref
+    );
+
+    // Validate sync_global is finite.
+    if !sync_global.is_finite() {
+        return Err(format!("sync_global must be finite, got {sync_global}"));
+    }
+
     let mut dest = PathBuf::from(&output_path);
     if output_format_from_extension(&dest).is_none() {
         dest = dest.with_extension("mp4");
     }
 
-    let estimated_bytes: u64 = edl
-        .clips
-        .iter()
-        .filter_map(|c| std::fs::metadata(&c.path).ok())
-        .map(|m| m.len())
-        .sum();
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
+    }
+
+    let estimated_bytes = estimate_export_bytes(&edl);
     let required_bytes = estimated_bytes.max(MIN_FREE_BYTES);
     let free_bytes = disk_space_free(&dest).map_err(|e| format!("disk space check failed: {e}"))?;
     if free_bytes < required_bytes {
@@ -663,26 +824,77 @@ pub async fn project_export_with_sync(
         );
         let clips = edl.clips.clone();
         let progress = move |p: f32| {
-            if let Ok(mut s) = state_arc.lock() {
-                s.progress = p;
+            if let Ok(s) = state_arc.lock() {
+                s.progress.store(p.to_bits(), Ordering::Relaxed);
             }
         };
-        let mut executor =
-            SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
-                .with_normalization(
-                    target_width,
-                    target_height,
-                    target_fps_num,
-                    target_fps_den,
-                    None,
-                    target_audio_rate,
-                    target_audio_channels,
-                )
-                .with_force_reencode(false)
-                .with_audio_sync(Some(sync_plan));
-        executor
-            .run(&plan, &progress, &cancel_token)
-            .map_err(|e| e.to_string())?;
+        // Non-H.264 preferences cannot smart-copy H.264 GOPs: go straight
+        // to a full re-encode (still with the sync plan applied to the
+        // re-encoded audio). H.264 preferences try smart copy first and
+        // fall back to full re-encode when the source is unsupported,
+        // mirroring `project_export`.
+        let force = !is_h264_smart_pref(&encoder_pref);
+        let mut executor = SmartRenderExecutor::new(
+            clips.clone(),
+            dest.clone(),
+            encoder_pref.clone(),
+            quality_preset.clone(),
+        )
+        .with_normalization(
+            target_width,
+            target_height,
+            target_fps_num,
+            target_fps_den,
+            None,
+            target_audio_rate,
+            target_audio_channels,
+        )
+        .with_force_reencode(force)
+        .with_audio_sync(Some(sync_plan.clone()));
+        match executor.run(&plan, &progress, &cancel_token) {
+            Ok(()) => {}
+            Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason))
+                if !force =>
+            {
+                eprintln!(
+                    "smart render unsupported ({reason}); falling back to full re-encode with sync"
+                );
+                clear_last_encoder_report();
+                let mut fallback =
+                    SmartRenderExecutor::new(clips, dest.clone(), encoder_pref, quality_preset)
+                        .with_normalization(
+                            target_width,
+                            target_height,
+                            target_fps_num,
+                            target_fps_den,
+                            None,
+                            target_audio_rate,
+                            target_audio_channels,
+                        )
+                        .with_force_reencode(true)
+                        .with_audio_sync(Some(sync_plan));
+                fallback
+                    .run(&plan, &progress, &cancel_token)
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+
+        // Post-write integrity gate.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
 
         // Record which encoder actually ran.
         match last_encoder_report() {
@@ -696,6 +908,7 @@ pub async fn project_export_with_sync(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -718,7 +931,7 @@ pub async fn project_export_progress(
     export_state: State<'_, Arc<Mutex<ExportState>>>,
 ) -> Result<f32, String> {
     let s = export_state.lock().map_err(|e| e.to_string())?;
-    Ok(s.progress)
+    Ok(f32::from_bits(s.progress.load(Ordering::Relaxed)))
 }
 
 /// Describe the encoder used by the most recent export, if any.
@@ -803,6 +1016,13 @@ pub async fn open_video_files_dialog() -> Result<Option<Vec<String>>, String> {
     }))
 }
 
+/// Open a folder dialog for choosing an output directory (convert workflow).
+#[command]
+pub async fn open_folder_dialog() -> Result<Option<String>, String> {
+    let folder = rfd::AsyncFileDialog::new().pick_folder().await;
+    Ok(folder.map(|f| f.path().to_string_lossy().to_string()))
+}
+
 /// Probe a media file and return its duration in seconds.
 #[command]
 pub async fn media_probe_duration(path: String) -> Result<Option<f64>, String> {
@@ -811,6 +1031,50 @@ pub async fn media_probe_duration(path: String) -> Result<Option<f64>, String> {
         frameforge_media_probe::probe(&path)
             .map(|r| r.format.duration_sec)
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("probe task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn convert_last_report() -> Result<String, String> {
+    if let Some(r) = frameforge_export_engine::last_ts_to_mp4_report() {
+        let reason = r.fallback_reason.clone().unwrap_or_else(|| "none".into());
+        let warn = r.container_warning.clone().unwrap_or_else(|| "none".into());
+        Ok(format!("mode: {}; encoder: {}; duration: {:.2}s; speed: {:.2}x; reason: {}; warning: {}", r.mode, r.encoder, r.duration_sec, r.speed_x, reason, warn))
+    } else {
+        Ok("no report".into())
+    }
+}
+
+#[tauri::command]
+pub async fn convert_probe_plan(path: String) -> Result<String, String> {
+    let path = PathBuf::from(&path);
+    tokio::task::spawn_blocking(move || {
+        let probed = frameforge_media_probe::probe(&path).map_err(|e| e.to_string())?;
+        let mut video = "none".to_string();
+        let mut audio = "none".to_string();
+        let mut dropped = 0usize;
+        for st in &probed.streams {
+            match st.kind {
+                frameforge_media_probe::StreamKind::Video => {
+                    let codec = st.codec.to_lowercase();
+                    let plan = if codec.contains("h264") || codec.contains("hevc") {
+                        "copy"
+                    } else {
+                        "re-encode to H.264"
+                    };
+                    video = format!("{} -> {}", st.codec, plan);
+                }
+                frameforge_media_probe::StreamKind::Audio => {
+                    let codec = st.codec.to_lowercase();
+                    let plan = if codec.contains("aac") { "copy" } else { "re-encode to AAC" };
+                    audio = format!("{} -> {}", st.codec, plan);
+                }
+                _ => dropped += 1,
+            }
+        }
+        Ok(format!("video: {}; audio: {}; dropped streams: {}", video, audio, dropped))
     })
     .await
     .map_err(|e| format!("probe task failed: {e}"))?
@@ -937,6 +1201,13 @@ pub async fn project_export_delete_ranges(
         dest = dest.with_extension("mp4");
     }
 
+    // Guard: never overwrite an input source file with its own output.
+    for c in &edl.clips {
+        if same_path(&dest, &c.path) {
+            return Err("output path must not overwrite an input source file".into());
+        }
+    }
+
     let estimated_bytes = std::fs::metadata(&source_path)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -968,29 +1239,70 @@ pub async fn project_export_delete_ranges(
             Some("mp4") | Some("mov")
         );
         let is_mkv = matches!(output_format_from_extension(&dest), Some("matroska"));
+        let is_ts = matches!(output_format_from_extension(&dest), Some("mpegts"));
 
         let clips = edl.clips.clone();
         let progress = move |p: f32| {
-            if let Ok(mut s) = state_arc.lock() {
-                s.progress = p;
+            if let Ok(s) = state_arc.lock() {
+                s.progress.store(p.to_bits(), Ordering::Relaxed);
             }
         };
-        let result = if encoder_pref == "copy" && plan.merge_plan.lossless {
+         let source_audio_safe = frameforge_media_probe::probe(std::path::Path::new(&source_path))
+            .map(|p| p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).all(|s| s.codec.eq_ignore_ascii_case("aac") || s.codec.eq_ignore_ascii_case("mp3")))
+            .unwrap_or(false);
+         let result = if encoder_pref == "copy" && plan.merge_plan.lossless
+            && !(std::path::Path::new(&source_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+                .unwrap_or(false)
+                && (is_mp4_or_mov))
+            && source_audio_safe
+        {
             let mut executor = StreamCopyExecutor::new(clips, dest.clone());
             executor
                 .run(&plan, &progress, &cancel_token)
                 .map_err(|e| e.to_string())
-        } else if is_mp4_or_mov || is_mkv {
+        } else if is_mp4_or_mov || is_mkv || is_ts {
+            // Allow smart-copy + fallback for TS sources instead of forcing
+            // a full re-encode with no recovery path.
+            let force = !is_copy_pref(&encoder_pref);
             let mut executor = SmartRenderExecutor::new(
-                clips,
+                clips.clone(),
                 dest.clone(),
                 encoder_pref.clone(),
                 quality_preset.clone(),
             )
-            .with_force_reencode(encoder_pref != "copy");
-            executor
-                .run(&plan, &progress, &cancel_token)
-                .map_err(|e| e.to_string())
+            .with_avc3(true)
+            .with_force_reencode(force);
+            match executor.run(&plan, &progress, &cancel_token) {
+                Ok(()) => Ok(()),
+                Err(frameforge_core_types::FrameForgeError::SmartRenderUnsupported(reason)) => {
+                    eprintln!(
+                        "smart render unsupported ({reason}); falling back to full re-encode"
+                    );
+                    clear_last_encoder_report();
+                    let mut fallback =
+                        SmartRenderExecutor::new(clips.clone(), dest.clone(), encoder_pref.clone(), quality_preset.clone())
+                            .with_avc3(true)
+                            .with_force_reencode(true);
+                    match fallback.run(&plan, &progress, &cancel_token) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            eprintln!("full re-encode fallback failed ({e}); trying plain re-encode");
+                            clear_last_encoder_report();
+                            let mut plain = frameforge_export_engine::ReencodeExecutor::new(
+                                clips,
+                                dest.clone(),
+                                encoder_pref,
+                                quality_preset,
+                            );
+                            plain.run(&plan, &progress, &cancel_token).map_err(|e2| e2.to_string())
+                        }
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
         } else {
             let mut executor = ReencodeExecutor::new(
                 clips,
@@ -1004,6 +1316,22 @@ pub async fn project_export_delete_ranges(
         };
         result?;
 
+        // Post-write integrity gate.
+        let expected_duration: f64 = plan
+            .segments
+            .iter()
+            .map(|s| (s.range.end.to_seconds() - s.range.start.to_seconds()).max(0.0))
+            .sum();
+        let require_audio = edl.clips.iter().any(|c| {
+            frameforge_media_probe::probe(&c.path)
+                .map(|p| p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)))
+                .unwrap_or(false)
+        });
+        if let Err(e) = frameforge_media_probe::validate_output_with_audio(&dest, Some(expected_duration), require_audio) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
+
         match last_encoder_report() {
             Some(report) => match report.fallback_reason {
                 Some(reason) => Ok(format!("{} ({reason})", report.encoder)),
@@ -1015,6 +1343,7 @@ pub async fn project_export_delete_ranges(
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
 
+    eprintln!("[export] done output={} encoder={}", output_path, encoder_label);
     {
         let mut s = export_state.lock().map_err(|e| e.to_string())?;
         s.last_encoder = Some(encoder_label);
@@ -1030,67 +1359,136 @@ pub struct SplitSegment {
     pub output_path: String,
 }
 
+/// Monotonic batch id making split temp files unique across segments,
+/// concurrent `split_video` calls in this process, and process restarts
+/// (combined with the pid). Every segment writes its own temp file:
+/// sharing one name per directory made later segments overwrite earlier
+/// ones before the rename stage.
+static SPLIT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Temp path for one split segment: hidden file in the segment's own
+/// directory (same filesystem, so the final rename is atomic), unique per
+/// (pid, batch, segment index), and carrying the *final* container
+/// extension so ffmpeg encodes the container the user asked for instead of
+/// always MP4 bytes later renamed to `.mkv`/`.webm`.
+fn split_tmp_path(parent: &Path, batch: u64, index: usize, extension: &str) -> PathBuf {
+    parent.join(format!(
+        ".tmp.{}.{}.{}.{}",
+        std::process::id(),
+        batch,
+        index,
+        extension
+    ))
+}
+
 /// Split a source video into multiple output files by time ranges.
 #[command]
 pub async fn split_video(source_path: String, segments: Vec<SplitSegment>) -> Result<(), String> {
     if source_path.is_empty() {
         return Err("source_path is empty".into());
     }
+    if source_path.starts_with('-') {
+        return Err("source_path cannot start with '-'".into());
+    }
     if segments.is_empty() {
         return Err("no split segments provided".into());
     }
     let src = source_path.clone();
+
+    // Validate all segments first (fail fast before any I/O).
+    let mut seen_outputs = std::collections::HashSet::new();
+    for (i, seg) in segments.iter().enumerate() {
+        if !seg.start.is_finite() || !seg.end.is_finite() {
+            return Err(format!("segment {}: start/end must be finite numbers", i));
+        }
+        if seg.start < 0.0 {
+            return Err(format!("segment {}: start must be >= 0", i));
+        }
+        if seg.end <= seg.start {
+            return Err(format!("segment {}: end must be > start", i));
+        }
+        if seg.output_path.is_empty() {
+            return Err(format!("segment {}: output_path empty", i));
+        }
+        // Dash-leading guard: prevent output paths starting with '-' which
+        // ffmpeg would interpret as an option (e.g. "-i" -> "-input").
+        if seg.output_path.starts_with('-') {
+            return Err(format!("segment {}: output_path cannot start with '-'", i));
+        }
+        // Two segments targeting the same file would silently overwrite
+        // each other in the rename stage; reject instead.
+        if !seen_outputs.insert(seg.output_path.as_str()) {
+            return Err(format!(
+                "segment {}: duplicate output_path '{}'",
+                i, seg.output_path
+            ));
+        }
+    }
+
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // Stage 1: write all segments to temp files.
+        let batch = SPLIT_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(segments.len());
+        // Best-effort removal of every temp file created so far (including
+        // the in-flight segment's), used on every stage-1 failure path so a
+        // failed split leaves neither finals nor `.tmp.*` litter behind.
+        let cleanup_temps = |temps: &[(PathBuf, PathBuf)], current: Option<&Path>| {
+            for (tp, _) in temps {
+                let _ = std::fs::remove_file(tp);
+            }
+            if let Some(cur) = current {
+                let _ = std::fs::remove_file(cur);
+            }
+        };
         for (i, seg) in segments.iter().enumerate() {
-            if seg.start < 0.0 {
-                return Err(format!("segment {}: start must be >= 0", i));
-            }
-            if seg.end <= seg.start {
-                return Err(format!("segment {}: end must be > start", i));
-            }
-            if seg.output_path.is_empty() {
-                return Err(format!("segment {}: output_path empty", i));
-            }
             // Ensure output has a container extension (ffmpeg needs it).
-            let mut out_path = seg.output_path.clone();
-            if std::path::Path::new(&out_path).extension().is_none() {
-                out_path.push_str(".mp4");
+            let mut out_path = std::path::PathBuf::from(&seg.output_path);
+            if out_path.extension().is_none() {
+                out_path.set_extension("mp4");
             }
-            // Ensure parent directory exists.
-            if let Some(parent) = std::path::Path::new(&out_path).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // Ensure parent directory exists. A bare filename's parent is
+            // `""`, which create_dir_all accepts as a no-op.
+            let parent = out_path.parent().map(Path::to_path_buf).unwrap_or_default();
+            if let Err(e) = std::fs::create_dir_all(&parent) {
+                cleanup_temps(&temp_paths, None);
+                return Err(format!("create dir failed: {e}"));
             }
-            // Frame-accurate cut: input seeking decodes from the preceding
-            // keyframe and discards frames before `start`, so the output
-            // begins exactly at the requested time. A packet copy (-c copy)
-            // cannot do this — it would start at the previous keyframe and
-            // silently deliver up to a GOP more than requested.
-            let status = std::process::Command::new("ffmpeg")
-                .arg("-y")
-                .arg("-v")
-                .arg("error")
-                .arg("-ss")
-                .arg(format!("{:.6}", seg.start))
-                .arg("-i")
-                .arg(&src)
-                .arg("-t")
-                .arg(format!("{:.6}", seg.end - seg.start))
-                .arg("-c:v")
-                .arg("libx264")
-                .arg("-preset")
-                .arg("veryfast")
-                .arg("-crf")
-                .arg("18")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-movflags")
-                .arg("+faststart")
-                .arg(&out_path)
-                .status()
-                .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
-            if !status.success() {
-                return Err(format!("split segment {} failed: {}", i, status));
+            // Unique temp per segment, with the final container extension.
+            let extension = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_owned();
+            let tmp_path = split_tmp_path(&parent, batch, i, &extension);
+
+            // Frame-accurate cut implemented internally with ffmpeg-next
+            // (no external ffmpeg CLI dependency).
+            if let Err(e) = split_segment_internal(Path::new(&src), seg.start, seg.end, &tmp_path) {
+                cleanup_temps(&temp_paths, Some(&tmp_path));
+                return Err(format!("split segment {} failed: {}", i, e));
             }
+            temp_paths.push((tmp_path, out_path));
+        }
+
+        // Stage 2: atomic rename all temp files to final names. On a rename
+        // failure roll back: remove finals already renamed in this batch
+        // and every remaining temp, so the user never sees a half-written
+        // set claimed as (or mistaken for) a completed split. (A final that
+        // pre-existed was already replaced by its rename; removing it does
+        // not lose more than the failed batch already destroyed.)
+        let mut renamed: Vec<PathBuf> = Vec::with_capacity(temp_paths.len());
+        for idx in 0..temp_paths.len() {
+            let (tmp, final_path) = &temp_paths[idx];
+            if let Err(e) = std::fs::rename(tmp, final_path) {
+                for done in &renamed {
+                    let _ = std::fs::remove_file(done);
+                }
+                for (pending_tmp, _) in &temp_paths[idx..] {
+                    let _ = std::fs::remove_file(pending_tmp);
+                }
+                return Err(format!("rename failed for {}: {}", final_path.display(), e));
+            }
+            renamed.push(final_path.clone());
         }
         Ok(())
     })
@@ -1379,6 +1777,86 @@ mod tests {
         validate_edl(&converted).expect("validate_edl should pass for valid delete-ranges EDL");
     }
 
+    #[test]
+    fn split_tmp_path_is_unique_per_segment_and_preserves_extension() {
+        let dir = Path::new("/tmp/out");
+        let a = split_tmp_path(dir, 7, 0, "mp4");
+        let b = split_tmp_path(dir, 7, 1, "mp4");
+        let c = split_tmp_path(dir, 8, 0, "mp4");
+        let mkv = split_tmp_path(dir, 7, 0, "mkv");
+        assert_ne!(a, b, "segments in one batch must not share a temp path");
+        assert_ne!(a, c, "concurrent batches must not share a temp path");
+        assert_eq!(a.parent(), Some(dir));
+        assert!(a.extension().is_some_and(|e| e == "mp4"));
+        assert!(mkv.extension().is_some_and(|e| e == "mkv"));
+        assert!(
+            a.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp.")),
+            "temp files stay hidden: {a:?}"
+        );
+    }
+
+    // ========================================================================
+    // Ad Detection Commands
+    // ========================================================================
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdDetectConfig {
+        pub min_ad_duration_sec: f64,
+        pub max_ad_duration_sec: f64,
+        pub periodicity_sec: f64,
+        pub periodicity_tolerance_sec: f64,
+        pub min_cluster_size: usize,
+        pub max_cluster_size: usize,
+        pub black_threshold: u8,
+        pub scene_change_threshold: f64,
+        pub silence_rms_threshold: f64,
+        pub loudness_jump_threshold: f64,
+        pub weight_black: f32,
+        pub weight_scene: f32,
+        pub weight_silence: f32,
+        pub weight_loudness: f32,
+        pub weight_logo: f32,
+    }
+
+    impl Default for AdDetectConfig {
+        fn default() -> Self {
+            Self {
+                min_ad_duration_sec: 30.0,
+                max_ad_duration_sec: 480.0,
+                periodicity_sec: 1500.0,
+                periodicity_tolerance_sec: 600.0,
+                min_cluster_size: 2,
+                max_cluster_size: 4,
+                black_threshold: 22,
+                scene_change_threshold: 35.0,
+                silence_rms_threshold: 0.018,
+                loudness_jump_threshold: 0.05,
+                weight_black: 1.0,
+                weight_scene: 1.5,
+                weight_silence: 1.0,
+                weight_loudness: 2.0,
+                weight_logo: 3.0,
+            }
+        }
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdCandidate {
+        pub start_sec: f64,
+        pub end_sec: f64,
+        pub confidence: f32,
+        pub signals: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    pub struct AdDetectionResult {
+        pub candidates: Vec<AdCandidate>,
+        pub duration_sec: f64,
+        pub video_codec: String,
+        pub audio_codec: String,
+    }
+
     #[tokio::test]
     async fn split_video_cuts_frame_accurately() {
         // Generate a 6s source whose keyframes are sparse (default GOP), so
@@ -1388,40 +1866,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
-        let gen = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=duration=6:size=320x240:rate=30",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=6",
-                "-shortest",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-c:a",
-                "aac",
-            ])
-            .arg(&src)
-            .status()
-            .expect("ffmpeg available for test fixture");
-        assert!(gen.success(), "fixture generation failed");
+        // Generate a 6s fixture via libav (no CLI).
+        {
+            use ffmpeg_next::{codec, format, frame, packet::Packet, Dictionary, Rational};
+            ffmpeg_next::init().unwrap();
+            ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+            let mut octx = format::output_as(&src, "mp4").unwrap();
+            let vcodec = codec::encoder::find(codec::Id::H264).unwrap();
+            let mut vost = octx.add_stream(vcodec).unwrap();
+            let venc_ctx = codec::Context::new_with_codec(vcodec);
+            let mut venc = venc_ctx.encoder().video().unwrap();
+            venc.set_width(320); venc.set_height(240);
+            venc.set_format(format::Pixel::YUV420P);
+            venc.set_frame_rate(Some(Rational(30,1)));
+            venc.set_time_base(Rational(1,15360));
+            venc.set_flags(ffmpeg_next::codec::Flags::GLOBAL_HEADER);
+            let mut vopts = Dictionary::new();
+            vopts.set("preset","ultrafast"); vopts.set("crf","23");
+            let mut vopened = venc.open_with(vopts).unwrap();
+            vost.set_parameters(&vopened); vost.set_time_base(Rational(1,15360));
+            let vi = vost.index(); let _ = vost;
+            let acodec = codec::encoder::find(codec::Id::AAC).unwrap();
+            let mut aost = octx.add_stream(acodec).unwrap();
+            let aenc_ctx = codec::Context::new_with_codec(acodec);
+            let mut aenc = aenc_ctx.encoder().audio().unwrap();
+            aenc.set_rate(48000); aenc.set_channels(1);
+            aenc.set_channel_layout(ffmpeg_next::channel_layout::ChannelLayout::MONO);
+            aenc.set_format(format::Sample::F32(format::sample::Type::Packed));
+            aenc.set_time_base(Rational(1,48000));
+            let mut aopened = aenc.open_with(Dictionary::new()).unwrap();
+            aost.set_parameters(&aopened); aost.set_time_base(Rational(1,48000));
+            let ai = aost.index(); let _ = aost;
+            octx.write_header().unwrap();
+            let mut video = frame::Video::new(format::Pixel::YUV420P,320,240);
+            let step: i64 = 512;
+            for i in 0..180 {
+                for (j,b) in video.data_mut(0).iter_mut().enumerate() { *b = ((i*8+j/16)%255) as u8; }
+                for p in 1..3 { video.data_mut(p).fill(128); }
+                video.set_pts(Some((i as i64)*step));
+                vopened.send_frame(&video).unwrap();
+                let mut pkt = Packet::empty();
+                while vopened.receive_packet(&mut pkt).is_ok() { pkt.set_stream(vi); pkt.set_position(-1); pkt.write_interleaved(&mut octx).unwrap(); }
+            }
+            let total = 6*48000;
+            let fs = aopened.frame_size().max(1) as usize;
+            let mut sp: i64 = 0;
+            while sp < total as i64 {
+                let n = fs.min((total as i64 - sp) as usize);
+                let mut audio = frame::Audio::new(format::Sample::F32(format::sample::Type::Packed), n, ffmpeg_next::channel_layout::ChannelLayout::MONO);
+                audio.set_rate(48000);
+                let data = audio.data_mut(0);
+                let slice = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, n) };
+                for (i,s) in slice.iter_mut().enumerate() { let t=(sp+i as i64) as f32/48000.0; *s=(t*440.0*2.0*std::f32::consts::PI).sin()*0.2; }
+                audio.set_pts(Some(sp));
+                sp += n as i64;
+                aopened.send_frame(&audio).unwrap();
+                let mut pkt = Packet::empty();
+                while aopened.receive_packet(&mut pkt).is_ok() { pkt.set_stream(ai); pkt.set_position(-1); pkt.write_interleaved(&mut octx).unwrap(); }
+            }
+            vopened.send_eof().unwrap();
+            let mut pkt = Packet::empty();
+            while vopened.receive_packet(&mut pkt).is_ok() { pkt.set_stream(vi); pkt.set_position(-1); pkt.write_interleaved(&mut octx).unwrap(); }
+            aopened.send_eof().unwrap();
+            let mut pkt = Packet::empty();
+            while aopened.receive_packet(&mut pkt).is_ok() { pkt.set_stream(ai); pkt.set_position(-1); pkt.write_interleaved(&mut octx).unwrap(); }
+            octx.write_trailer().unwrap();
+        }
 
         let out = dir.join("part1.mp4");
+        let out2 = dir.join("part2.mkv");
         split_video(
             src.to_string_lossy().into_owned(),
-            vec![SplitSegment {
-                start: 2.5,
-                end: 4.0,
-                output_path: out.to_string_lossy().into_owned(),
-            }],
+            vec![
+                SplitSegment {
+                    start: 2.5,
+                    end: 4.0,
+                    output_path: out.to_string_lossy().into_owned(),
+                },
+                // Second segment in the SAME directory: regression coverage
+                // for temp-name collisions (each segment must get its own
+                // temp file; a shared name overwrites earlier segments).
+                // The .mkv target also pins container-extension handling.
+                SplitSegment {
+                    start: 0.0,
+                    end: 1.0,
+                    output_path: out2.to_string_lossy().into_owned(),
+                },
+            ],
         )
         .await
         .expect("split_video must succeed");
@@ -1432,6 +1963,92 @@ mod tests {
             (duration - 1.5).abs() < 0.25,
             "split must be frame-accurate (1.5s), got {duration:.3}s"
         );
+        let probed2 = frameforge_media_probe::probe(&out2).expect("probe second split output");
+        let duration2 = probed2.format.duration_sec.expect("second output duration");
+        assert!(
+            (duration2 - 1.0).abs() < 0.25,
+            "second split must be frame-accurate (1.0s), got {duration2:.3}s"
+        );
+        // No temp litter may survive a successful split.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read split dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ========================================================================
+// Delete Range Management Commands
+// ========================================================================
+
+#[derive(Debug, serde::Deserialize)]
+pub struct AddDeleteRangesInput {
+    pub ranges: Vec<(f64, f64)>,
+}
+
+#[command]
+pub async fn project_add_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+    input: AddDeleteRangesInput,
+) -> Result<(), String> {
+    if input.ranges.is_empty() {
+        return Err("no ranges provided".into());
+    }
+
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project
+        .add_delete_ranges(input.ranges)
+        .map_err(|e| e.to_string())
+}
+
+#[command]
+pub async fn project_get_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<Vec<(f64, f64)>, String> {
+    let project = project_state.lock().map_err(|e| e.to_string())?;
+    Ok(project.get_delete_ranges())
+}
+
+#[command]
+pub async fn project_remove_delete_range(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+    index: usize,
+) -> Result<(), String> {
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project
+        .remove_delete_range(index)
+        .map_err(|e| e.to_string())
+}
+
+#[command]
+pub async fn project_clear_delete_ranges(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<(), String> {
+    let mut project = project_state.lock().map_err(|e| e.to_string())?;
+    project.clear_delete_ranges();
+    Ok(())
+}
+
+/// Get project metadata (source path, duration, delete ranges)
+#[command]
+pub async fn project_get_info(
+    project_state: State<'_, Arc<Mutex<ProjectState>>>,
+) -> Result<ProjectInfo, String> {
+    let project = project_state.lock().map_err(|e| e.to_string())?;
+    Ok(ProjectInfo {
+        source_path: project.source_path.clone(),
+        duration: project.duration,
+        delete_ranges: project.get_delete_ranges(),
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ProjectInfo {
+    pub source_path: Option<String>,
+    pub duration: f64,
+    pub delete_ranges: Vec<(f64, f64)>,
 }
