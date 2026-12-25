@@ -165,14 +165,16 @@ impl StreamParams {
         // Compare frame rates as rationals (cross-multiplied) so that
         // unreduced forms such as 1166914799/46675367 and 25/1 that
         // represent the same rate are not falsely flagged as a mismatch.
-        // A missing rate on either side is treated as unknown and only
-        // flagged when exactly one side has a value.
+        // A missing or partial rate on either side is NOT equal: the rate
+        // is unknown, so losslessness cannot be proven and the caller must
+        // fall back to re-encode. Only a rate absent on *both* sides (and
+        // both denominators) compares equal — both sides are equally
+        // unknown, and every other field above already has to match.
         let fps_equal = match (self.fps_num, self.fps_den, other.fps_num, other.fps_den) {
             (Some(a), Some(b), Some(c), Some(d)) => {
                 (a as u64) * (d as u64) == (c as u64) * (b as u64)
             }
             (None, None, None, None) => true,
-            (None, _, None, _) | (_, None, _, None) => true,
             _ => false,
         };
         if !fps_equal {
@@ -212,10 +214,37 @@ impl StreamParams {
     }
 }
 
-/// Timeline items for a track, deriving them from the EDL clips when the track
-/// carries none (CLI / minimal EDLs).
-fn track_items<'a>(track: &'a Track, clips: &'a [Clip]) -> Cow<'a, [TimelineItem]> {
-    if !track.items.is_empty() || !matches!(track.kind, TrackKind::Video) {
+/// Index of the first *enabled* empty video track — the only track clip
+/// segments may be derived into (see [`track_items`]). Audio-only EDLs
+/// (no video track at all) fall back to the first enabled empty audio
+/// track, so clips-only audio exports still derive a usable timeline
+/// instead of planning zero segments. When every candidate track carries
+/// items, derivation goes nowhere.
+fn first_deriving_track(tracks: &[Track]) -> Option<usize> {
+    tracks
+        .iter()
+        .position(|t| t.enabled && matches!(t.kind, TrackKind::Video) && t.items.is_empty())
+        .or_else(|| {
+            tracks
+                .iter()
+                .position(|t| t.enabled && matches!(t.kind, TrackKind::Audio) && t.items.is_empty())
+        })
+}
+
+/// Timeline items for a track, deriving them from the EDL clips when the
+/// track carries none (CLI / minimal EDLs) — but only for the track at
+/// `derive_index` (see [`first_deriving_track`]). Deriving into *every*
+/// empty video track duplicated every segment once per empty video track
+/// in the flat export segment list.
+fn track_items<'a>(
+    track: &'a Track,
+    clips: &'a [Clip],
+    derive_from_clips: bool,
+) -> Cow<'a, [TimelineItem]> {
+    if !track.items.is_empty()
+        || !derive_from_clips
+        || !matches!(track.kind, TrackKind::Video | TrackKind::Audio)
+    {
         return Cow::Borrowed(&track.items);
     }
 
@@ -306,7 +335,8 @@ fn reject_unapplied_settings(edl: &Edl) -> Result<()> {
             }
         }
     }
-    for track in &edl.tracks {
+    let derive_idx = first_deriving_track(&edl.tracks);
+    for (track_idx, track) in edl.tracks.iter().enumerate() {
         if !track.enabled {
             continue;
         }
@@ -316,7 +346,7 @@ fn reject_unapplied_settings(edl: &Edl) -> Result<()> {
         if track.solo {
             unsupported.push(format!("track '{}' solo", track.name));
         }
-        for item in track_items(track, &edl.clips).iter() {
+        for item in track_items(track, &edl.clips, Some(track_idx) == derive_idx).iter() {
             if !item.enabled {
                 continue;
             }
@@ -347,6 +377,11 @@ fn reject_unapplied_settings(edl: &Edl) -> Result<()> {
 
 /// Plan an export from an EDL with keyframe snapping for lossless mode.
 pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
+    // Validate before planning: clips-only EDLs carry no track items for
+    // `validate_edl` to catch inverted ranges in, and callers that skip
+    // `validate_edl` (e.g. direct plan_export use) must not get a
+    // seemingly-valid plan for an inverted segment.
+    validate_edl(edl)?;
     if edl.tracks.is_empty() {
         return Err(FrameForgeError::InvalidEdl("EDL has no tracks".into()));
     }
@@ -355,6 +390,12 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     let mut all_segments = Vec::new();
     let mut track_plans = Vec::new();
     let mut order = Vec::new();
+    // Non-video segments are held back from the flat list (see below), but
+    // retained here: an audio-only EDL has no video items at all, and its
+    // flat timeline is then — by necessity — the audio items. Without this
+    // fallback such EDLs planned zero segments and failed outright.
+    let mut fallback_segments = Vec::new();
+    let mut fallback_order = Vec::new();
     // Track whether every cut lands on a keyframe. Non-keyframe cuts require
     // re-encoding even in StreamCopy mode; otherwise stream-copy would start
     // mid-GOP and produce broken (blocky) frames.
@@ -366,11 +407,12 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     // instead of once per segment.
     let max_end_by_path: HashMap<PathBuf, f64> = if edl.export.mode == ExportMode::StreamCopy {
         let mut m: HashMap<PathBuf, f64> = HashMap::new();
-        for track in &edl.tracks {
+        let derive_idx = first_deriving_track(&edl.tracks);
+        for (track_idx, track) in edl.tracks.iter().enumerate() {
             if !track.enabled {
                 continue;
             }
-            for item in track_items(track, &edl.clips).iter() {
+            for item in track_items(track, &edl.clips, Some(track_idx) == derive_idx).iter() {
                 if !item.enabled {
                     continue;
                 }
@@ -389,14 +431,17 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
         HashMap::new()
     };
 
-    for track in &edl.tracks {
+    let derive_idx = first_deriving_track(&edl.tracks);
+    for (track_idx, track) in edl.tracks.iter().enumerate() {
         if !track.enabled {
             continue;
         }
 
         // Derive timeline items from clips when a track has none, so callers
-        // (e.g. CLI) that only provide clips still get a valid export plan.
-        let items = track_items(track, &edl.clips);
+        // (e.g. CLI) that only provide clips still get a valid export plan —
+        // into the first empty video track only (see `first_deriving_track`),
+        // never into every empty video track.
+        let items = track_items(track, &edl.clips, Some(track_idx) == derive_idx);
 
         let mut track_items = Vec::new();
 
@@ -405,7 +450,19 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
                 continue;
             }
 
-            order.push(item.source_id);
+            // The flat segment list / merge order describe the video
+            // timeline the executors mux (each segment copies every mapped
+            // stream from its source). Audio/subtitle items stay in their
+            // TrackPlan but must not also enter the flat list, or an
+            // enabled audio track mirroring the video items would export
+            // every source range twice. (Non-video segments are kept as a
+            // fallback for audio-only EDLs — see `fallback_segments`.)
+            let is_video = matches!(track.kind, TrackKind::Video);
+            if is_video {
+                order.push(item.source_id);
+            } else {
+                fallback_order.push(item.source_id);
+            }
 
             let snap_mode = if edl.export.mode == ExportMode::StreamCopy {
                 SnapMode::Keyframe
@@ -414,12 +471,14 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
             };
 
             let max_end = max_end_by_path.get(&item.path).copied();
-            let snapped = snap_cut_points(&item.path, item.source_range, snap_mode, max_end)?;
+            let (snapped, aligned) =
+                snap_cut_points(&item.path, item.source_range, snap_mode, max_end)?;
             // Precision: if snapping moved the cut away from the requested
             // boundary (non-keyframe cut), keep the exact requested boundaries
             // so the (re-encode) path cuts precisely instead of silently
-            // expanding the kept segments to keyframes.
-            let aligned = cuts_are_keyframe_aligned(&snapped, &item.source_range);
+            // expanding the kept segments to keyframes. `aligned` is true
+            // only when both snapped points are real keyframes landing
+            // exactly on the requested boundaries (see `snap_cut_points`).
             if edl.export.mode == ExportMode::StreamCopy && !aligned {
                 all_keyframe_aligned = false;
             }
@@ -443,7 +502,11 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
             };
 
             track_items.push(segment.clone());
-            all_segments.push(segment);
+            if is_video {
+                all_segments.push(segment);
+            } else {
+                fallback_segments.push(segment);
+            }
         }
 
         track_plans.push(TrackPlan {
@@ -455,6 +518,14 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
             solo: track.solo,
             items: track_items,
         });
+    }
+
+    // Audio-only (or subtitle-only) EDL: no video item ever entered the
+    // flat list. Promote the held-back non-video segments so the export
+    // has a timeline instead of failing with "no enabled items".
+    if all_segments.is_empty() && !fallback_segments.is_empty() {
+        all_segments = fallback_segments;
+        order = fallback_order;
     }
 
     if all_segments.is_empty() {
@@ -470,7 +541,12 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     // Even when the requested cuts do not land on keyframes, the inputs may
     // still be compatible enough to copy every GOP that is fully inside the
     // kept range and re-encode only the boundary GOPs (smart rendering).
-    let copy_compatible = edl.export.mode == ExportMode::StreamCopy && report.lossless_possible;
+    // Compatibility describes the streams, not the requested mode: the
+    // caller decides (by encoder preference) whether to smart-copy, so
+    // this stays true in Reencode mode with compatible H.264 inputs.
+    // Gating it on StreamCopy mode made every x264/vaapi/nvenc export
+    // skip smart rendering entirely.
+    let copy_compatible = report.lossless_possible;
 
     let merge_plan = MergePlan {
         order,
@@ -487,27 +563,62 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     })
 }
 
-/// Whether snapped cut points match the requested range boundaries (i.e. the
-/// cut lands on a keyframe / exact frame and needs no expansion).
-fn cuts_are_keyframe_aligned(cut_points: &[Timestamp], range: &TimeRange) -> bool {
-    cut_points.len() >= 2
-        && (cut_points[0].to_seconds() - range.start.to_seconds()).abs() < 1e-6
-        && (cut_points[1].to_seconds() - range.end.to_seconds()).abs() < 1e-6
+/// Whether snapped cut points are genuinely keyframe-aligned: both points
+/// must land exactly on the requested range boundaries *and* be members of
+/// the actual keyframe index. Boundary equality alone is not enough — the
+/// snap fallback substitutes the requested boundaries when no keyframe is
+/// found, and scoring that fallback "aligned" claims a lossless cut that
+/// would start mid-GOP.
+fn cuts_are_keyframe_aligned(
+    cut_points: &[Timestamp],
+    range: &TimeRange,
+    idx: &frameforge_media_probe::KeyframeIndex,
+) -> bool {
+    if cut_points.len() < 2 {
+        return false;
+    }
+    let boundaries_match = (cut_points[0].to_seconds() - range.start.to_seconds()).abs() < 1e-6
+        && (cut_points[1].to_seconds() - range.end.to_seconds()).abs() < 1e-6;
+    if !boundaries_match {
+        return false;
+    }
+    let is_keyframe = |t: &Timestamp| {
+        idx.entries
+            .iter()
+            .any(|e| (e.pts.to_seconds() - t.to_seconds()).abs() < 1e-6)
+    };
+    // The start cut must be a real keyframe. The end cut may also be at
+    // or beyond the last keyframe: when the requested end lies after the
+    // final keyframe (e.g. a full-file range whose end is EOF), the last
+    // GOP is fully contained in the kept range and copying it is still
+    // lossless; a mid-GOP end (before the last keyframe, not itself a
+    // keyframe) does not qualify.
+    let last_kf = idx.entries.last().map(|e| e.pts.to_seconds());
+    let end_ok = is_keyframe(&cut_points[1])
+        || last_kf
+            .map(|l| cut_points[1].to_seconds() >= l - 1e-6)
+            .unwrap_or(false);
+    is_keyframe(&cut_points[0]) && end_ok
 }
 
-/// Snap cut points to nearest keyframes for lossless mode, or exact frames for re-encode.
+/// Snap cut points to nearest keyframes for lossless mode, or exact frames
+/// for re-encode.
+///
+/// Returns the snapped points plus whether they are genuinely
+/// keyframe-aligned (see [`cuts_are_keyframe_aligned`]). In `Exact` mode no
+/// probing happens and alignment is reported `false`; the only caller
+/// consults the flag in StreamCopy mode.
 fn snap_cut_points(
     path: &Path,
     range: TimeRange,
     mode: SnapMode,
     max_end: Option<f64>,
-) -> Result<Vec<Timestamp>> {
+) -> Result<(Vec<Timestamp>, bool)> {
     match mode {
-        SnapMode::Exact => Ok(vec![range.start, range.end]),
+        SnapMode::Exact => Ok((vec![range.start, range.end], false)),
         SnapMode::Keyframe => {
             // Cached: one index per file per export, not one per segment.
             let idx = build_keyframe_index_cached(path, max_end)?;
-            let _tb = range.start.tb;
 
             let start_snapped = idx
                 .latest_keyframe_at_or_before(&range.start)
@@ -520,7 +631,9 @@ fn snap_cut_points(
                 .unwrap_or(range.end);
 
             // Ensure start <= end. If snapping crosses the range boundary,
-            // fall back to exact (re-encode) points for this segment.
+            // fall back to exact (re-encode) points for this segment; the
+            // membership check below then decides alignment honestly (the
+            // fallback points are aligned only if they really are keyframes).
             let start = if start_snapped.to_seconds() > end_snapped.to_seconds() {
                 range.start
             } else {
@@ -532,7 +645,9 @@ fn snap_cut_points(
                 end_snapped
             };
 
-            Ok(vec![start, end])
+            let snapped = vec![start, end];
+            let aligned = cuts_are_keyframe_aligned(&snapped, &range, &idx);
+            Ok((snapped, aligned))
         }
     }
 }
@@ -564,13 +679,11 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
         });
     }
 
-    if unique.len() < 2 {
-        return Ok(CompatibilityReport {
-            lossless_possible: true,
-            reasons: Vec::new(),
-            alternative: "stream-copy".into(),
-        });
-    }
+    // No single-path shortcut: probing below also runs for one path, so a
+    // nonexistent/unreadable single clip (or one without a video stream)
+    // errors honestly instead of being reported lossless unprobed. With a
+    // single probed path the comparison loop is empty and the report is
+    // lossless, exactly as before for readable files.
 
     // Probe every clip once and collect ALL mapped-stream params (video,
     // audio, subtitle — the kinds the executors map from the first clip).
@@ -689,10 +802,11 @@ fn analyze_compatibility_tracks_with_clips(
 ) -> Result<CompatibilityReport> {
     // Collect enabled video items' paths from all tracks (de-duplicated inside
     // analyze_compatibility_paths).
+    let derive_idx = first_deriving_track(tracks);
     let mut paths: Vec<PathBuf> = Vec::new();
-    for track in tracks {
+    for (track_idx, track) in tracks.iter().enumerate() {
         if matches!(track.kind, TrackKind::Video) {
-            for item in track_items(track, clips).iter() {
+            for item in track_items(track, clips, Some(track_idx) == derive_idx).iter() {
                 if item.enabled {
                     paths.push(item.path.clone());
                 }
@@ -707,8 +821,48 @@ pub fn analyze_compatibility(tracks: &[Track]) -> Result<CompatibilityReport> {
     analyze_compatibility_tracks(tracks)
 }
 
-/// Validate an EDL: items non-overlapping per track, times monotonic.
+/// Validate an EDL: clip segment ranges (finite, >= 0, end > start),
+/// items non-overlapping per track, times monotonic.
+///
+/// Note on clip segments: overlapping *source* ranges within one clip are
+/// deliberately allowed. Segments are a playlist of source ranges exported
+/// sequentially, so reusing/repeating a range (looped intro, replayed
+/// moment) is well-defined. Overlap is only invalid on a *timeline* track,
+/// where two items would claim the same output time — that check remains
+/// below. Rejecting source overlap (as an earlier version of this change
+/// did) broke legitimate reuse EDLs that planned and exported fine.
 pub fn validate_edl(edl: &Edl) -> Result<()> {
+    // Validate clips themselves, not only track items: clips-only EDLs
+    // (CLI / minimal) carry no items on any track, so item-only validation
+    // passed vacuously and an inverted segment ("8,3") reached export.
+    for clip in &edl.clips {
+        for seg in &clip.segments {
+            let start = seg.range.start.to_seconds();
+            let end = seg.range.end.to_seconds();
+            if !start.is_finite() || !end.is_finite() {
+                return Err(FrameForgeError::InvalidEdl(format!(
+                    "clip {} ({}): segment range must be finite",
+                    clip.id.0,
+                    clip.path.display()
+                )));
+            }
+            if start < 0.0 || end < 0.0 {
+                return Err(FrameForgeError::InvalidEdl(format!(
+                    "clip {} ({}): segment range must be >= 0 (got {start}..{end})",
+                    clip.id.0,
+                    clip.path.display()
+                )));
+            }
+            if end <= start {
+                return Err(FrameForgeError::InvalidEdl(format!(
+                    "clip {} ({}): segment end must be after start (got {start}..{end})",
+                    clip.id.0,
+                    clip.path.display()
+                )));
+            }
+        }
+    }
+
     for track in &edl.tracks {
         let mut sorted_items: Vec<_> = track.items.iter().collect();
         sorted_items.sort_by(|a, b| {
@@ -721,6 +875,18 @@ pub fn validate_edl(edl: &Edl) -> Result<()> {
         for item in sorted_items {
             if !item.enabled {
                 continue;
+            }
+
+            // Non-finite times compare false against everything below and
+            // would otherwise sail through the end>start / overlap checks.
+            if !item.timeline_start.to_seconds().is_finite()
+                || !item.source_range.start.to_seconds().is_finite()
+                || !item.source_range.end.to_seconds().is_finite()
+            {
+                return Err(FrameForgeError::InvalidEdl(format!(
+                    "track {}: item {} times must be finite",
+                    track.name, item.id.0
+                )));
             }
 
             let item_end = item.timeline_end();
@@ -764,7 +930,8 @@ pub fn ripple_edit(track: &mut Track, after_time: Timestamp, delta_seconds: f64)
                 (delta_seconds / factor).round() as i64
             };
             item.timeline_start = Timestamp::new(
-                item.timeline_start.value + delta_ticks,
+                // Saturate instead of overflowing i64 (panics in debug).
+                item.timeline_start.value.saturating_add(delta_ticks),
                 item.timeline_start.tb,
             );
         }
@@ -846,19 +1013,49 @@ pub fn trim_item(
     let old_end = item.timeline_end();
     let old_duration = item.duration_seconds();
 
+    // Compute the proposed ranges first and validate before mutating, so a
+    // rejected trim leaves the item untouched instead of corrupting it.
+    let mut timeline_start = old_start;
+    let mut source_start_seconds = item.source_range.start.to_seconds();
+    let mut source_end_seconds = item.source_range.end.to_seconds();
+
     if let Some(start) = new_start {
         // Adjust source range start
         let offset = start.to_seconds() - old_start.to_seconds();
-        let source_start_seconds = item.source_range.start.to_seconds() + offset;
-        item.source_range.start =
-            Timestamp::from_seconds(source_start_seconds, item.source_range.start.tb);
-        item.timeline_start = start;
+        source_start_seconds = item.source_range.start.to_seconds() + offset;
+        timeline_start = start;
     }
 
     if let Some(end) = new_end {
-        // Adjust source range end
-        let source_end_seconds = item.source_range.start.to_seconds()
-            + (end.to_seconds() - item.timeline_start.to_seconds());
+        // Adjust source range end (relative to the possibly-trimmed start)
+        source_end_seconds =
+            source_start_seconds + (end.to_seconds() - timeline_start.to_seconds());
+    }
+
+    let timeline_end_seconds =
+        timeline_start.to_seconds() + (source_end_seconds - source_start_seconds);
+    if !source_start_seconds.is_finite()
+        || !source_end_seconds.is_finite()
+        || !timeline_start.to_seconds().is_finite()
+        || !timeline_end_seconds.is_finite()
+        || source_start_seconds < 0.0
+        || timeline_start.to_seconds() < 0.0
+        || source_end_seconds <= source_start_seconds
+        || timeline_end_seconds <= timeline_start.to_seconds()
+    {
+        return Err(FrameForgeError::InvalidEdl(format!(
+            "trimmed item {} range must be finite, >= 0, and end after start \
+             (source {source_start_seconds}..{source_end_seconds})",
+            item.id.0
+        )));
+    }
+
+    if new_start.is_some() {
+        item.source_range.start =
+            Timestamp::from_seconds(source_start_seconds, item.source_range.start.tb);
+        item.timeline_start = timeline_start;
+    }
+    if new_end.is_some() {
         item.source_range.end =
             Timestamp::from_seconds(source_end_seconds, item.source_range.end.tb);
     }
@@ -1107,5 +1304,101 @@ mod tests {
         edl.tracks[0].muted = true;
         edl.tracks[0].enabled = false;
         assert!(reject_unapplied_settings(&edl).is_ok());
+    }
+
+    fn clips_only_edl(segments: Vec<(f64, f64)>) -> Edl {
+        let mut clip_segments = Vec::new();
+        for (start, end) in segments {
+            clip_segments.push(frameforge_core_types::Segment {
+                range: TimeRange::new(
+                    Timestamp::from_seconds(start, tb()),
+                    Timestamp::from_seconds(end, tb()),
+                ),
+                source_id: SourceId(1),
+            });
+        }
+        Edl {
+            version: 1,
+            clips: vec![frameforge_core_types::Clip {
+                id: SourceId(1),
+                path: "a.mp4".into(),
+                segments: clip_segments,
+            }],
+            tracks: vec![],
+            export: ExportSettings {
+                mode: ExportMode::StreamCopy,
+                preset: "fast".into(),
+                container: Container::Mp4,
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: None,
+                fps_num: None,
+                fps_den: None,
+                audio_sample_rate: None,
+                audio_channels: None,
+                destination: std::path::PathBuf::from("out.mp4"),
+            },
+        }
+    }
+
+    #[test]
+    fn validate_edl_rejects_clips_only_inverted_segment() {
+        // Clips-only EDLs (no track items) must still be validated.
+        let edl = clips_only_edl(vec![(8.0, 3.0)]);
+        let err = validate_edl(&edl).expect_err("inverted clip segment must be rejected");
+        assert!(
+            err.to_string().contains("8.0..3.0") || err.to_string().contains("after start"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_edl_rejects_clips_only_degenerate_segment() {
+        assert!(validate_edl(&clips_only_edl(vec![(5.0, 5.0)])).is_err());
+    }
+
+    #[test]
+    fn validate_edl_rejects_clips_only_negative_segment() {
+        assert!(validate_edl(&clips_only_edl(vec![(-1.0, 5.0)])).is_err());
+    }
+
+    #[test]
+    fn validate_edl_accepts_clips_only_overlapping_segments() {
+        // Overlapping SOURCE ranges are a playlist reuse (exported
+        // sequentially), not a timeline collision — valid by design. Only
+        // per-track timeline overlap is rejected (checked on items below).
+        let edl = clips_only_edl(vec![(0.0, 5.0), (3.0, 8.0)]);
+        assert!(validate_edl(&edl).is_ok());
+    }
+
+    #[test]
+    fn deriving_track_falls_back_to_audio_without_video() {
+        // Audio-only EDLs have no video track to derive clip segments
+        // into; the first enabled empty audio track must take over so the
+        // plan gets a timeline instead of zero segments.
+        let mut audio = Track::new(TrackKind::Audio, 0, "Audio 1".into());
+        audio.enabled = true;
+        assert_eq!(first_deriving_track(&[audio.clone()]), Some(0));
+
+        // A disabled video track does not claim derivation either.
+        let mut video = Track::new(TrackKind::Video, 1, "Video 1".into());
+        video.enabled = false;
+        assert_eq!(first_deriving_track(&[video, audio.clone()]), Some(1));
+
+        // And derivation actually materializes items on the audio track.
+        let edl = clips_only_edl(vec![(0.0, 5.0)]);
+        let items = track_items(&audio, &edl.clips, true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source_range.end.to_seconds(), 5.0);
+    }
+
+    #[test]
+    fn analyze_compatibility_paths_probes_single_path() {
+        // A single nonexistent clip must be probed (error) instead of the
+        // old shortcut claiming lossless_possible without probing.
+        let result =
+            analyze_compatibility_paths(&[std::path::PathBuf::from("no-such-frameforge.mp4")]);
+        assert!(result.is_err());
     }
 }
