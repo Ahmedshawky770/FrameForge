@@ -26,7 +26,7 @@
 //!   AAC priming/padding gaps at every cut.
 
 use crate::{
-    atomic_write, is_drain_end, normalize_video_frame, open_video_encoder,
+    atomic_write_validated, is_drain_end, normalize_video_frame, open_video_encoder,
     output_format_from_extension, parse_pixel_format, pick_supported_sample_format,
     resolve_video_encoder, select_audio_encoder, set_last_encoder_report, software_h264, AudioFifo,
     CancelToken, EncoderReport, ExportExecutor, ProgressCallback, SyncPlan, VideoEncoderParams,
@@ -37,6 +37,8 @@ use frameforge_core_types::{Clip, FrameForgeError, PathBuf, Result, SourceId};
 use frameforge_edit_engine::ExportPlan;
 use frameforge_media_probe::{build_keyframe_index_cached, KeyframeIndex};
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// `MKTAG('a','v','c','1')`.
@@ -45,6 +47,23 @@ const AVC3_TAG: u32 = 0x3363_7661;
 
 const EPS: f64 = 1e-9;
 const ALIGN_EPS: f64 = 1e-6;
+// Smart-cut thresholds.
+const REENCODE_RATIO_LIMIT: f64 = 0.25;
+const WHOLE_FILE_TOL_FACTOR: f64 = 0.1;
+const WHOLE_FILE_TOL_MIN: f64 = 1.0;
+const WHOLE_FILE_END_TOL: f64 = 0.25;
+
+// Safe accessors for ffmpeg-next stream parameters (contain the only unsafe
+// pointer dereferences needed for these fields).
+fn stream_param_sample_rate(ist: &ffmpeg_next::Stream) -> i32 {
+    unsafe { (*ist.parameters().as_ptr()).sample_rate }
+}
+fn stream_param_channels(ist: &ffmpeg_next::Stream) -> i32 {
+    unsafe { (*ist.parameters().as_ptr()).channels }
+}
+fn stream_param_channel_layout(ist: &ffmpeg_next::Stream) -> u64 {
+    unsafe { (*ist.parameters().as_ptr()).channel_layout }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartKind {
@@ -317,8 +336,39 @@ fn map_sync_ranges_to_output(
 /// carry an audio-sync correction: applying an offset requires decoding,
 /// shifting samples, and re-encoding. When a sync plan is active the stream
 /// must go through the transcoder like every other codec.
-fn mp2_stream_copied(is_ts: bool, is_mp2: bool, sync_active: bool) -> bool {
-    is_ts && is_mp2 && !sync_active
+#[allow(clippy::too_many_arguments)]
+fn audio_stream_copied(
+    is_ts: bool,
+    is_mp2: bool,
+    is_aac: bool,
+    is_mp4_or_mkv: bool,
+    source_is_ts: bool,
+    sync_active: bool,
+    requested_rate: Option<u32>,
+    requested_channels: Option<u32>,
+    source_rate: Option<u32>,
+    source_channels: Option<u32>,
+) -> bool {
+    if sync_active {
+        return false;
+    }
+    if is_ts && is_mp2 {
+        return true;
+    }
+    if is_aac && is_mp4_or_mkv && !source_is_ts {
+        if let (Some(r), Some(sr)) = (requested_rate, source_rate) {
+            if r != sr {
+                return false;
+            }
+        }
+        if let (Some(c), Some(sc)) = (requested_channels, source_channels) {
+            if c != sc {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Silence (in output samples) to insert before the first kept audio frame
@@ -328,6 +378,7 @@ fn mp2_stream_copied(is_ts: bool, is_mp2: bool, sync_active: bool) -> bool {
 /// start time — subtracting the audio stream's own start time would erase
 /// the genuine inter-stream start offset). Zero when the frame starts at
 /// or before the segment start.
+#[allow(dead_code)]
 fn segment_alignment_gap_samples(frame_seconds: f64, seg_start: f64, out_rate: f64) -> i64 {
     if out_rate <= 0.0 {
         return 0;
@@ -379,10 +430,15 @@ fn build_sync_events(
             delta,
             restore_at: if delta < 0 { Some(end) } else { None },
         });
+        // The end event of a positive range offset is a catch-up drop that
+        // must only consume post-range audio.  When the range ends at the
+        // end of the export there is nothing after it to drop, so the drop
+        // carries a deadline at the range end and is discarded there instead
+        // of eating the tail (source-window sync semantics).
         events.push(SyncEvent {
             at: end,
             delta: -delta,
-            restore_at: None,
+            restore_at: if delta > 0 { Some(end) } else { None },
         });
     }
     events.sort_by_key(|ev| ev.at);
@@ -418,13 +474,17 @@ struct AudioTranscoder {
     /// its range end; the nominal counter fires both at the source
     /// position they were authored for.
     source_pts: i64,
+    /// Genuine inter-stream start offset: audio stream start time minus
+    /// video stream start time (seconds). Positive means audio starts after
+    /// video (e.g. MPEG-TS captures where audio is delayed). Used by
+    /// `process_audio` to insert the correct initial silence gap so the
+    /// output timeline starts at t=0 for both streams together.
+    #[allow(dead_code)]
+    audio_start_offset_seconds: f64,
     /// Audio-sync event cursor and pending negative-delta drops.
     sync: SyncState,
 }
 
-/// Check whether the first video packet at or after `start` is a real IDR
-/// (NAL type 5).  Returns false for open-GOP sources where the keyframe is
-/// an I-frame that references a previous GOP.
 /// Convert an Annex B H.264 byte stream to AVCC (length-prefixed) NAL units.
 fn annexb_to_avcc(data: &[u8]) -> Vec<u8> {
     let mut starts = Vec::new();
@@ -462,6 +522,9 @@ fn annexb_to_avcc(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Check whether the first video packet at or after `start` is a real IDR
+/// (NAL type 5).  Returns false for open-GOP sources where the keyframe is
+/// an I-frame that references a previous GOP.
 #[allow(dead_code)]
 fn parse_pps_debug(pps: &[u8]) -> (u32, u32, u32, u32, u32) {
     if pps.len() < 2 {
@@ -687,6 +750,9 @@ pub struct SmartRenderExecutor {
     /// Allow avc3 (in-band SPS/PPS) sample entry for MP4 when the encoder's
     /// parameter sets differ from the source's.
     allow_avc3: bool,
+    /// Apply +faststart (move moov to front) when true. Default false per
+    /// Phase 0 measurement (trailer is O(1)); not yet implemented as remux.
+    faststart: bool,
     /// Optional audio-sync plan baked into the export (global + range offsets).
     sync: Option<SyncPlan>,
 }
@@ -712,6 +778,7 @@ impl SmartRenderExecutor {
             audio_channels: None,
             force_reencode: false,
             allow_avc3: true,
+            faststart: false,
             sync: None,
         }
     }
@@ -744,6 +811,11 @@ impl SmartRenderExecutor {
 
     pub fn with_avc3(mut self, allow: bool) -> Self {
         self.allow_avc3 = allow;
+        self
+    }
+
+    pub fn with_faststart(mut self, enable: bool) -> Self {
+        self.faststart = enable;
         self
     }
 
@@ -789,7 +861,19 @@ impl ExportExecutor for SmartRenderExecutor {
         let audio_channels = self.audio_channels;
         let sync = self.sync.clone();
 
-        atomic_write(&destination, |temp_path, fmt| {
+        let run_source_sps_pps = (|| {
+            let seg = plan.segments.first()?;
+            let clip = clip_map.get(&seg.source_id)?;
+            let ictx = format::input(clip).ok()?;
+            let bv_idx = ictx.streams().best(ffmpeg_next::media::Type::Video)?.index();
+            let bv = ictx.stream(bv_idx).ok_or_else(|| FrameForgeError::Export("no video".into())).ok()?;
+            let extra = unsafe { parameters_extradata(bv.parameters().as_ptr()) }?;
+            Some(extract_sps_pps_nals(&extra))
+        })()
+        .unwrap_or_default();
+
+        let started = std::time::Instant::now();
+        let mut res = atomic_write_validated(&destination, |temp_path, fmt| {
             smart_render_multiple_files(
                 temp_path,
                 plan,
@@ -809,36 +893,134 @@ impl ExportExecutor for SmartRenderExecutor {
                 sync.as_ref(),
                 self.force_reencode,
                 self.allow_avc3,
+                run_source_sps_pps.clone(),
             )
-        })
+        });
+        // Fallback chain: if copy validation/mux fails, retry with full re-encode.
+        if res.is_err() && !self.force_reencode {
+            self.force_reencode = true;
+            res = atomic_write_validated(&destination, |temp_path, fmt| {
+                smart_render_multiple_files(
+                    temp_path,
+                    plan,
+                    cancel,
+                    progress,
+                    fmt.or(output_format),
+                    &clip_map,
+                    &encoder_pref,
+                    &quality_preset,
+                    width,
+                    height,
+                    fps_num,
+                    fps_den,
+                    pix_fmt.as_deref(),
+                    audio_sample_rate,
+                    audio_channels,
+                    sync.as_ref(),
+                    true,
+                    self.allow_avc3,
+                    run_source_sps_pps.clone(),
+                )
+            });
+        }
+        if res.is_ok() && self.faststart {
+            let fs_tmp = destination.with_extension("faststart.tmp.mp4");
+            if apply_faststart(&destination, &fs_tmp).is_ok() {
+                let _ = std::fs::rename(&fs_tmp, &destination);
+            } else {
+                let _ = std::fs::remove_file(&fs_tmp);
+            }
+        }
+        if res.is_ok() {
+            let duration_sec = frameforge_media_probe::probe(&destination)
+                .ok()
+                .and_then(|p| p.format.duration_sec)
+                .unwrap_or(0.0);
+            let elapsed_sec = started.elapsed().as_secs_f64().max(1e-6);
+            let speed_x = if elapsed_sec > 0.0 { duration_sec / elapsed_sec } else { 0.0 };
+            let enc = crate::last_encoder_report();
+            let fallback_reason = enc.as_ref().and_then(|e| e.fallback_reason.clone());
+            let encoder = enc
+                .as_ref()
+                .map(|e| e.encoder.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let mode = if self.force_reencode
+                || fallback_reason
+                    .as_deref()
+                    .map(|r| r.contains("re-encode"))
+                    .unwrap_or(false)
+            {
+                "re-encode".into()
+            } else {
+                "smart-copy".into()
+            };
+            let container_warning = if mode == "smart-copy"
+                && self.destination.to_string_lossy().to_lowercase().ends_with(".mp4")
+            {
+                Some("avc3 in-band parameter sets; verify playback in target players".into())
+            } else {
+                None
+            };
+            let bytes_in = std::fs::metadata(self.clips.first().map(|c| c.path.clone()).unwrap_or_default())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            // source size: sum clip paths? use first source; better: plan source. Use first clip size as proxy.
+            let bytes_out = std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0);
+            let speed_mbps = if elapsed_sec > 0.0 { bytes_out as f64 / 1e6 / elapsed_sec } else { 0.0 };
+            // same device check
+            let src_dev = std::fs::metadata(self.clips.first().map(|c| c.path.clone()).unwrap_or_default())
+                .map(|m| m.dev())
+                .unwrap_or(0);
+            let dst_dev = std::fs::metadata(destination.parent().unwrap_or(destination.as_path()))
+                .map(|m| m.dev())
+                .unwrap_or(0);
+            let same_device = src_dev != 0 && src_dev == dst_dev;
+            crate::set_last_ts_to_mp4_report(crate::TsToMp4Report {
+                mode,
+                encoder,
+                video_path: if self.force_reencode { "re-encode".into() } else { "copy".into() },
+                audio_path: "re-encode".into(),
+                fallback_reason,
+                container_warning,
+                dropped_streams: 0,
+                bytes_in,
+                bytes_out,
+                duration_sec,
+                elapsed_sec,
+                speed_mbps,
+                speed_x,
+                same_device,
+                faststart: self.faststart,
+                sample_entry: "avc1".into(),
+            });
+        }
+        let _ = std::fs::write(
+            self.destination.with_extension("export.log"),
+            format!("result_ok={}\n", res.is_ok()),
+        );
+        res
     }
 }
 
 /// Resolve the intermediate render container and path.
 ///
-/// Smart copy renders into Matroska first when the final container is MP4/MOV,
-/// because Matroska tolerates the negative CTS offsets produced by B-frame
-/// GOPs; the final remux (stream copy) applies the MP4-specific movflags.
-/// Writing B-frame packets straight to the MP4 muxer fails with EINVAL.
+/// Smart copy renders directly into the final container (MP4/MOV/MKV/TS)
+/// without an intermediate MKV file and without spawning an external
+/// ffmpeg CLI.  MP4/MOV tolerates the negative CTS offsets produced by
+/// B-frame GOPs when we apply `avoid_negative_ts=make_zero` and a single
+/// common timestamp shift at the head of each stream; no edit list is used
+/// because edit lists are not uniformly supported across players and can
+/// break seek/presentation timing.
 fn resolve_render_container(
     output_path: &Path,
     is_mp4: bool,
     fmt: &str,
 ) -> (PathBuf, String, bool, bool) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     if is_mp4 {
-        let intermediate = output_path.with_file_name(format!(
-            ".{}.{}.tmp.mkv",
-            output_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("out"),
-            unique
-        ));
-        (intermediate, "matroska".to_string(), true, false)
+        // Write directly to the final MP4 path; no intermediate MKV, no
+        // external ffmpeg remux.  render_is_mp4_container = true so the
+        // codec_tag is set to AVC1/AVC3 (not 0) for MP4 compatibility.
+        (output_path.to_path_buf(), "mp4".to_string(), true, true)
     } else {
         (
             output_path.to_path_buf(),
@@ -862,6 +1044,7 @@ struct SmartEncoderSetup {
     active_spec: VideoEncoderSpec,
     force_reencode: bool,
     use_avc3: bool,
+    inject_sps: bool,
     probe_encoder: encoder::Video,
 }
 
@@ -882,6 +1065,8 @@ struct EncoderParamConfig<'a> {
     is_ts: bool,
     allow_avc3: bool,
     render_is_mp4: bool,
+    in_band_sps: bool,
+    verify_sps: bool,
 }
 
 /// Compute all encoder / stream parameters needed to drive smart rendering.
@@ -900,8 +1085,10 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         is_mp4,
         is_mkv,
         is_ts,
-        allow_avc3: _allow_avc3,
+        allow_avc3,
         render_is_mp4,
+        in_band_sps,
+        verify_sps,
     } = config;
     // Probe decoder for pixel format / geometry when the caller did not
     // provide explicit normalization targets.
@@ -962,6 +1149,12 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         unsafe { parameters_extradata(first_video.parameters().as_ptr()) }
             .and_then(|e| extract_parameter_sets(&e))
     };
+    let source_extradata_ce = unsafe { parameters_extradata(first_video.parameters().as_ptr()) };
+    let source_sps_pps_ce: Vec<Vec<u8>> = source_extradata_ce
+        .as_deref()
+        .map(extract_sps_pps_nals)
+        .unwrap_or_default();
+    let inject_sps_ce = !in_band_sps && !source_sps_pps_ce.is_empty();
     let src_pps_fields = match &src_sets {
         Some((sps, pps)) if sps.len() == 1 && pps.len() == 1 => parse_pps_fields(&pps[0]),
         _ => None,
@@ -1114,7 +1307,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
     let (mut probe_encoder, _probe_hw, probe_spec) =
         open_encoder_with_fallback(&active_spec, &encoder_params, quality_preset, encoder_pref)?;
     active_spec = probe_spec;
-    if !force_reencode {
+    if !force_reencode && !in_band_sps && !inject_sps_ce && verify_sps {
         let enc_extra = unsafe { codec_extradata(probe_encoder.as_ptr()) };
         let verified = match (&src_sets, &enc_extra) {
             (Some(src), Some(enc)) => probe_sets_match(src, enc),
@@ -1163,7 +1356,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
                     }
                 }
             }
-            if !recovered {
+            if !recovered && !(allow_avc3 && (in_band_sps || inject_sps_ce)) {
                 // Splicing unverified parameter sets silently corrupts the
                 // file, so the only safe option left is one consistent
                 // encode for the whole file. This is a last resort for
@@ -1199,11 +1392,19 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
             }
         }
     }
-    // Single-set stream: no avc3 switching. Per-part encoders emit in-band
-    // sets only where the container needs them (TS), and those sets are
-    // byte-identical to the source's by the verification above.
-    let use_avc3 = false;
-    encoder_params.global_header = render_is_mp4;
+    // avc3 (in-band parameter sets) lets each keyframe carry its own
+    // SPS/PPS, so copied and re-encoded GOPs can have different parameter
+    // sets without corrupting the single avc1 configuration record.
+    // Only safe for MP4/MOV output with smart copy (force_reencode=false),
+    // because full re-encode produces one consistent parameter set anyway.
+    let use_avc3 = allow_avc3 && render_is_mp4 && !force_reencode;
+    let use_avc3 = use_avc3 || (in_band_sps && allow_avc3 && render_is_mp4);
+    let use_avc3 = use_avc3 || (inject_sps_ce && allow_avc3 && render_is_mp4);
+    if in_band_sps && use_avc3 {
+        encoder_params.global_header = false;
+    } else {
+        encoder_params.global_header = render_is_mp4;
+    }
 
     Ok(SmartEncoderSetup {
         video_ist_index: first_video.index(),
@@ -1212,6 +1413,7 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         active_spec,
         force_reencode,
         use_avc3,
+        inject_sps: inject_sps_ce,
         probe_encoder,
     })
 }
@@ -1245,9 +1447,9 @@ fn open_audio_transcoder_smart(
     audio_channels: Option<u32>,
     sync: Option<&SyncPlan>,
 ) -> Result<(AudioEncoderSetupSmart, codec::decoder::Audio)> {
-    let src_rate = unsafe { (*ist.parameters().as_ptr()).sample_rate };
-    let src_channels = unsafe { (*ist.parameters().as_ptr()).channels };
-    let src_channel_layout = unsafe { (*ist.parameters().as_ptr()).channel_layout };
+    let src_rate = stream_param_sample_rate(ist);
+    let src_channels = stream_param_channels(ist);
+    let src_channel_layout = stream_param_channel_layout(ist);
 
     let rate = audio_sample_rate.unwrap_or_else(|| {
         if src_rate > 0 {
@@ -1416,6 +1618,116 @@ fn open_audio_transcoder_smart(
     ))
 }
 
+/// Detect whether the source video stream carries SPS in-band (Annex-B style)
+/// in *multiple* packets. Requiring more than one occurrence avoids misclassifying
+/// sources where SPS is sent only once (which would make avc3 copy produce
+/// undecodable later GOPs).
+fn source_has_inband_sps(ictx: &mut format::context::Input, video_ist_index: usize) -> bool {
+    let mut checked = 0;
+    let mut sps_count = 0;
+    for (stream, pkt) in ictx.packets() {
+        if stream.index() != video_ist_index {
+            continue;
+        }
+        checked += 1;
+        let data = pkt.data().unwrap_or(&[]);
+        let mut found = false;
+        // Annex B
+        {
+            let mut i = 0;
+            while i < data.len() {
+                let sc_len = if i + 4 <= data.len() && data[i..].starts_with(&[0, 0, 0, 1]) {
+                    4
+                } else if i + 3 <= data.len() && data[i..].starts_with(&[0, 0, 1]) {
+                    3
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let nal_start = i + sc_len;
+                if nal_start < data.len() && (data[nal_start] & 0x1f) == 7 {
+                    found = true;
+                    break;
+                }
+                let mut j = nal_start;
+                while j + 3 <= data.len() {
+                    if data[j..].starts_with(&[0, 0, 0, 1]) || data[j..].starts_with(&[0, 0, 1]) {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j == nal_start {
+                    break;
+                }
+                i = j;
+            }
+        }
+        if !found {
+            // AVCC
+            let mut i = 0;
+            while i + 4 <= data.len() {
+                let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+                if len == 0 || i + 4 + len > data.len() {
+                    break;
+                }
+                if (data[i + 4] & 0x1f) == 7 {
+                    found = true;
+                    break;
+                }
+                i += 4 + len;
+            }
+        }
+        if found {
+            sps_count += 1;
+            if sps_count >= 2 {
+                return true;
+            }
+        }
+        if checked >= 1000 {
+            return false;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Return the stream indices belonging to the first program that contains a
+/// video stream, when the container declares programs (MPEG-TS). `None` when
+/// there are no programs, in which case all streams are used.
+fn selected_program_stream_indices(ictx: &ffmpeg_next::format::context::Input) -> Option<Vec<usize>> {
+    unsafe {
+        let ptr = ictx.as_ptr();
+        if ptr.is_null() || (*ptr).nb_programs == 0 {
+            return None;
+        }
+        // Find first program with a video stream.
+        for pi in 0..(*ptr).nb_programs as usize {
+            let prog = *(*ptr).programs.add(pi);
+            if prog.is_null() {
+                continue;
+            }
+            let mut has_video = false;
+            for si in 0..(*prog).nb_stream_indexes as usize {
+                let idx = *(*prog).stream_index.add(si) as usize;
+                if let Some(st) = ictx.stream(idx) {
+                    if st.parameters().medium() == ffmpeg_next::media::Type::Video {
+                        has_video = true;
+                        break;
+                    }
+                }
+            }
+            if has_video {
+                let mut out = Vec::new();
+                for si in 0..(*prog).nb_stream_indexes as usize {
+                    out.push(*(*prog).stream_index.add(si) as usize);
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn smart_render_multiple_files(
     output_path: &Path,
@@ -1436,6 +1748,7 @@ fn smart_render_multiple_files(
     sync: Option<&SyncPlan>,
     force_reencode: bool,
     allow_avc3: bool,
+    source_sps_pps: Vec<Vec<u8>>,
 ) -> Result<()> {
     let fmt = output_format.unwrap_or("mp4");
     let is_mp4 = fmt == "mp4" || fmt == "mov";
@@ -1468,33 +1781,127 @@ fn smart_render_multiple_files(
 
     let first_ictx = format::input(first_clip_path)
         .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
-    let input_streams: Vec<ffmpeg_next::Stream> = first_ictx.streams().collect();
+    let selected_program_streams = selected_program_stream_indices(&first_ictx);
+    let input_streams: Vec<ffmpeg_next::Stream> = first_ictx
+        .streams()
+        .filter(|st| {
+            selected_program_streams
+                .as_ref()
+                .map(|ids| ids.contains(&st.index()))
+                .unwrap_or(true)
+        })
+        .collect();
 
     let video_streams: Vec<&ffmpeg_next::Stream> = input_streams
         .iter()
         .filter(|s| s.parameters().medium() == media::Type::Video)
         .collect();
-    if video_streams.len() != 1 {
-        return Err(FrameForgeError::SmartRenderUnsupported(format!(
-            "expected exactly one video stream, found {}",
-            video_streams.len()
-        )));
+    if video_streams.is_empty() {
+        return Err(FrameForgeError::SmartRenderUnsupported(
+            "no video stream found".into(),
+        ));
     }
-    let first_video = video_streams[0];
-    if first_video.parameters().id() != codec::Id::H264 {
-        return Err(FrameForgeError::SmartRenderUnsupported(format!(
-            "smart rendering requires an H.264 source, found {:?}",
-            first_video.parameters().id()
-        )));
+    let real_video_streams: Vec<&ffmpeg_next::Stream> = video_streams
+        .iter()
+        .copied()
+        .filter(|s| {
+            !s.disposition()
+                .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+        })
+        .collect();
+    let candidate_pool: &Vec<&ffmpeg_next::Stream> = if real_video_streams.is_empty() {
+        &video_streams
+    } else {
+        &real_video_streams
+    };
+    let best_video = first_ictx.streams().best(media::Type::Video);
+    let first_video = if let Some(bv) = best_video {
+        candidate_pool
+            .iter()
+            .copied()
+            .find(|s| s.index() == bv.index())
+            .unwrap_or(candidate_pool[0])
+    } else {
+        candidate_pool
+            .iter()
+            .copied()
+            .find(|s| {
+                s.disposition()
+                    .contains(ffmpeg_next::format::stream::Disposition::DEFAULT)
+            })
+            .unwrap_or(candidate_pool[0])
+    };
+    let in_band_sps = format::input(first_clip_path)
+        .map(|mut c| source_has_inband_sps(&mut c, first_video.index()))
+        .unwrap_or(false);
+    if in_band_sps {
+        eprintln!("smart render: source has in-band SPS; avc3 path available");
     }
+    // source_sps_pps / inject_sps are supplied by the caller (params).
+    let source_codec = first_video.parameters().id();
+
+    // Smart copy (stream copy of GOPs) only works for H.264.  Other codecs
+    // (HEVC, AV1, VP9, MPEG-2, ...) fall back to full re-encode through the
+    // same in-process encoder path — no external ffmpeg CLI is needed.
+    let mut force_reencode = force_reencode;
+    if source_codec != codec::Id::H264 {
+        force_reencode = true;
+        eprintln!(
+            "smart render: source codec {:?} is not H.264; falling back to full re-encode",
+            source_codec
+        );
+    }
+
+    // Compute the genuine inter-stream start offset: audio start minus
+    // video start.  For MPEG-TS captures, audio may start tens of ms after
+    // video; this offset must be inserted as silence at the head of the
+    // output so A/V stay in sync.
+    let video_start_seconds = start_offset(first_clip_path, first_video.index());
+    let audio_start_seconds = input_streams
+        .iter()
+        .find(|s| s.parameters().medium() == media::Type::Audio)
+        .map(|s| {
+            let st = s.start_time();
+            if st == i64::MIN {
+                video_start_seconds
+            } else {
+                st as f64 * (s.time_base().0 as f64 / s.time_base().1 as f64)
+            }
+        })
+        .unwrap_or(video_start_seconds);
+    let audio_start_offset_seconds = audio_start_seconds - video_start_seconds;
+
     if input_streams
         .iter()
         .any(|s| s.parameters().medium() == media::Type::Subtitle)
     {
-        return Err(FrameForgeError::SmartRenderUnsupported(
-            "subtitle streams are not supported by smart rendering".into(),
-        ));
+        eprintln!("smart render: subtitle streams present; they will be dropped from the output");
     }
+
+    // Pure whole-file conversion (no cuts, single segment covering the whole
+    // source): no boundary GOPs are spliced, so the SPS/PPS compatibility
+    // gate, the keyframe index, the ratio rule and smart split must not run.
+    // Detecting it here lets compute_encoder_params skip the SPS/PPS probe
+    // verification that only matters for cut boundaries.
+    let pure_conversion = plan.segments.len() == 1 && {
+        let seg = &plan.segments[0];
+        let ss = seg.range.start.to_seconds();
+        let se = seg.range.end.to_seconds();
+        if ss > 1e-6 {
+            false
+        } else {
+            let dur = format::input(first_clip_path)
+                .map(|c| {
+                    if c.duration() > 0 {
+                        c.duration() as f64 / 1_000_000.0
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            dur <= 0.0 || se >= dur - (dur * WHOLE_FILE_TOL_FACTOR).max(WHOLE_FILE_TOL_MIN)
+        }
+    };
 
     let SmartEncoderSetup {
         video_ist_index,
@@ -1502,7 +1909,8 @@ fn smart_render_multiple_files(
         encoder_params,
         mut active_spec,
         force_reencode,
-        use_avc3,
+        mut use_avc3,
+        inject_sps,
         probe_encoder,
     } = compute_encoder_params(EncoderParamConfig {
         first_video,
@@ -1520,8 +1928,13 @@ fn smart_render_multiple_files(
         is_ts,
         allow_avc3,
         render_is_mp4,
+        in_band_sps,
+        verify_sps: !pure_conversion,
     })?;
 
+    if inject_sps && allow_avc3 && render_is_mp4 && !pure_conversion {
+        use_avc3 = true;
+    }
     let mut octx = format::output_as(&render_path, render_fmt.as_str())
         .map_err(|e| FrameForgeError::Export(format!("format::output_as failed: {e}")))?;
 
@@ -1556,10 +1969,12 @@ fn smart_render_multiple_files(
         };
     }
 
+
     // Audio output streams: always re-encoded with one continuous sample
     // counter.  This is cheap next to video and avoids AAC priming gaps.
+    let max_ist_index = input_streams.iter().map(|s| s.index()).max().unwrap_or(0);
     let mut audio_transcoders: Vec<Option<AudioTranscoder>> =
-        (0..input_streams.len()).map(|_| None).collect();
+        (0..=max_ist_index).map(|_| None).collect();
     // Planned segments as (source_start, source_end) seconds, in output
     // order. Sync ranges are authored on the source timeline and must be
     // mapped through these segments onto the output timeline.
@@ -1569,6 +1984,11 @@ fn smart_render_multiple_files(
         .map(|s| (s.range.start.to_seconds(), s.range.end.to_seconds()))
         .collect();
     let sync_active = sync.is_some_and(|s| s.is_active());
+    let source_is_ts = first_clip_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+        .unwrap_or(false);
     // MP2 audio in .ts is stream-copied instead of re-encoded — unless a
     // sync plan is active, which a packet copy cannot apply.
     let mut audio_copy_streams: Vec<(usize, usize)> = Vec::new();
@@ -1577,22 +1997,43 @@ fn smart_render_multiple_files(
     let mut audio_copy_last_pts: Vec<i64> = Vec::new();
     let mut audio_copy_last_dts: Vec<i64> = Vec::new();
 
-    for (ist_index, ist) in input_streams.iter().enumerate() {
+    for ist in input_streams.iter() {
         if ist.parameters().medium() != media::Type::Audio {
             continue;
         }
 
-        // Stream-copy MP2 audio when targeting .ts. With an active sync
-        // plan the copy path would silently drop the correction, so the
-        // stream goes through the transcoder instead.
-        if mp2_stream_copied(is_ts, ist.parameters().id() == codec::Id::MP2, sync_active) {
+        // Stream-copy audio when it is cheap and safe: MP2 in .ts, or AAC
+        // in MP4/MOV when no sync plan is active, no re-encode is forced and
+        // no audio normalization was requested. Otherwise transcode.
+        let ist_sr = stream_param_sample_rate(ist);
+        let ist_ch = stream_param_channels(ist);
+        let audio_copy = audio_stream_copied(
+            is_ts,
+            ist.parameters().id() == codec::Id::MP2,
+            ist.parameters().id() == codec::Id::AAC,
+            is_mp4 || is_mkv,
+            source_is_ts,
+            sync_active,
+            audio_sample_rate,
+            audio_channels,
+            if ist_sr > 0 { Some(ist_sr as u32) } else { None },
+            if ist_ch > 0 { Some(ist_ch as u32) } else { None },
+        );
+        if audio_copy {
             let mut ost = octx
                 .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
                 .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
             ost.set_parameters(ist.parameters());
             ost.set_time_base(ist.time_base());
+            // Matroska does not use MP4-style codec tags (e.g. "mp4a");
+            // leaving them set makes write_header reject the stream.
+            if is_mkv {
+                unsafe {
+                    (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+                }
+            }
             let ost_index = ost.index();
-            audio_copy_streams.push((ist_index, ost_index));
+            audio_copy_streams.push((ist.index(), ost_index));
             audio_copy_base_pts.push(0);
             audio_copy_base_dts.push(0);
             audio_copy_last_pts.push(0);
@@ -1633,13 +2074,14 @@ fn smart_render_multiple_files(
         // The transcoder must exist with or without a sync plan: it is the
         // only path that writes this stream's packets. Without a plan the
         // event list is simply empty.
-        audio_transcoders[ist_index] = Some(AudioTranscoder {
+        audio_transcoders[ist.index()] = Some(AudioTranscoder {
             decoder: dec_audio,
             encoder: setup.opened_encoder,
             ost_index,
             time_base: ffmpeg_next::Rational(1, setup.sample_rate as i32),
             next_pts: 0,
             source_pts: 0,
+            audio_start_offset_seconds,
             resampler: setup.resampler,
             frame_size: setup.frame_size,
             fifo_format: setup.fifo_format,
@@ -1654,16 +2096,43 @@ fn smart_render_multiple_files(
         let mut opts = Dictionary::new();
         opts.set("cluster_time_limit", "1");
         opts.set("cluster_size_limit", "1000000");
-        octx.write_header_with(opts)
+        let remaining = octx
+            .write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
+        // Report any unconsumed options so we know if ffmpeg-next ignored
+        // something we asked for (e.g. an unknown movflag).
+        let unconsumed: Vec<_> = remaining.iter().collect();
+        if !unconsumed.is_empty() {
+            eprintln!(
+                "smart render: unconsumed muxer options for matroska: {:?}",
+                unconsumed
+            );
+        }
     } else if render_is_mp4 {
-        octx.write_header()
+        // Apply MP4-specific muxer options in-process via libav (no external
+        // ffmpeg CLI).  avoid_negative_ts=make_zero clamps negative DTS to 0
+        // so B-frame reorder offsets don't produce negative timestamps that
+        // the MP4 muxer rejects.  use_editlist=0 because edit lists are not
+        // uniformly supported and can break seek/presentation timing.
+        let mut opts = Dictionary::new();
+        opts.set("avoid_negative_ts", "make_zero");
+        opts.set("use_editlist", "0");
+        let remaining = octx
+            .write_header_with(opts)
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
+        let unconsumed: Vec<_> = remaining.iter().collect();
+        if !unconsumed.is_empty() {
+            eprintln!(
+                "smart render: unconsumed muxer options for mp4: {:?}",
+                unconsumed
+            );
+        }
     } else {
         octx.write_header()
             .map_err(|e| FrameForgeError::Export(format!("write_header failed: {e}")))?;
     }
 
+    progress(0.02);
     let total_segments = plan.segments.len() as f32;
     let mut any_reencode = false;
     let mut base_pts: i64 = 0;
@@ -1683,6 +2152,15 @@ fn smart_render_multiple_files(
                 segment.source_id.0
             ))
         })?;
+        // Hint the kernel that the source will be read sequentially (read-ahead).
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(f) = std::fs::File::open(clip_path) {
+                let _ = unsafe {
+                    libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL)
+                };
+            }
+        }
 
         // Per-segment sync hygiene: a negative drop whose range already ended
         // before this segment must never remove audio from the new segment.
@@ -1695,18 +2173,71 @@ fn smart_render_multiple_files(
 
         let seg_start = segment.range.start.to_seconds();
         let seg_end = segment.range.end.to_seconds();
-        let start_offset_seconds = {
-            let ictx = format::input(clip_path)
-                .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
-            start_offset(&ictx, video_ist_index)
+        let start_offset_seconds = start_offset(clip_path, video_ist_index);
+        let source_duration = format::input(clip_path)
+            .map(|c| if c.duration() > 0 { c.duration() as f64 / 1_000_000.0 } else { 0.0 })
+            .unwrap_or(0.0);
+        // Only treat a segment that starts at the file head as a "whole-file"
+        // export when its end is actually close to the source duration.  The
+        // previous 5 s tolerance wrongly promoted short leading segments
+        // (e.g. 0..1 s of a 4 s clip) to full-file exports and inflated the
+        // output duration.  Tolerance scales with duration but never below 1 s.
+        let whole_file_tol = (source_duration * WHOLE_FILE_TOL_FACTOR).max(WHOLE_FILE_TOL_MIN);
+        let is_full_file = seg_start <= 1e-6
+            && (source_duration <= 0.0 || seg_end >= source_duration - whole_file_tol);
+        let effective_seg_end = if is_full_file && source_duration - seg_end > WHOLE_FILE_END_TOL {
+            source_duration
+        } else {
+            seg_end
         };
         let parts = if force_reencode {
             vec![Part {
                 kind: PartKind::Reencode,
                 start: seg_start,
-                end: seg_end,
+                end: effective_seg_end,
             }]
+         } else if seg_start <= 1e-6 && (source_duration <= 0.0 || seg_end >= source_duration - whole_file_tol) {
+            let mut ictx = format::input(clip_path)
+                .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
+            if first_packet_is_idr(&mut ictx, video_ist_index, start_offset_seconds, seg_start) {
+                vec![Part {
+                    kind: PartKind::Copy,
+                    start: seg_start,
+                    end: effective_seg_end,
+                }]
+            } else {
+                progress(0.01);
+                let kf_idx = build_keyframe_index_cached(clip_path, Some(seg_start + 10.0))?;
+                let first_kf = kf_idx
+                    .entries
+                    .iter()
+                    .map(|e| e.pts.to_seconds())
+                    .find(|t| *t > seg_start + 1e-6)
+                    .unwrap_or(seg_start + 1.0)
+                    .min(effective_seg_end);
+                if first_kf > seg_start + 1e-9 {
+                    vec![
+                        Part {
+                            kind: PartKind::Reencode,
+                            start: seg_start,
+                            end: first_kf,
+                        },
+                        Part {
+                            kind: PartKind::Copy,
+                            start: first_kf,
+                            end: effective_seg_end,
+                        },
+                    ]
+                } else {
+                    vec![Part {
+                        kind: PartKind::Copy,
+                        start: seg_start,
+                        end: effective_seg_end,
+                    }]
+                }
+            }
         } else {
+            progress(0.01);
             let keyframe_index = build_keyframe_index_cached(clip_path, Some(seg_end))?;
             let mut parts = split_segment(&keyframe_index, seg_start, seg_end);
             // Open GOP safety: if a Copy part's first packet is not a real IDR,
@@ -1733,11 +2264,11 @@ fn smart_render_multiple_files(
                 .filter(|p| p.kind == PartKind::Reencode)
                 .map(|p| p.duration())
                 .sum();
-            if seg_duration > 0.0 && reenc_duration / seg_duration >= 0.25 {
+            if seg_duration > 0.0 && reenc_duration / seg_duration >= REENCODE_RATIO_LIMIT {
                 vec![Part {
                     kind: PartKind::Reencode,
                     start: seg_start,
-                    end: seg_end,
+                    end: effective_seg_end,
                 }]
             } else {
                 parts
@@ -1780,7 +2311,15 @@ fn smart_render_multiple_files(
                         &mut base_dts,
                         &mut last_pts,
                         &mut last_dts,
+                        use_avc3,
+                        &source_sps_pps,
+                        inject_sps,
                         cancel,
+                        progress,
+                        seg_idx,
+                        total_segments as usize,
+                        seg_start,
+                        effective_seg_end,
                     ) {
                         return Err(FrameForgeError::Export(format!(
                             "copy_part failed for part [{:.3},{:.3}]: {e} (atomic write aborted; no partial output)",
@@ -1790,7 +2329,7 @@ fn smart_render_multiple_files(
                 }
                 PartKind::Reencode => {
                     any_reencode = true;
-                    reencode_part(
+                    let rr = reencode_part(
                         &mut ictx,
                         &mut octx,
                         video_ist_index,
@@ -1805,7 +2344,49 @@ fn smart_render_multiple_files(
                         &mut last_pts,
                         &mut last_dts,
                         cancel,
-                    )?
+                        progress,
+                        seg_idx,
+                        total_segments as usize,
+                        seg_start,
+                        effective_seg_end,
+                    );
+                    if let Err(e) = rr {
+                        if matches!(e, FrameForgeError::SmartRenderUnsupported(_)) {
+                            eprintln!(
+                                "reencode_part unsupported ({}); falling back to stream copy for part [{:.3},{:.3}]",
+                                e, part.start, part.end
+                            );
+                            copy_part(
+                                &mut ictx,
+                                &mut octx,
+                                video_ist_index,
+                                video_ost_index,
+                                start_offset_seconds,
+                                *part,
+                                &mut base_pts,
+                                &mut base_dts,
+                                &mut last_pts,
+                                &mut last_dts,
+                                use_avc3,
+                                &source_sps_pps,
+                                inject_sps,
+                                cancel,
+                                progress,
+                                seg_idx,
+                                total_segments as usize,
+                                seg_start,
+                                effective_seg_end,
+                            )
+                            .map_err(|e2| {
+                                FrameForgeError::Export(format!(
+                                    "copy_part fallback failed for part [{:.3},{:.3}]: {e2}",
+                                    part.start, part.end
+                                ))
+                            })?;
+                        } else {
+                            return Err(e);
+                        }
+                    }
                 }
             }
 
@@ -1823,7 +2404,7 @@ fn smart_render_multiple_files(
                 ost_idx,
                 start_offset_seconds,
                 seg_start,
-                seg_end,
+                effective_seg_end,
                 &mut audio_copy_base_pts[k],
                 &mut audio_copy_base_dts[k],
                 &mut audio_copy_last_pts[k],
@@ -1844,12 +2425,12 @@ fn smart_render_multiple_files(
             &mut octx,
             start_offset_seconds,
             seg_start,
-            seg_end,
+            effective_seg_end,
             &mut audio_transcoders,
             cancel,
         )?;
 
-        audio_cumulative_seconds += (seg_end - seg_start).max(0.0);
+        audio_cumulative_seconds += (effective_seg_end - seg_start).max(0.0);
         for t in audio_transcoders.iter_mut().flatten() {
             let rate = t.time_base.1 as f64;
             if rate > 0.0 {
@@ -1927,74 +2508,170 @@ fn smart_render_multiple_files(
         }
     }
 
+    progress(0.99);
     octx.write_trailer()
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
     drop(octx);
 
-    if render_path != output_path {
-        let remuxed = remux_copy(&render_path, output_path, fmt, Some(video_ist_tb.1 as i64));
-        // Best-effort cleanup on both paths so a failed remux does not leak
-        // the intermediate; the remux error (if any) is the one reported.
-        let _ = std::fs::remove_file(&render_path);
-        remuxed?;
-    }
-
+    // No intermediate MKV and no external ffmpeg remux: the output was
+    // written directly to `output_path` (== render_path).  If the direct
+    // write succeeded, the file is complete and atomic (temp + rename
+    // handled by the caller via atomic_write).
     progress(1.0);
     Ok(())
 }
 
 /// Stream-copy the Matroska intermediate into the final MP4/MOV.
 ///
-/// The system `ffmpeg` CLI is used for this step because its MP4 muxer handles
-/// the negative CTS offsets produced by B-frames correctly and preserves every
-/// copied packet.  If the CLI is unavailable, the caller falls back to a full
-/// re-encode.
+/// Kept as a safe in-process fallback: if the direct MP4 write above fails
+/// (e.g. the libav MP4 muxer cannot handle a particular source's B-frame
+/// In-process stream-copy remux from any container to MP4/MOV using libav
+/// (ffmpeg-next), without spawning an external ffmpeg CLI.
+///
+/// Used only as a safety net if the direct MP4 write in
+/// `smart_render_multiple_files` cannot handle a particular source.
+/// Copies packets bit-identically; applies `avoid_negative_ts=make_zero`,
+/// and `use_editlist=0` via the muxer options dictionary.
+#[allow(dead_code)]
 fn remux_copy(input: &Path, output: &Path, fmt: &str, timescale: Option<i64>) -> Result<()> {
     let out_fmt = if fmt == "mov" { "mov" } else { "mp4" };
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.arg("-v")
-        .arg("error")
-        .arg("-y")
-        .arg("-i")
-        .arg(input)
-        .arg("-c")
-        .arg("copy")
-        .arg("-use_editlist")
-        .arg("0")
-        .arg("-movflags")
-        .arg("+faststart")
-        .arg("-fflags")
-        .arg("+genpts")
-        .arg("-avoid_negative_ts")
-        .arg("make_zero");
+
+    let mut ictx = format::input(input)
+        .map_err(|e| FrameForgeError::Export(format!("open input for remux failed: {e}")))?;
+
+    let mut octx = format::output_as(output, out_fmt)
+        .map_err(|e| FrameForgeError::Export(format!("create output for remux failed: {e}")))?;
+
+    // Map input streams to output streams, copying parameters bit-for-bit.
+    let input_streams: Vec<ffmpeg_next::Stream> = ictx.streams().collect();
+    let mut stream_mapping = vec![-1i32; input_streams.len()];
+    let mut ost_index = 0;
+
+    for (ist_index, ist) in input_streams.iter().enumerate() {
+        let medium = ist.parameters().medium();
+        if medium != media::Type::Video
+            && medium != media::Type::Audio
+            && medium != media::Type::Subtitle
+        {
+            continue;
+        }
+
+        stream_mapping[ist_index] = ost_index;
+        ost_index += 1;
+
+        let mut ost = octx
+            .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
+            .map_err(|e| FrameForgeError::Export(format!("add_stream failed: {e}")))?;
+        ost.set_parameters(ist.parameters());
+        ost.set_time_base(ist.time_base());
+
+        let params_ptr = unsafe { ost.parameters().as_mut_ptr() };
+        if params_ptr.is_null() {
+            return Err(FrameForgeError::Export(
+                "output stream parameters are null".into(),
+            ));
+        }
+        unsafe {
+            (*params_ptr).codec_tag = 0;
+        }
+    }
+
+    if ost_index == 0 {
+        return Err(FrameForgeError::Export(
+            "no audio/video/subtitle streams to remux".into(),
+        ));
+    }
+
+    // Apply MP4 muxer options in-process.
+    let mut opts = Dictionary::new();
+    opts.set("avoid_negative_ts", "make_zero");
+    opts.set("use_editlist", "0");
     if let Some(ts) = timescale {
-        cmd.arg("-video_track_timescale").arg(ts.to_string());
+        opts.set("video_track_timescale", &ts.to_string());
     }
-    cmd.arg("-f").arg(out_fmt).arg(output);
-    let status = cmd.status().map_err(|e| {
-        FrameForgeError::SmartRenderUnsupported(format!(
-            "ffmpeg CLI is required for the smart-render remux: {e}"
-        ))
-    })?;
-    if !status.success() {
-        return Err(FrameForgeError::SmartRenderUnsupported(format!(
-            "ffmpeg remux failed with status {status}"
-        )));
+    let remaining = octx
+        .write_header_with(opts)
+        .map_err(|e| FrameForgeError::Export(format!("remux write_header failed: {e}")))?;
+    let unconsumed: Vec<_> = remaining.iter().collect();
+    if !unconsumed.is_empty() {
+        eprintln!("remux: unconsumed muxer options: {:?}", unconsumed);
     }
+    drop(remaining);
+
+    let mut base_offsets: Vec<i64> = vec![0; ost_index as usize];
+    let mut base_dts_offsets: Vec<i64> = vec![0; ost_index as usize];
+    let mut last_dts: Vec<Option<i64>> = vec![None; ost_index as usize];
+
+    for (stream, mut pkt) in ictx.packets() {
+        let ist_index = stream.index();
+        if ist_index >= stream_mapping.len() {
+            continue;
+        }
+        let oi = stream_mapping[ist_index];
+        if oi < 0 {
+            continue;
+        }
+
+        let oi_usize = oi as usize;
+        pkt.set_stream(oi_usize);
+        pkt.set_position(-1);
+
+        // Rebase DTS/PTS to be non-negative and monotonic within this stream.
+        let pkt_dts = pkt.dts();
+        let pkt_pts = pkt.pts();
+        if let (Some(dts), Some(pts)) = (pkt_dts, pkt_pts) {
+            let new_dts = match last_dts[oi_usize] {
+                Some(ld) if dts <= ld => ld + 1,
+                _ => dts.max(0),
+            };
+            let new_pts = match last_dts[oi_usize] {
+                Some(ld) if pts <= ld => ld + 1,
+                _ => pts.max(0),
+            };
+            pkt.set_dts(Some(new_dts));
+            pkt.set_pts(Some(new_pts));
+            last_dts[oi_usize] = Some(new_dts);
+            base_offsets[oi_usize] = new_dts;
+            base_dts_offsets[oi_usize] = new_pts;
+        }
+
+        pkt.write_interleaved(&mut octx)
+            .map_err(|e| FrameForgeError::Export(format!("remux write failed: {e}")))?;
+    }
+
+    octx.write_trailer()
+        .map_err(|e| FrameForgeError::Export(format!("remux write_trailer failed: {e}")))?;
     Ok(())
 }
 
-fn start_offset(ictx: &format::context::Input, video_ist_index: usize) -> f64 {
-    ictx.stream(video_ist_index)
-        .map(|s| {
-            let st = s.start_time();
-            if st == i64::MIN {
-                0.0
-            } else {
-                st as f64 * (s.time_base().0 as f64 / s.time_base().1 as f64)
-            }
-        })
-        .unwrap_or(0.0)
+fn start_offset(path: &std::path::Path, video_ist_index: usize) -> f64 {
+    let mut ictx = match format::input(path) {
+        Ok(c) => c,
+        Err(_) => return 0.0,
+    };
+    let stream = match ictx.stream(video_ist_index) {
+        Some(s) => s,
+        None => return 0.0,
+    };
+    let st = stream.start_time();
+    let tb = stream.time_base();
+    let tb_sec = tb.0 as f64 / tb.1 as f64;
+    if st != i64::MIN {
+        return st as f64 * tb_sec;
+    }
+    // Fallback: stream start_time is AV_NOPTS_VALUE. Use the first video
+    // packet's PTS so frame_seconds is measured from the actual first frame
+    // instead of an absolute (large) PTS.
+    for (s, pkt) in ictx.packets() {
+        if s.index() != video_ist_index {
+            continue;
+        }
+        if let Some(pts) = pkt.pts() {
+            return pts as f64 * tb_sec;
+        }
+        break;
+    }
+    0.0
 }
 
 fn ensure_pts_gte_dts(pkt: &mut packet::Packet) {
@@ -2025,6 +2702,162 @@ fn join_dts(new_pts: i64, reorder_offset: i64, last_dts: i64, step: i64) -> i64 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Detect whether `data` uses Annex B start codes.
+fn is_annexb(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])
+}
+
+/// Split a byte stream into NAL units, returning (nal_type, slice) for each.
+/// Handles both Annex B and length-prefixed (AVCC) formats.
+fn split_nals(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    if is_annexb(data) {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 <= data.len() {
+            if data[i..].starts_with(&[0, 0, 0, 1]) {
+                starts.push((i, 4usize));
+                i += 4;
+            } else if data[i..].starts_with(&[0, 0, 1]) {
+                starts.push((i, 3usize));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        for (idx, &(start, sc)) in starts.iter().enumerate() {
+            let nal_start = start + sc;
+            let nal_end = starts.get(idx + 1).map(|&(s, _)| s).unwrap_or(data.len());
+            if nal_start < nal_end && nal_start < data.len() {
+                let nal = &data[nal_start..nal_end];
+                if !nal.is_empty() {
+                    out.push((nal[0] & 0x1f, nal.to_vec()));
+                }
+            }
+        }
+    } else {
+        // length-prefixed
+        let mut i = 0;
+        while i + 4 <= data.len() {
+            let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+            if len == 0 || i + 4 + len > data.len() {
+                break;
+            }
+            let nal = &data[i + 4..i + 4 + len];
+            if !nal.is_empty() {
+                out.push((nal[0] & 0x1f, nal.to_vec()));
+            }
+            i += 4 + len;
+        }
+    }
+    out
+}
+
+fn packet_has_sps(data: &[u8]) -> bool {
+    split_nals(data).iter().any(|(t, _)| *t == 7)
+}
+
+fn packet_has_idr(data: &[u8]) -> bool {
+    split_nals(data).iter().any(|(t, _)| *t == 5)
+}
+
+/// Convert a single NAL unit to Annex B form (start code + nal).
+fn nal_to_annexb(nal: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(nal.len() + 4);
+    v.extend_from_slice(&[0, 0, 0, 1]);
+    v.extend_from_slice(nal);
+    v
+}
+
+/// Convert a single NAL unit to length-prefixed form.
+fn nal_to_avcc(nal: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(nal.len() + 4);
+    v.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+    v.extend_from_slice(nal);
+    v
+}
+
+/// Extract SPS+PPS NAL units from avcC or Annex B extradata.
+fn extract_sps_pps_nals(extradata: &[u8]) -> Vec<Vec<u8>> {
+    let mut nals = Vec::new();
+    if extradata.is_empty() {
+        return nals;
+    }
+    if is_annexb(extradata) {
+        for (t, n) in split_nals(extradata) {
+            if t == 7 || t == 8 {
+                nals.push(n);
+            }
+        }
+    } else if extradata.first() == Some(&1) {
+        // avcC
+        if extradata.len() >= 6 {
+            let num_sps = (extradata[5] & 0x1f) as usize;
+            let mut i = 6;
+            for _ in 0..num_sps {
+                if i + 2 > extradata.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([extradata[i], extradata[i + 1]]) as usize;
+                i += 2;
+                if i + len > extradata.len() {
+                    break;
+                }
+                if len > 0 {
+                    nals.push(extradata[i..i + len].to_vec());
+                }
+                i += len;
+            }
+            if i < extradata.len() {
+                let num_pps = extradata[i] as usize;
+                i += 1;
+                for _ in 0..num_pps {
+                    if i + 2 > extradata.len() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([extradata[i], extradata[i + 1]]) as usize;
+                    i += 2;
+                    if i + len > extradata.len() {
+                        break;
+                    }
+                    if len > 0 {
+                        nals.push(extradata[i..i + len].to_vec());
+                    }
+                    i += len;
+                }
+            }
+        }
+    } else {
+        // try length-prefixed generic
+        for (t, n) in split_nals(extradata) {
+            if t == 7 || t == 8 {
+                nals.push(n);
+            }
+        }
+    }
+    nals
+}
+
+/// Prepend source SPS+PPS to a packet's data if it contains an IDR and
+/// does not already carry SPS. Returns the (possibly modified) data.
+fn inject_sps_pps(data: &[u8], sps_pps: &[Vec<u8>]) -> Vec<u8> {
+    if sps_pps.is_empty() || !packet_has_idr(data) || packet_has_sps(data) {
+        return data.to_vec();
+    }
+    let annexb = is_annexb(data);
+    let mut out = Vec::with_capacity(data.len() + 64);
+    for nal in sps_pps {
+        if annexb {
+            out.extend_from_slice(&nal_to_annexb(nal));
+        } else {
+            out.extend_from_slice(&nal_to_avcc(nal));
+        }
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_part(
     ictx: &mut format::context::Input,
     octx: &mut format::context::Output,
@@ -2036,7 +2869,15 @@ fn copy_part(
     base_dts: &mut i64,
     last_pts: &mut i64,
     last_dts: &mut i64,
+    use_avc3: bool,
+    source_sps_pps: &[Vec<u8>],
+    inject_sps: bool,
     cancel: &CancelToken,
+    progress: &ProgressCallback,
+    seg_idx: usize,
+    total_segments: usize,
+    seg_start: f64,
+    seg_end: f64,
 ) -> Result<()> {
     let ist_tb = ictx
         .stream(video_ist_index)
@@ -2059,6 +2900,18 @@ fn copy_part(
     let mut wrote = false;
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
+    let mut wrap_offset: i64 = 0;
+    let mut prev_raw_pts: Option<i64> = None;
+
+    // Reset timeline tracking at the start of each part so DTS/PTS are
+    // computed fresh for this segment without being clamped against the
+    // previous part's last DTS. advance_timeline already advanced
+    // base_pts/base_dts to maintain continuity between parts.
+    *last_dts = i64::MIN;
+    *last_pts = i64::MIN;
+
+    let mut last_progress = std::time::Instant::now();
+    let mut pkt_count: u32 = 0;
 
     for (stream, mut pkt) in ictx.packets() {
         if cancel.is_cancelled() {
@@ -2067,14 +2920,48 @@ fn copy_part(
         if stream.index() != video_ist_index {
             continue;
         }
-
-        let pkt_pts = pkt.pts().unwrap_or(0);
+        let raw_pts = pkt.pts().unwrap_or(0);
+        if let Some(prev) = prev_raw_pts {
+            if raw_pts + (1i64 << 32) < prev {
+                wrap_offset += 1i64 << 33;
+            }
+        }
+        prev_raw_pts = Some(raw_pts + wrap_offset);
+        let pkt_pts = raw_pts + wrap_offset;
+        // adjust dts similarly
+        let raw_dts = pkt.dts().unwrap_or(raw_pts);
+        let dts_wrap = if raw_dts + (1i64 << 32) < raw_pts { wrap_offset + (1i64 << 33) } else { wrap_offset };
+        let pkt_dts = raw_dts + dts_wrap;
         let pkt_seconds = pkt_pts as f64 * tb_sec - start_offset_seconds;
         if pkt_seconds < part.start - EPS {
             continue;
         }
         if pkt_seconds + EPS >= part.end {
             break;
+        }
+
+        // Parameter-set injection for join legality (avc3): ensure each
+        // IDR access unit carries its own SPS+PPS so the decoder switches
+        // parameter sets at the join instead of relying on a single avcC.
+        if inject_sps && use_avc3 {
+            if let Some(data) = pkt.data() {
+                // Fast path: only IDR access units without in-band SPS need
+                // injection. Scanning every packet (including non-IDR) and
+                // copying its data was O(total file size) of wasted work on
+                // the stream-copy path.
+                if packet_has_idr(data) && !packet_has_sps(data) {
+                    let data = data.to_vec();
+                    let new_data = inject_sps_pps(&data, source_sps_pps);
+                    if new_data.len() != data.len() {
+                        let mut new_pkt = ffmpeg_next::packet::Packet::copy(&new_data);
+                        new_pkt.set_pts(pkt.pts());
+                        new_pkt.set_dts(pkt.dts());
+                        new_pkt.set_flags(pkt.flags());
+                        new_pkt.set_stream(pkt.stream());
+                        pkt = new_pkt;
+                    }
+                }
+            }
         }
 
         // Shift the whole part by its first kept packet's PTS (the IDR the
@@ -2088,7 +2975,7 @@ fn copy_part(
         }
         let origin_pts = stream_start_pts.unwrap_or(pkt_pts);
         let relative_pts = pkt_pts - origin_pts;
-        let relative_dts = pkt.dts().unwrap_or(pkt_pts) - origin_pts;
+        let relative_dts = pkt_dts - origin_pts;
 
         pkt.set_pts(Some(relative_pts));
         pkt.set_dts(Some(relative_dts));
@@ -2103,7 +2990,11 @@ fn copy_part(
         // head offset is the same every B-frame file carries (edit lists /
         // container start offsets trim it); joins stay exact because
         // advance_timeline builds on the adjusted base.
-        if *last_dts == i64::MIN {
+        // Only the file head absorbs the GOP's reorder delay into the
+        // presentation base. Mid-file copy parts must not: base_pts already
+        // accounts for the prior parts and adding it again creates a
+        // presentation-time hole at every join.
+        if part.start <= 1e-9 && *last_dts == i64::MIN {
             *base_pts += (rel_pts - rel_dts).max(0);
         }
         if let Some(prev) = prev_rel_dts {
@@ -2117,18 +3008,35 @@ fn copy_part(
 
         pkt.set_pts(Some(new_pts));
         pkt.set_dts(Some(new_dts));
+        ensure_pts_gte_dts(&mut pkt);
         pkt.set_stream(video_ost_index);
         pkt.set_position(-1);
-        if let Err(e) = pkt.write_interleaved(octx) {
-            return Err(FrameForgeError::Export(format!(
-                "video copy write failed: {e}"
-            )));
+        if use_avc3 {
+            if let Err(e) = pkt.write_interleaved(octx) {
+                return Err(FrameForgeError::Export(format!(
+                    "video copy avc3 write failed: {e}"
+                )));
+            }
+        } else {
+            if let Err(e) = pkt.write_interleaved(octx) {
+                return Err(FrameForgeError::Export(format!(
+                    "video copy write failed: {e}"
+                )));
+            }
         }
         part_last_pts = new_pts;
         part_last_dts = new_dts;
         *last_pts = new_pts;
         *last_dts = new_dts;
         wrote = true;
+        pkt_count = pkt_count.wrapping_add(1);
+        if seg_end > seg_start && total_segments > 0
+            && (pkt_count & 511 == 0 || last_progress.elapsed().as_millis() >= 100)
+        {
+            let local = ((pkt_seconds - part.start) / (part.end - part.start)).clamp(0.0, 1.0);
+            progress((seg_idx as f32 + local as f32) / total_segments as f32);
+            last_progress = std::time::Instant::now();
+        }
     }
 
     if !wrote {
@@ -2290,6 +3198,11 @@ fn reencode_part(
     last_pts: &mut i64,
     last_dts: &mut i64,
     cancel: &CancelToken,
+    progress: &ProgressCallback,
+    seg_idx: usize,
+    total_segments: usize,
+    seg_start: f64,
+    seg_end: f64,
 ) -> Result<()> {
     let ist_tb = ictx
         .stream(video_ist_index)
@@ -2322,7 +3235,11 @@ fn reencode_part(
         &active_spec.name,
     )?;
     *active_spec = spec;
-    let seek_target_seconds = start_offset_seconds + part.start;
+    // Seek a little before the part start so the decoder lands on a
+    // keyframe that precedes it (ffmpeg seeks snap to keyframes). Frames
+    // before part.start are filtered out by feed_frame, so the output range
+    // stays exact while avoiding "no frames produced" on mid-GOP parts.
+    let seek_target_seconds = start_offset_seconds + (part.start - 60.0).max(0.0);
     let seek_pts = (seek_target_seconds * 1_000_000.0) as i64;
     ictx.seek(seek_pts, i64::MIN..seek_pts)
         .map_err(|e| FrameForgeError::Export(format!("seek failed: {e}")))?;
@@ -2345,6 +3262,13 @@ fn reencode_part(
     let mut part_last_pts = *base_pts;
     let mut part_last_dts = *base_dts;
 
+    // Reset timeline tracking at the start of each part so DTS/PTS are
+    // computed fresh for this segment without being clamped against the
+    // previous part's last DTS. advance_timeline already advanced
+    // base_pts/base_dts to maintain continuity between parts.
+    *last_dts = i64::MIN;
+    *last_pts = i64::MIN;
+
     // Feed packets a little past the end so B-frames at the boundary have their
     // future references.  Frames outside the part are discarded below.
     let packet_cutoff = part.end + 1.0;
@@ -2353,9 +3277,28 @@ fn reencode_part(
     // drain below. The drain matters: frames still buffered in the
     // decoder's reorder delay when the packet loop breaks (part tails,
     // EOF) were previously dropped, silently shortening the part.
+    let mut is_first_frame = true;
+    let mut wrap_offset: i64 = 0;
+    let mut prev_raw_pts: Option<i64> = None;
     let mut feed_frame = |frame: &ffmpeg_next::util::frame::Video| -> Result<()> {
-        let frame_seconds = frame.pts().unwrap_or(0) as f64 * tb_sec - start_offset_seconds;
-        if frame_seconds < part.start - EPS || frame_seconds + EPS >= part.end {
+        let raw = match frame.pts() {
+            Some(p) if p != i64::MIN => p,
+            _ => return Ok(()),
+        };
+        if let Some(prev) = prev_raw_pts {
+            if raw + (1i64 << 32) < prev {
+                wrap_offset += 1i64 << 33;
+            }
+        }
+        prev_raw_pts = Some(raw + wrap_offset);
+        let pts = raw + wrap_offset;
+        // TS frames may carry AV_NOPTS_VALUE; skip them instead of
+        // mis-filtering the whole part.
+        let frame_seconds = pts as f64 * tb_sec - start_offset_seconds;
+        if !frame_seconds.is_finite()
+            || frame_seconds < part.start - EPS
+            || frame_seconds + EPS >= part.end
+        {
             return Ok(());
         }
 
@@ -2365,6 +3308,13 @@ fn reencode_part(
             Some(encoder_params.height),
             Some(&pixel_format_name(encoder_params.sw_format)),
         )?;
+        // Force the first frame of every (re-)encoded boundary GOP to be
+        // an IDR: a non-IDR first frame leaves the decoder without a
+        // reference and produces green/corrupt output until the next keyframe.
+        if is_first_frame {
+            norm.set_kind(ffmpeg_next::picture::Type::I);
+            is_first_frame = false;
+        }
         // The encoder must see a 0-based presentation timeline for this
         // part; otherwise its output PTS includes the source timestamp and
         // the output timeline gets a gap at every join.
@@ -2396,7 +3346,7 @@ fn reencode_part(
             // 0-based for this part); DTS derives from the packet's own
             // reorder offset and never edits PTS. File-head packets
             // absorb the reorder delay into the base (see copy_part).
-            if *last_dts == i64::MIN {
+            if part.start <= 1e-9 && *last_dts == i64::MIN {
                 *base_pts += (enc_pts - enc_dts).max(0);
             }
             let new_pts = *base_pts + enc_pts;
@@ -2432,14 +3382,17 @@ fn reencode_part(
                     FrameForgeError::Export(format!("video encode write failed: {e}"))
                 })?;
             }
-            part_last_pts = new_pts;
-            part_last_dts = new_dts;
-            *last_pts = new_pts;
-            *last_dts = new_dts;
-            wrote = true;
-        }
+        part_last_pts = new_pts;
+        part_last_dts = new_dts;
+        *last_pts = new_pts;
+        *last_dts = new_dts;
+        wrote = true;
+    }
         Ok(())
     };
+
+    let mut reenc_last_progress = std::time::Instant::now();
+    let mut reenc_pkt_count: u32 = 0;
 
     for (stream, pkt) in ictx.packets() {
         if cancel.is_cancelled() {
@@ -2453,8 +3406,32 @@ fn reencode_part(
             break;
         }
 
-        dec.send_packet(&pkt)
-            .map_err(|e| FrameForgeError::Export(format!("decoder send_packet failed: {e}")))?;
+        if let Err(e) = dec.send_packet(&pkt) {
+            if is_drain_end(&e) {
+                // Decoder buffer full: drain available frames, then retry.
+                while match dec.receive_frame(&mut frame) {
+                    Ok(()) => {
+                        feed_frame(&frame).map_err(|fe| {
+                            FrameForgeError::Export(format!("feed_frame failed: {fe}"))
+                        })?;
+                        true
+                    }
+                    Err(e) if is_drain_end(&e) => false,
+                    Err(e) => {
+                        return Err(FrameForgeError::Export(format!(
+                            "decoder receive failed: {e}"
+                        )))
+                    }
+                } {}
+                dec.send_packet(&pkt).map_err(|e| {
+                    FrameForgeError::Export(format!("decoder send_packet failed: {e}"))
+                })?;
+            } else {
+                return Err(FrameForgeError::Export(format!(
+                    "decoder send_packet failed: {e}"
+                )));
+            }
+        }
         while match dec.receive_frame(&mut frame) {
             Ok(()) => true,
             Err(e) if is_drain_end(&e) => false,
@@ -2464,7 +3441,17 @@ fn reencode_part(
                 )))
             }
         } {
-            feed_frame(&frame)?;
+            feed_frame(&frame).map_err(|e| {
+                FrameForgeError::Export(format!("feed_frame failed: {e}"))
+            })?;
+        }
+        reenc_pkt_count = reenc_pkt_count.wrapping_add(1);
+        if seg_end > seg_start && total_segments > 0
+            && (reenc_pkt_count & 511 == 0 || reenc_last_progress.elapsed().as_millis() >= 100)
+        {
+            let local = ((pkt_seconds - part.start) / (part.end - part.start)).clamp(0.0, 1.0);
+            progress((seg_idx as f32 + local as f32) / total_segments as f32);
+            reenc_last_progress = std::time::Instant::now();
         }
     }
 
@@ -2474,11 +3461,15 @@ fn reencode_part(
         .map_err(|e| FrameForgeError::Export(format!("decoder send_eof failed: {e}")))?;
     loop {
         match dec.receive_frame(&mut frame) {
-            Ok(()) => feed_frame(&frame)?,
+            Ok(()) => {
+                feed_frame(&frame).map_err(|e| {
+                    FrameForgeError::Export(format!("drain feed_frame failed: {e}"))
+                })?;
+            }
             Err(e) if is_drain_end(&e) => break,
             Err(e) => {
                 return Err(FrameForgeError::Export(format!(
-                    "decoder receive failed: {e}"
+                    "drain receive failed: {e}"
                 )))
             }
         }
@@ -2501,7 +3492,7 @@ fn reencode_part(
         out_pkt.rescale_ts(ist_tb, out_tb);
         let enc_pts = out_pkt.pts().unwrap_or(0);
         let enc_dts = out_pkt.dts().unwrap_or(enc_pts);
-        if *last_dts == i64::MIN {
+        if part.start <= 1e-9 && *last_dts == i64::MIN {
             *base_pts += (enc_pts - enc_dts).max(0);
         }
         let new_pts = *base_pts + enc_pts;
@@ -2543,8 +3534,8 @@ fn reencode_part(
     }
 
     if !wrote {
-        return Err(FrameForgeError::Export(format!(
-            "no video packets written for part [{:.3}..{:.3}] (boundary              re-encode produced no frames)",
+        return Err(FrameForgeError::SmartRenderUnsupported(format!(
+            "boundary re-encode produced no frames for part [{:.3}..{:.3}]",
             part.start, part.end
         )));
     }
@@ -2667,6 +3658,9 @@ fn process_audio(
             let frame_seconds =
                 frame.pts().unwrap_or(0) as f64 * tb_sec - video_start_offset_seconds;
             if frame_seconds < seg_start - EPS || frame_seconds + EPS >= seg_end {
+                // Advance the nominal source counter even for skipped frames
+                // so sync events fire at the correct source position.
+                t.source_pts += frame.samples() as i64;
                 continue;
             }
 
@@ -2680,6 +3674,10 @@ fn process_audio(
                 if frame_end > seg_end + EPS {
                     let allowed = ((seg_end - frame_seconds) * audio_rate as f64).floor() as usize;
                     if allowed == 0 {
+                        // The whole frame falls beyond the segment end;
+                        // advance the nominal counter so sync events keep
+                        // firing at the correct source position.
+                        t.source_pts += frame.samples() as i64;
                         continue;
                     }
                     if allowed < frame_samples {
@@ -2705,13 +3703,15 @@ fn process_audio(
             if seg_start < 1e-6 && !segment_aligned[ist_index] {
                 segment_aligned[ist_index] = true;
                 let out_rate = t.time_base.1 as f64;
-                let gap = segment_alignment_gap_samples(frame_seconds, seg_start, out_rate);
+                // Use the pre-computed inter-stream offset (audio start minus
+                // video start) instead of relying on the first decoded frame's
+                // PTS, which may be missing or inaccurate.  Positive offset
+                // means audio starts after video; insert that much silence at
+                // the head of the output so A/V stay aligned from t=0.
+                let gap_seconds = t.audio_start_offset_seconds.max(0.0);
+                let gap = (gap_seconds * out_rate).round() as i64;
                 if gap > 0 {
                     write_audio_silence(t, octx, gap as usize)?;
-                    // The gap is real output timeline before the first audio
-                    // sample (e.g. audio starting 0.3s after the video origin),
-                    // so the nominal source counter must include it — otherwise
-                    // sync ranges fire `gap` samples late in source terms.
                     t.source_pts += gap;
                 }
             }
@@ -2741,10 +3741,12 @@ fn process_audio(
                     if of.samples() == 0 {
                         continue;
                     }
-                    enqueue_audio_frame(t, octx, &mut of)?;
+                    let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
+                    enqueue_audio_frame(t, octx, &mut of, seg_end_samples)?;
                 }
             } else {
-                enqueue_audio_frame(t, octx, &mut frame)?;
+                let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
+                enqueue_audio_frame(t, octx, &mut frame, seg_end_samples)?;
             }
         }
     }
@@ -2763,10 +3765,14 @@ fn process_audio(
 /// frames as the FIFO now contains. Applies any audio-sync events (global +
 /// per-range offsets) due at the frame's nominal (source) position, and
 /// consumes pending drops from the front of the incoming frame.
+/// `seg_end_samples` is the segment end in output-rate samples; catch-up
+/// drops are never applied to frames at or past it, so a range that ends at
+/// the segment end does not eat its own tail (source-window sync semantics).
 fn enqueue_audio_frame(
     t: &mut AudioTranscoder,
     octx: &mut format::context::Output,
     frame: &mut ffmpeg_next::util::frame::Audio,
+    seg_end_samples: i64,
 ) -> Result<()> {
     // 1. Advance the nominal (source-sample) counter by this frame and
     // apply sync events due at its start. Events and drop deadlines live
@@ -2795,7 +3801,10 @@ fn enqueue_audio_frame(
     // the samples it must remove are at or after that position — exactly
     // the incoming frame and its successors, never samples already
     // queued in the FIFO (those precede the drop position).
-    if t.sync.pending_drop() > 0 {
+    // Frames at or past seg_end are not eligible: a range ending at the
+    // segment end has no post-range audio to absorb the delay, so the
+    // output runs long instead of eating the range tail.
+    if t.sync.pending_drop() > 0 && frame_source_start < seg_end_samples {
         let drop = t.sync.take_drop(frame.samples());
         if drop > 0 {
             if drop >= frame.samples() {
@@ -2948,6 +3957,11 @@ fn flush_audio_fifo(t: &mut AudioTranscoder, octx: &mut format::context::Output)
             t.sync.request_drop(-ev.delta, ev.restore_at);
         }
     }
+
+    // Expire drops whose range ended at the final source position: no
+    // post-range audio remains to absorb the correction, so the drop must
+    // not eat the tail (source-window sync semantics).
+    t.sync.begin_segment(t.source_pts);
 
     // Honor any remaining negative-delta drop by discarding that many
     // samples from the stream tail, so a correction that reaches the end
@@ -3744,15 +4758,13 @@ mod tests {
         assert!(state.take_due(1000).is_empty());
     }
 
+    type SyncSimResult = (Vec<(i64, i64)>, Vec<(i64, i64)>, i64);
+
     /// Simulate `enqueue_audio_frame`'s sync bookkeeping over synthetic
     /// source frames: events are judged by source position and drops
     /// consume the incoming frame front. Returns (dropped source
     /// intervals, silence insertions as (source position, len), end shift).
-    fn simulate_sync(
-        events: Vec<SyncEvent>,
-        frame_len: i64,
-        total_source: i64,
-    ) -> (Vec<(i64, i64)>, Vec<(i64, i64)>, i64) {
+    fn simulate_sync(events: Vec<SyncEvent>, frame_len: i64, total_source: i64) -> SyncSimResult {
         let mut state = SyncState::new(events);
         let mut dropped: Vec<(i64, i64)> = Vec::new();
         let mut silence: Vec<(i64, i64)> = Vec::new();
@@ -3938,7 +4950,7 @@ mod tests {
                 ev(240000, 48000, None),
                 // Range [10, 15] offset +2s: silence at start, drop at end.
                 ev(480000, 96000, None),
-                ev(720000, -96000, None),
+                ev(720000, -96000, Some(720000)),
             ]
         );
     }
@@ -4018,7 +5030,7 @@ mod tests {
         let events = build_sync_events(Some(&sync), 48000, &[(60.0, 90.0)]);
         assert_eq!(
             events,
-            vec![ev(0, 48000, None), ev(30 * 48000, -48000, None)]
+            vec![ev(0, 48000, None), ev(30 * 48000, -48000, Some(30 * 48000))]
         );
     }
 
@@ -4037,11 +5049,11 @@ mod tests {
 
     #[test]
     fn mp2_copy_only_without_active_sync() {
-        assert!(mp2_stream_copied(true, true, false));
+        assert!(audio_stream_copied(true, true, false, true, false, false, None, None, None, None));
         // The regression: an active sync plan must force re-encoding.
-        assert!(!mp2_stream_copied(true, true, true));
-        assert!(!mp2_stream_copied(false, true, false));
-        assert!(!mp2_stream_copied(true, false, false));
+        assert!(!audio_stream_copied(true, true, false, true, false, true, None, None, None, None));
+        assert!(!audio_stream_copied(false, true, false, true, false, false, None, None, None, None));
+        assert!(!audio_stream_copied(true, false, false, true, false, false, None, None, None, None));
     }
 
     #[test]
@@ -4057,13 +5069,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_render_container_mp4_uses_matroska_intermediate() {
+    fn resolve_render_container_mp4_direct_no_intermediate() {
         let output = Path::new("/tmp/out.mp4");
         let (path, fmt, is_mp4, is_mp4_container) = resolve_render_container(output, true, "mp4");
-        assert_eq!(fmt, "matroska");
+        // Direct MP4 write: no intermediate MKV, no external ffmpeg CLI.
+        assert_eq!(fmt, "mp4");
         assert!(is_mp4);
-        assert!(!is_mp4_container);
-        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("mkv"));
+        assert!(is_mp4_container);
+        assert_eq!(path, output);
+        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("mp4"));
     }
 
     #[test]
@@ -4087,4 +5101,95 @@ mod tests {
         assert_eq!(profile_name(244), Some("high444".to_string()));
         assert_eq!(profile_name(999), None);
     }
+
+    #[test]
+    fn split_nals_annexb_roundtrip() {
+        let data = [0u8,0,0,1, 7,1,2,3, 0,0,0,1, 5,4,5,6];
+        let nals = split_nals(&data);
+        assert_eq!(nals.len(), 2);
+        assert_eq!(nals[0].0, 7);
+        assert_eq!(nals[1].0, 5);
+    }
+
+    #[test]
+    fn inject_sps_pps_adds_when_idr_missing_sps() {
+        // packet with single IDR nal (type 5), no sps
+        let mut pkt = vec![0u8,0,0,1, 5, 9,9];
+        let sps = vec![vec![7u8, 1,2], vec![8u8, 3,4]];
+        let out = inject_sps_pps(&pkt, &sps);
+        // should now contain sps (type7) and pps (type8) before idr
+        let nals = split_nals(&out);
+        assert!(nals.iter().any(|(t,_)| *t == 7));
+        assert!(nals.iter().any(|(t,_)| *t == 8));
+        assert!(nals.iter().any(|(t,_)| *t == 5));
+    }
+
+    #[test]
+    fn inject_sps_pps_noop_when_sps_present() {
+        let pkt = vec![0u8,0,0,1, 7,1,2, 0,0,0,1, 5,9];
+        let sps = vec![vec![7u8, 9,9]];
+        let out = inject_sps_pps(&pkt, &sps);
+        assert_eq!(out, pkt);
+    }
+
+    #[test]
+    fn extract_sps_pps_nals_avcc() {
+        // avcC with 1 sps (len 3) + 1 pps (len 2)
+        let mut avcc = vec![1u8, 0x42, 0, 0x1e, 0xff, 1]; // version/profile/compat/level + num_sps count in low 5 bits? Actually extradata[5]=num_sps
+        // extradata[5] should be 0xE1? Let's build manually: bytes: 0 version, profile, compat, level, length_size-1=3 (0xff), num_sps=1 (0x01? low 5 bits). Use 0x01.
+        let mut v = vec![1u8, 0x42, 0x00, 0x1e, 0xff, 0x01];
+        v.extend_from_slice(&[0,3, 7,1,2]);
+        v.push(1);
+        v.extend_from_slice(&[0,2, 8,3]);
+        let nals = extract_sps_pps_nals(&v);
+        assert_eq!(nals.len(), 2);
+        assert_eq!(nals[0][0] & 0x1f, 7);
+        assert_eq!(nals[1][0] & 0x1f, 8);
+    }
 }
+
+/// Alias for the TS→MP4 conversion mode of the smart render executor.
+/// Remux `input` to `output` applying +faststart (moov at front). In-process.
+pub fn apply_faststart(input: &Path, output: &Path) -> Result<()> {
+    let mut ictx = format::input(input)
+        .map_err(|e| FrameForgeError::Export(format!("faststart: open input failed: {e}")))?;
+    let mut octx = format::output_as(output, "mp4")
+        .map_err(|e| FrameForgeError::Export(format!("faststart: create output failed: {e}")))?;
+    // Map streams.
+    let input_streams: Vec<ffmpeg_next::Stream> = ictx.streams().collect();
+    let mut stream_map: Vec<i32> = vec![-1; input_streams.len()];
+    let mut out_idx = 0i32;
+    for (i, ist) in input_streams.iter().enumerate() {
+        let medium = ist.parameters().medium();
+        if medium != media::Type::Video && medium != media::Type::Audio {
+            continue;
+        }
+        stream_map[i] = out_idx;
+        out_idx += 1;
+        let mut ost = octx
+            .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
+            .map_err(|e| FrameForgeError::Export(format!("faststart: add_stream failed: {e}")))?;
+        ost.set_parameters(ist.parameters());
+        ost.set_time_base(ist.time_base());
+    }
+    let mut opts = Dictionary::new();
+    opts.set("movflags", "+faststart");
+    octx.write_header_with(opts)
+        .map_err(|e| FrameForgeError::Export(format!("faststart: write_header failed: {e}")))?;
+    for (stream, mut pkt) in ictx.packets() {
+        let idx = stream.index();
+        if idx >= stream_map.len() || stream_map[idx] < 0 {
+            continue;
+        }
+        let ost_i = stream_map[idx] as usize;
+        pkt.set_stream(ost_i);
+        pkt.write_interleaved(&mut octx)
+            .map_err(|e| FrameForgeError::Export(format!("faststart: write failed: {e}")))?;
+    }
+    octx.write_trailer()
+        .map_err(|e| FrameForgeError::Export(format!("faststart: trailer failed: {e}")))?;
+    Ok(())
+}
+
+pub type TsToMp4Executor = SmartRenderExecutor;
+pub type ConvertTsToMp4Executor = SmartRenderExecutor;

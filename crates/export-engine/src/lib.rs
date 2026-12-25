@@ -16,7 +16,10 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) mod vaapi;
 
 mod smart;
-pub use smart::SmartRenderExecutor;
+pub use smart::{SmartRenderExecutor, TsToMp4Executor, ConvertTsToMp4Executor};
+
+mod split;
+pub use split::split_segment_internal;
 
 mod ui;
 pub use ui::{estimate_export_seconds, export_reason, lossless_badge_visible, ExportPath};
@@ -115,6 +118,61 @@ pub fn set_last_encoder_report(report: EncoderReport) {
     let m = LAST_ENCODER_REPORT.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = m.lock() {
         *g = Some(report);
+    }
+}
+
+/// Report of a TS→MP4 conversion: mode chosen and timing.
+#[derive(Debug, Clone)]
+pub struct TsToMp4Report {
+    /// "smart-copy" when GOPs were stream-copied, "re-encode" when the whole
+    /// file was re-encoded (e.g. non-replicable SPS/PPS).
+    pub mode: String,
+    /// Encoder actually used (from the last encoder report).
+    pub encoder: String,
+    /// Per-stream path taken: "copy" / "re-encode" / "dropped".
+    pub video_path: String,
+    pub audio_path: String,
+    /// Why a fallback to full re-encode happened, if any.
+    pub fallback_reason: Option<String>,
+    pub container_warning: Option<String>,
+    pub dropped_streams: usize,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub duration_sec: f64,
+    pub elapsed_sec: f64,
+    /// Megabytes per second.
+    pub speed_mbps: f64,
+    pub speed_x: f64,
+    /// Whether source and destination are on the same device.
+    pub same_device: bool,
+    /// Whether +faststart (moov at front) was applied.
+    pub faststart: bool,
+    /// "avc1" or "avc3".
+    pub sample_entry: String,
+}
+
+static LAST_TS_TO_MP4_REPORT: OnceLock<Mutex<Option<TsToMp4Report>>> = OnceLock::new();
+
+pub fn last_ts_to_mp4_report() -> Option<TsToMp4Report> {
+    LAST_TS_TO_MP4_REPORT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+pub fn set_last_ts_to_mp4_report(report: TsToMp4Report) {
+    let m = LAST_TS_TO_MP4_REPORT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = m.lock() {
+        *g = Some(report);
+    }
+}
+
+pub fn clear_last_ts_to_mp4_report() {
+    if let Some(m) = LAST_TS_TO_MP4_REPORT.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
     }
 }
 
@@ -242,6 +300,7 @@ fn remux_multiple_files(
     let input_streams: Vec<ffmpeg_next::Stream> = first_ictx.streams().collect();
     let mut stream_mapping = vec![-1; input_streams.len()];
 
+    let mut seen_video = false;
     for (ist_index, ist) in input_streams.iter().enumerate() {
         let medium = ist.parameters().medium();
         if medium != media::Type::Video
@@ -250,7 +309,19 @@ fn remux_multiple_files(
         {
             continue;
         }
+        // Skip attached pictures / duplicate video streams (common in TS)
+        // so only the primary real video stream is remuxed.
         if medium == media::Type::Video {
+            if ist
+                .disposition()
+                .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+            {
+                continue;
+            }
+            if seen_video {
+                continue;
+            }
+            seen_video = true;
             video_stream_idx = Some(ist_index);
         }
         stream_mapping[ist_index] = ost_index as i32;
@@ -344,6 +415,7 @@ fn remux_multiple_files(
         progress((seg_idx + 1) as f32 / total_segments);
     }
 
+    progress(0.99);
     octx.write_trailer()
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
 
@@ -447,7 +519,7 @@ impl ExportExecutor for ReencodeExecutor {
                 self.audio_sample_rate,
                 self.audio_channels,
             )
-            .with_force_reencode(true);
+            .with_force_reencode(self.encoder_pref != "copy");
             return exec.run(plan, progress, cancel);
         }
 
@@ -1631,6 +1703,7 @@ fn reencode_multiple_files(
         }
     }
 
+    progress(0.99);
     octx.write_trailer()
         .map_err(|e| FrameForgeError::Export(format!("write_trailer failed: {e}")))?;
 
@@ -2257,8 +2330,17 @@ pub fn estimate_output_bytes(
         })?;
         let info = frameforge_media_probe::probe(path)?;
         let duration = (segment.range.end.to_seconds() - segment.range.start.to_seconds()).max(0.0);
+        let source_duration = info.format.duration_sec.unwrap_or(0.0).max(1e-6);
         let bitrate = info.format.bit_rate.unwrap_or(0) as f64;
-        total += (bitrate * duration / 8.0) as u64;
+        let est = if bitrate > 0.0 {
+            bitrate * duration / 8.0
+        } else {
+            // Safe fallback when bit_rate is unknown: scale source file size by
+            // the kept-duration fraction (never underestimate to 0).
+            let src_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) as f64;
+            src_size * (duration / source_duration)
+        };
+        total += est as u64;
     }
     Ok(total + total / 10)
 }
@@ -2285,7 +2367,7 @@ pub fn output_format_from_extension(path: &Path) -> Option<&'static str> {
 }
 
 /// Write output atomically: write to temp file, then rename.
-pub fn atomic_write<F>(destination: &Path, mut write: F) -> Result<()>
+fn atomic_write_inner<F>(destination: &Path, mut write: F, validate: bool) -> Result<()>
 where
     F: FnMut(&Path, Option<&'static str>) -> Result<()>,
 {
@@ -2311,29 +2393,67 @@ where
     let temp =
         destination.with_file_name(format!(".{}.{}.tmp", file_name.to_string_lossy(), unique));
 
-    // RAII guard: removes the temp file on any failure, cancel, or panic.
+    // RAII guard: removes the temp file on any failure, cancel, or panic,
+    // unless FRAMEFORGE_KEEP_TEMP=1 (debug aid for large-file failures).
     struct TempGuard {
         path: PathBuf,
         armed: bool,
+        keep: bool,
     }
     impl Drop for TempGuard {
         fn drop(&mut self) {
             if self.armed {
-                let _ = std::fs::remove_file(&self.path);
+                if self.keep {
+                    eprintln!(
+                        "atomic_write: KEEPING temp file on failure (FRAMEFORGE_KEEP_TEMP=1): {}",
+                        self.path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "atomic_write: removing temp file after failure/cancel/panic: {}",
+                        self.path.display()
+                    );
+                    let _ = std::fs::remove_file(&self.path);
+                }
             }
         }
     }
 
+    let keep_temp = std::env::var("FRAMEFORGE_KEEP_TEMP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut guard = TempGuard {
         path: temp.clone(),
         armed: true,
+        keep: keep_temp,
     };
 
     let fmt = output_format_from_extension(destination).or(Some("mp4"));
     write(&temp, fmt)?;
+    if validate && frameforge_media_probe::probe(&temp).is_err() {
+        return Err(FrameForgeError::Export(
+            "validation failed: output is not a decodable media file".into(),
+        ));
+    }
     std::fs::rename(&temp, destination)?;
     guard.armed = false;
     Ok(())
+}
+
+/// Atomic write without post-write validation (used by tests and non-media).
+pub fn atomic_write<F>(destination: &Path, write: F) -> Result<()>
+where
+    F: FnMut(&Path, Option<&'static str>) -> Result<()>,
+{
+    atomic_write_inner(destination, write, false)
+}
+
+/// Atomic write with validation before rename (media exports).
+pub fn atomic_write_validated<F>(destination: &Path, write: F) -> Result<()>
+where
+    F: FnMut(&Path, Option<&'static str>) -> Result<()>,
+{
+    atomic_write_inner(destination, write, true)
 }
 
 /// Context for remuxing: holds all per-stream state.
