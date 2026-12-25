@@ -3,7 +3,7 @@
 //! Uses the `libmpv` crate (safe binding to libmpv). Video rendering into a
 //! Tauri widget uses mpv's `wid` property on X11/XWayland for embedding.
 
-use frameforge_core_types::{FrameForgeError, Result, Timestamp};
+use frameforge_core_types::{FrameForgeError, Result};
 use libmpv::{FileState, Mpv, MpvNode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -26,7 +26,6 @@ pub struct MpvPlayer {
     event_thread: Option<std::thread::JoinHandle<()>>,
     event_stop: Arc<AtomicBool>,
     inner: Mpv,
-    running: Arc<AtomicBool>,
     /// Window ID for X11 embedding (set via set_wid before load)
     wid: Option<u64>,
     /// Last error message for diagnostics
@@ -43,11 +42,29 @@ pub struct MpvPlayer {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
+    /// Positional index into mpv's `track-list` array. This is what
+    /// `select_track` passes to `track-list/{index}/selected`, which mpv
+    /// treats positionally — the frontend round-trips this value back to
+    /// select a track, so it must never hold the raw mpv track `id`.
     pub index: u32,
+    /// Real mpv track id (`track-list/{n}/id`), kept for diagnostics.
+    /// `#[serde(default)]` keeps pre-field JSON deserializable (id = 0).
+    #[serde(default)]
+    pub id: u32,
     pub kind: String, // "video", "audio", "subtitle"
     pub title: Option<String>,
     pub lang: Option<String>,
     pub selected: bool,
+}
+
+/// Log a failed mpv call instead of swallowing it. Transport/control
+/// methods return `()` (their signatures are frozen), so `eprintln!` with
+/// the `mpv-adapter:` prefix is the observable channel (this crate has no
+/// `log` dependency; subtitle/delay APIs already propagate errors).
+fn log_mpv_failure<E: std::fmt::Display>(what: &str, result: std::result::Result<(), E>) {
+    if let Err(e) = result {
+        eprintln!("mpv-adapter: {what} failed: {e}");
+    }
 }
 
 impl MpvPlayer {
@@ -221,7 +238,6 @@ impl MpvPlayer {
             event_thread: Some(event_thread),
             event_stop,
             inner,
-            running: Arc::new(AtomicBool::new(false)),
             wid: None,
             last_error: Arc::new(std::sync::Mutex::new(String::new())),
             current_path: None,
@@ -257,7 +273,10 @@ impl MpvPlayer {
         }
 
         // Ensure mpv is not fullscreen before loading
-        let _ = self.inner.set_property("fullscreen", "no");
+        log_mpv_failure(
+            "set fullscreen=no before load",
+            self.inner.set_property("fullscreen", "no"),
+        );
 
         // Load with proper error handling
         let result = self
@@ -272,14 +291,15 @@ impl MpvPlayer {
             });
 
         if result.is_ok() {
-            self.current_path = Some(path_str.clone());
-            self.running.store(true, Ordering::SeqCst);
-
-            // Verify video/audio tracks are loaded - poll with timeout since loading is async
+            // Verify video/audio tracks are loaded - poll with timeout since
+            // loading is async. Check BEFORE sleeping (the common case is
+            // ready almost immediately and must not pay a fixed 100ms), and
+            // allow up to 10 seconds: local SSDs expose tracks in well under
+            // a second, but cold HDD spin-up, network shares, and FUSE
+            // mounts can need several seconds before mpv's demuxer reports
+            // track-list — a hard failure at 5s false-rejected those loads.
             let mut tracks_loaded = false;
-            for _ in 0..50 {
-                // Up to 5 seconds (50 * 100ms)
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            for attempt in 0..100 {
                 if let Ok(tracks) = self.get_tracks() {
                     let has_video = tracks.iter().any(|t| t.kind == "video");
                     let has_audio = tracks.iter().any(|t| t.kind == "audio");
@@ -288,16 +308,34 @@ impl MpvPlayer {
                         break;
                     }
                 }
-            }
-
-            if !tracks_loaded {
-                if let Ok(mut err) = self.last_error.lock() {
-                    *err = "No video or audio tracks found in file after timeout - file may be corrupt, unsupported format, or failed to load".to_string();
+                if attempt < 99 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
 
-            let _ = self.inner.set_property("keep-aspect", "yes");
-            let _ = self.inner.set_property("panscan", "0.0");
+            if !tracks_loaded {
+                // No playable tracks after the poll: the file failed to
+                // load (corrupt/unsupported). Propagate Err so the caller
+                // (plugin `player_load_inner` via `?`, then the Tauri
+                // command) surfaces a load failure instead of an empty
+                // "successful" player. `current_path` is only recorded
+                // once tracks are confirmed, so it stays unset here.
+                let err_msg = "No video or audio tracks found in file after timeout - file may be corrupt, unsupported format, or failed to load".to_string();
+                if let Ok(mut err) = self.last_error.lock() {
+                    *err = err_msg.clone();
+                }
+                return Err(FrameForgeError::Probe(err_msg));
+            }
+
+            self.current_path = Some(path_str.clone());
+            log_mpv_failure(
+                "set keep-aspect after load",
+                self.inner.set_property("keep-aspect", "yes"),
+            );
+            log_mpv_failure(
+                "set panscan after load",
+                self.inner.set_property("panscan", "0.0"),
+            );
         }
 
         result
@@ -312,13 +350,17 @@ impl MpvPlayer {
     }
 
     /// Enable/disable hardware decoding
-    pub fn set_hwdec(&mut self, mode: &str) {
-        let _ = self.inner.set_property("hwdec", mode);
+    pub fn set_hwdec(&mut self, mode: &str) -> Result<()> {
+        self.inner
+            .set_property("hwdec", mode)
+            .map_err(|e| FrameForgeError::Probe(format!("set hwdec failed: {e}")))
     }
 
     /// Set video output driver
-    pub fn set_vo(&mut self, vo: &str) {
-        let _ = self.inner.set_property("vo", vo);
+    pub fn set_vo(&mut self, vo: &str) -> Result<()> {
+        self.inner
+            .set_property("vo", vo)
+            .map_err(|e| FrameForgeError::Probe(format!("set vo failed: {e}")))
     }
 
     /// Get current video output driver
@@ -331,90 +373,79 @@ impl MpvPlayer {
         self.inner.get_property("hwdec").ok()
     }
 
-    pub fn play_pause(&mut self) {
-        let paused = self.inner.get_property("pause").unwrap_or(true);
-        let _ = self.inner.set_property("pause", !paused);
-    }
-
-    pub fn seek(&mut self, t: Timestamp) {
-        let seconds = t.to_seconds();
-        let _ = self.inner.seek_absolute(seconds);
-    }
-
-    /// Seek relative to current position (in seconds)
-    pub fn seek_relative(&mut self, seconds: f64) {
-        if !seconds.is_finite() {
-            return;
-        }
-        if seconds >= 0.0 {
-            let _ = self.inner.seek_forward(seconds);
-        } else {
-            let _ = self.inner.seek_backward(-seconds);
-        }
+    pub fn play_pause(&mut self) -> Result<()> {
+        let paused: bool = self
+            .inner
+            .get_property("pause")
+            .map_err(|e| FrameForgeError::Probe(format!("get pause failed: {e}")))?;
+        self.inner
+            .set_property("pause", !paused)
+            .map_err(|e| FrameForgeError::Probe(format!("set pause failed: {e}")))
     }
 
     /// Seek to absolute position (in seconds)
-    pub fn seek_absolute(&mut self, seconds: f64) {
+    pub fn seek_absolute(&mut self, seconds: f64) -> Result<()> {
         if !seconds.is_finite() {
-            return;
+            return Err(FrameForgeError::Probe(format!(
+                "seek_absolute ignored non-finite position {seconds}"
+            )));
         }
-        let _ = self.inner.seek_absolute(seconds);
+        self.inner
+            .seek_absolute(seconds)
+            .map_err(|e| FrameForgeError::Probe(format!("seek_absolute failed: {e}")))
     }
 
-    pub fn set_speed(&mut self, f: f64) {
+    pub fn set_speed(&mut self, f: f64) -> Result<()> {
         // M9: ignore non-finite, clamp to a sane positive range.
         if !f.is_finite() {
-            return;
+            return Err(FrameForgeError::Probe(format!(
+                "set_speed ignored non-finite rate {f}"
+            )));
         }
-        let _ = self.inner.set_property("speed", f.clamp(0.01, 100.0));
+        self.inner
+            .set_property("speed", f.clamp(0.01, 100.0))
+            .map_err(|e| FrameForgeError::Probe(format!("set speed failed: {e}")))
     }
 
-    pub fn set_volume(&mut self, f: f64) {
+    pub fn set_volume(&mut self, f: f64) -> Result<()> {
         // M9: input is 0.0..=1.0; ignore non-finite, clamp to range.
         // mpv volume is 0-100.
         if !f.is_finite() {
-            return;
+            return Err(FrameForgeError::Probe(format!(
+                "set_volume ignored non-finite volume {f}"
+            )));
         }
-        let _ = self.inner.set_property("volume", f.clamp(0.0, 1.0) * 100.0);
+        self.inner
+            .set_property("volume", f.clamp(0.0, 1.0) * 100.0)
+            .map_err(|e| FrameForgeError::Probe(format!("set volume failed: {e}")))
     }
 
-    pub fn set_muted(&mut self, muted: bool) {
-        let _ = self.inner.set_property("mute", muted);
+    pub fn set_muted(&mut self, muted: bool) -> Result<()> {
+        self.inner
+            .set_property("mute", muted)
+            .map_err(|e| FrameForgeError::Probe(format!("set mute failed: {e}")))
     }
 
-    pub fn step_frame(&mut self) {
-        let _ = self.inner.command("frame-step", &[]);
+    pub fn step_frame(&mut self) -> Result<()> {
+        self.inner
+            .command("frame-step", &[])
+            .map_err(|e| FrameForgeError::Probe(format!("command frame-step failed: {e}")))
     }
 
-    pub fn toggle_fullscreen(&mut self) {
-        let fs = self.inner.get_property("fullscreen").unwrap_or(false);
-        let _ = self.inner.set_property("fullscreen", !fs);
-    }
-
-    pub fn set_fullscreen(&mut self, fullscreen: bool) {
-        let _ = self.inner.set_property("fullscreen", fullscreen);
-    }
-
-    pub fn set_geometry(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        let _ = self
+    pub fn toggle_fullscreen(&mut self) -> Result<()> {
+        let fs: bool = self
             .inner
-            .set_property("geometry", format!("{}x{}+{}+{}", width, height, x, y));
+            .get_property("fullscreen")
+            .map_err(|e| FrameForgeError::Probe(format!("get fullscreen failed: {e}")))?;
+        self.inner
+            .set_property("fullscreen", !fs)
+            .map_err(|e| FrameForgeError::Probe(format!("set fullscreen failed: {e}")))
     }
 
-    /// Set video geometry (position and size) using mpv's geometry property.
-    pub fn set_video_geometry(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        let _ = self
-            .inner
-            .set_property("geometry", format!("{}x{}+{}+{}", width, height, x, y));
-        let _ = self.inner.set_property("keep-aspect", "yes");
-        let _ = self.inner.set_property("panscan", "0.0");
-    }
-
-    /// Center 1280x720 video within the given window dimensions.
-    pub fn center_video_in_window(&mut self, window_width: i32, window_height: i32) {
-        let x = (window_width - 1280) / 2;
-        let y = (window_height - 720) / 2;
-        self.set_video_geometry(x, y, 1280, 720);
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+        self.inner
+            .set_property("fullscreen", fullscreen)
+            .map_err(|e| FrameForgeError::Probe(format!("set fullscreen failed: {e}")))
     }
 
     /// Load an external subtitle file (e.g. .srt, .ass) for the current media.
@@ -436,9 +467,14 @@ impl MpvPlayer {
             .map_err(|e| FrameForgeError::Probe(format!("get track-list failed: {e}")))?;
         let mut tracks = Vec::new();
         if let Some(arr) = node.to_array() {
-            for entry in arr {
+            // `index` is the POSITIONAL position in track-list (what
+            // `track-list/{index}/selected` expects); the mpv track `id`
+            // is stored separately in `id`. Enumerating the array (rather
+            // than counting pushed entries) keeps positions correct even
+            // if an entry were not a map.
+            for (position, entry) in arr.into_iter().enumerate() {
                 if let Some(map) = entry.to_map() {
-                    let mut index: u32 = 0;
+                    let mut id: u32 = 0;
                     let mut kind = "unknown".to_string();
                     let mut title: Option<String> = None;
                     let mut lang: Option<String> = None;
@@ -449,12 +485,13 @@ impl MpvPlayer {
                             "title" => title = val.to_str().map(|s| s.to_string()),
                             "lang" => lang = val.to_str().map(|s| s.to_string()),
                             "selected" => selected = val.to_bool().unwrap_or(false),
-                            "id" => index = val.to_i64().unwrap_or(0).max(0) as u32,
+                            "id" => id = val.to_i64().unwrap_or(0).max(0) as u32,
                             _ => {}
                         }
                     }
                     tracks.push(TrackInfo {
-                        index,
+                        index: position as u32,
+                        id,
                         kind,
                         title,
                         lang,
@@ -539,48 +576,62 @@ impl MpvPlayer {
 
     /// Set the X11 window ID that mpv should render into (wid).
     /// Must be called before `load` to embed video in a specific window.
-    pub fn set_wid(&mut self, wid: u64) {
+    pub fn set_wid(&mut self, wid: u64) -> Result<()> {
         self.wid = Some(wid);
         // Switch to gpu with x11 context for window embedding
-        let _ = self.inner.set_property("vo", "gpu");
-        let _ = self.inner.set_property("gpu-context", "x11egl");
-        let _ = self.inner.set_property("wid", wid as i64);
+        self.inner
+            .set_property("vo", "gpu")
+            .map_err(|e| FrameForgeError::Probe(format!("set vo (set_wid) failed: {e}")))?;
+        self.inner
+            .set_property("wid", wid as i64)
+            .map_err(|e| FrameForgeError::Probe(format!("set wid failed: {e}")))?;
+        // Best-effort embedding settings: `vo`/`wid` above are the load-
+        // bearing properties (without them there is nowhere to render),
+        // so they propagate. The rest only tune the embedding; failing
+        // the whole load because e.g. a build lacks the x11egl gpu-context
+        // would be strictly worse than degrading (mpv then picks a default
+        // context, often still functional), so these log instead.
+        log_mpv_failure(
+            "set gpu-context=x11egl (set_wid)",
+            self.inner.set_property("gpu-context", "x11egl"),
+        );
         // Ensure bindings stay disabled
-        let _ = self.inner.set_property("input-default-bindings", "no");
+        log_mpv_failure(
+            "set input-default-bindings (set_wid)",
+            self.inner.set_property("input-default-bindings", "no"),
+        );
         // Disable force-window since we're embedding
-        let _ = self.inner.set_property("force-window", "no");
+        log_mpv_failure(
+            "set force-window=no (set_wid)",
+            self.inner.set_property("force-window", "no"),
+        );
         // Ensure no fullscreen when embedding
-        let _ = self.inner.set_property("fullscreen", "no");
+        log_mpv_failure(
+            "set fullscreen=no (set_wid)",
+            self.inner.set_property("fullscreen", "no"),
+        );
+        Ok(())
     }
 
     /// Configure mpv for Wayland native window (separate from Tauri WebView).
     /// Uses gpu-next with wayland context and forces mpv to create its own window.
-    pub fn set_wayland_mode(&mut self) {
+    pub fn set_wayland_mode(&mut self) -> Result<()> {
         self.wid = None;
         // Use gpu-next (modern VO) with wayland backend
-        let _ = self.inner.set_property("vo", "gpu-next");
-        let _ = self.inner.set_property("gpu-context", "wayland");
-        // Force mpv to create its own Wayland window
-        let _ = self.inner.set_property("force-window", "yes");
-        // No wid property on Wayland - mpv manages its own window
-    }
-
-    /// Get the mpv window ID (X11) if mpv created its own window.
-    /// This can be used to position/manage the mpv window externally.
-    pub fn get_mpv_window_id(&self) -> Option<u64> {
-        // mpv doesn't directly expose its window ID, but we can try to get it
-        // from the vo-window property if available
+        self.inner.set_property("vo", "gpu-next").map_err(|e| {
+            FrameForgeError::Probe(format!("set vo=gpu-next (wayland) failed: {e}"))
+        })?;
         self.inner
-            .get_property::<i64>("vo-window")
-            .ok()
-            .map(|w| w as u64)
-    }
-
-    /// Set mpv window position and size (for external window management)
-    pub fn set_window_geometry(&mut self, x: i32, y: i32, width: u32, height: u32) {
-        let _ = self
-            .inner
-            .set_property("geometry", format!("{}x{}+{}+{}", width, height, x, y));
+            .set_property("gpu-context", "wayland")
+            .map_err(|e| FrameForgeError::Probe(format!("set gpu-context=wayland failed: {e}")))?;
+        // Force mpv to create its own Wayland window
+        self.inner
+            .set_property("force-window", "yes")
+            .map_err(|e| {
+                FrameForgeError::Probe(format!("set force-window=yes (wayland) failed: {e}"))
+            })?;
+        // No wid property on Wayland - mpv manages its own window
+        Ok(())
     }
 
     pub fn time_position(&self) -> Option<f64> {
@@ -635,10 +686,6 @@ impl MpvPlayer {
             .map_err(|e| FrameForgeError::Probe(format!("Failed to get property {}: {}", name, e)))
     }
 
-    pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
-    }
-
     /// Set the Tauri app handle for event emission.
     pub fn set_app_handle(&mut self, app: tauri::AppHandle) {
         if let Ok(mut h) = self.app_handle.lock() {
@@ -655,6 +702,13 @@ impl MpvPlayer {
             .current_path
             .clone()
             .ok_or_else(|| FrameForgeError::Probe("no media loaded".to_string()))?;
+        let opts = format!("start={},end={}", start, end);
+        // Load first: only mutate window state once loadfile has actually
+        // succeeded, so a failed load cannot leave a stale `window_active`
+        // flag / generation that a later EndFile would misattribute.
+        self.inner
+            .command("loadfile", &[&path, "replace", &opts])
+            .map_err(|e| FrameForgeError::Probe(format!("loadfile window failed: {e}")))?;
         let mut gen = self
             .window_generation
             .lock()
@@ -663,11 +717,10 @@ impl MpvPlayer {
         let g = *gen;
         drop(gen);
         self.window_active.store(true, Ordering::SeqCst);
-        let opts = format!("start={},end={}", start, end);
-        self.inner
-            .command("loadfile", &[&path, "replace", &opts])
-            .map_err(|e| FrameForgeError::Probe(format!("loadfile window failed: {e}")))?;
-        let _ = self.inner.set_property("pause", false);
+        log_mpv_failure(
+            "set pause=false (play_window)",
+            self.inner.set_property("pause", false),
+        );
         Ok(g)
     }
 
@@ -693,19 +746,54 @@ impl Drop for MpvPlayer {
             let _ = handle.join();
         }
         let _ = self.inner.command("stop", &[]);
-        self.running.store(false, Ordering::SeqCst);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // Placeholder smoke test: instantiating MpvPlayer here would make the
-    // suite depend on libmpv/display availability (real coverage lives in
-    // the plugin/integration tests), so the assertion stays trivial and
-    // the constant-assertion lint is allowed explicitly.
+    use super::*;
+
+    // Instantiating MpvPlayer would make the suite depend on libmpv/display
+    // availability, so these tests cover the pure logic that carries the
+    // track-id-vs-position contract instead.
+
     #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn adapter_struct_exists() {
-        assert!(true);
+    fn track_info_serde_round_trip_preserves_position_and_id() {
+        let track = TrackInfo {
+            index: 2,
+            id: 7,
+            kind: "subtitle".to_string(),
+            title: Some("Arabic".to_string()),
+            lang: Some("ar".to_string()),
+            selected: true,
+        };
+        let json = serde_json::to_string(&track).expect("serialize TrackInfo");
+        // `index` (positional, round-tripped by the frontend to select)
+        // must stay distinct from the real mpv `id`.
+        assert!(json.contains("\"index\":2"), "json: {json}");
+        assert!(json.contains("\"id\":7"), "json: {json}");
+        let back: TrackInfo = serde_json::from_str(&json).expect("deserialize TrackInfo");
+        assert_eq!(back.index, 2);
+        assert_eq!(back.id, 7);
+        assert_eq!(back.kind, "subtitle");
+        assert_eq!(back.title.as_deref(), Some("Arabic"));
+        assert!(back.selected);
+    }
+
+    #[test]
+    fn track_info_deserializes_legacy_json_without_id() {
+        let legacy = r#"{"index":1,"kind":"audio","title":null,"lang":null,"selected":false}"#;
+        let track: TrackInfo = serde_json::from_str(legacy).expect("legacy TrackInfo parses");
+        assert_eq!(track.index, 1);
+        assert_eq!(track.id, 0, "missing id defaults to 0 for back-compat");
+    }
+
+    #[test]
+    fn probe_error_display_contains_context() {
+        let e = FrameForgeError::Probe("load failed for x".to_string());
+        assert!(
+            e.to_string().contains("load failed for x"),
+            "display lost context: {e}"
+        );
     }
 }
