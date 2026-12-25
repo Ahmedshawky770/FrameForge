@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+ffmpeg-next = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 
 [lib]

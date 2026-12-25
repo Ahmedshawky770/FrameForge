@@ -252,7 +252,14 @@ fn probe_stream(stream: &ffmpeg_next::Stream) -> StreamInfo {
             // `parse_pixel_format` resolves; fall back to the enum-variant
             // debug name lowercased, exactly as export-engine constructs it
             // (`format!("{:?}", pixel).to_lowercase()`).
-            let fmt = if is_video && p.format >= 0 {
+            // Guard the raw format against the known AVPixelFormat range
+            // before transmuting: values at/after AV_PIX_FMT_NB (or negative,
+            // handled by `>= 0`) have no variant, and `Pixel::from` panics
+            // (`unimplemented!`) on unknown discriminants.
+            let fmt = if is_video
+                && p.format >= 0
+                && p.format < ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_NB as i32
+            {
                 // SAFETY: mirrors ffmpeg-next's own `frame::Video::format()`,
                 // which transmutes the raw `format` c_int from ffmpeg; video
                 // parameters produced by libavformat carry a valid
@@ -526,8 +533,22 @@ fn scan_keyframes(path: &Path, limit: Option<f64>) -> Result<KeyframeIndex, Fram
             continue;
         }
         if packet.is_key() {
-            let pts = packet.pts().unwrap_or_else(|| packet.dts().unwrap_or(0));
+            // Skip packets whose timestamps are AV_NOPTS_VALUE instead of
+            // fabricating PTS 0: `pts()`/`dts()` return None exactly for
+            // NOPTS, so a keyframe with neither has no known position.
+            let Some(pts) = packet.pts().or_else(|| packet.dts()) else {
+                continue;
+            };
+            // A zero/invalid denominator yields an infinite/NaN factor;
+            // skip such entries rather than entering them (Timebase::new
+            // would also silently substitute a default scale).
+            if tb_den <= 0 || tb_num <= 0 {
+                continue;
+            }
             let seconds = pts as f64 * (tb_num as f64 / tb_den as f64);
+            if !seconds.is_finite() {
+                continue;
+            }
             entries.push(KeyframeEntry {
                 pts: Timestamp::new(pts, Timebase::new(tb_num, tb_den)),
                 file_offset: packet.position().max(0) as u64,
@@ -582,7 +603,10 @@ mod tests {
     fn probe_real_file() {
         let path = ignored_test_media_path();
         if !path.exists() {
-            return;
+            if std::env::var_os("FRAMEFORGE_TEST_MEDIA").is_some() {
+                panic!("FRAMEFORGE_TEST_MEDIA is set but file does not exist: {path:?}");
+            }
+            return; // env not set, skip silently
         }
         let result = probe(&path).expect("probe should succeed on real file");
         assert!(
@@ -601,7 +625,10 @@ mod tests {
     fn build_keyframe_index_real_file() {
         let path = ignored_test_media_path();
         if !path.exists() {
-            return;
+            if std::env::var_os("FRAMEFORGE_TEST_MEDIA").is_some() {
+                panic!("FRAMEFORGE_TEST_MEDIA is set but file does not exist: {path:?}");
+            }
+            return; // env not set, skip silently
         }
         let idx = build_keyframe_index(&path).expect("index build should succeed");
         // Keyframe index may be empty for some files; just ensure it doesn't crash.
@@ -762,4 +789,112 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Validate that `path` is a complete, decodable media file.
+pub fn validate_output(
+    path: &std::path::Path,
+    expected_duration: Option<f64>,
+) -> Result<(), FrameForgeError> {
+    validate_output_with_audio(path, expected_duration, false)
+}
+
+/// Like [`validate_output`] but also requires an audio stream when
+/// `require_audio` is true (used to catch exports that silently dropped
+/// audio).
+pub fn validate_output_with_audio(
+    path: &std::path::Path,
+    expected_duration: Option<f64>,
+    require_audio: bool,
+) -> Result<(), FrameForgeError> {
+    let meta = std::fs::metadata(path).map_err(FrameForgeError::Io)?;
+    if meta.len() < 1024 {
+        return Err(FrameForgeError::Probe(format!(
+            "output file too small ({} bytes)",
+            meta.len()
+        )));
+    }
+
+    let probe = probe(path)?;
+    let has_video = probe
+        .streams
+        .iter()
+        .any(|s| matches!(s.kind, StreamKind::Video));
+    if !has_video {
+        return Err(FrameForgeError::Probe("output has no video stream".into()));
+    }
+    if require_audio {
+        let has_audio = probe
+            .streams
+            .iter()
+            .any(|s| matches!(s.kind, StreamKind::Audio));
+        if !has_audio {
+            return Err(FrameForgeError::Probe("output has no audio stream".into()));
+        }
+    }
+
+    let duration = probe.format.duration_sec.unwrap_or(0.0);
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(FrameForgeError::Probe("output duration is not finite".into()));
+    }
+    if let Some(expected) = expected_duration {
+        if expected > 0.0 {
+            let tol = (expected * 0.15).max(1.0);
+            if (duration - expected).abs() > tol {
+                return Err(FrameForgeError::Probe(format!(
+                    "output duration {duration:.3}s differs from expected {expected:.3}s by more than {tol:.3}s"
+                )));
+            }
+        }
+    }
+
+    decode_one_frame(path, None)?;
+    if duration > 1.0 {
+        decode_one_frame(path, Some((duration - 1.0).max(0.0)))?;
+    }
+    Ok(())
+}
+
+fn decode_one_frame(
+    path: &std::path::Path,
+    seek_to: Option<f64>,
+) -> Result<(), FrameForgeError> {
+    ensure_ffmpeg_init()?;
+    let mut ictx = ffmpeg_next::format::input(path)
+        .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
+    let video_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .ok_or_else(|| FrameForgeError::Probe("no video stream found".into()))?;
+    let stream_index = video_stream.index();
+    let dec_ctx = ffmpeg_next::codec::Context::from_parameters(video_stream.parameters())
+        .map_err(|e| FrameForgeError::Probe(format!("decoder context failed: {e}")))?;
+    let mut decoder = dec_ctx
+        .decoder()
+        .video()
+        .map_err(|e| FrameForgeError::Probe(format!("video decoder failed: {e}")))?;
+
+    if let Some(t) = seek_to {
+        let ts = (t * 1_000_000.0) as i64;
+        let _ = ictx.seek(ts, i64::MIN..ts);
+    }
+
+    for (stream, packet) in ictx.packets() {
+        if stream.index() != stream_index {
+            continue;
+        }
+        if decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        let mut frame = ffmpeg_next::frame::Video::empty();
+        if decoder.receive_frame(&mut frame).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = decoder.send_eof();
+    let mut frame = ffmpeg_next::frame::Video::empty();
+    if decoder.receive_frame(&mut frame).is_ok() {
+        return Ok(());
+    }
+    Err(FrameForgeError::Probe("no decodable video frame".into()))
 }

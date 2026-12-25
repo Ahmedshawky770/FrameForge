@@ -37,7 +37,6 @@ fn gen_synthetic_video(path: &Path) {
     ost.set_parameters(&opened);
     ost.set_time_base(Rational(1, 15360));
     let video_stream_index = ost.index();
-    drop(ost);
     octx.write_header().expect("write header");
 
     let mut video = frame::Video::new(format::Pixel::YUV420P, 320, 240);
