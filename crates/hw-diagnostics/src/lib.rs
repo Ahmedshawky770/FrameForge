@@ -64,8 +64,16 @@ fn try_vaapi() -> Result<Option<Diagnostics>, String> {
         "x11"
     };
     Ok(Some(Diagnostics {
-        decoder: if decode { "vaapi:h264".into() } else { "none".into() },
-        encoder: if encode { "vaapi:h264".into() } else { "none".into() },
+        decoder: if decode {
+            "vaapi:h264".into()
+        } else {
+            "none".into()
+        },
+        encoder: if encode {
+            "vaapi:h264".into()
+        } else {
+            "none".into()
+        },
         interop: interop.into(),
         copy_back: true,
         hw_rejected_reason: None,
@@ -81,8 +89,16 @@ fn try_nvenc() -> Result<Option<Diagnostics>, String> {
         return Ok(None);
     }
     Ok(Some(Diagnostics {
-        decoder: if decode { "nvdec".into() } else { "none".into() },
-        encoder: if encode { "nvenc".into() } else { "none".into() },
+        decoder: if decode {
+            "nvdec".into()
+        } else {
+            "none".into()
+        },
+        encoder: if encode {
+            "nvenc".into()
+        } else {
+            "none".into()
+        },
         interop: "cuda".into(),
         copy_back: true,
         hw_rejected_reason: None,

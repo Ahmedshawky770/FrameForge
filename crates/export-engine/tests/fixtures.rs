@@ -458,6 +458,63 @@ pub fn ts(seconds: f64) -> Timestamp {
     Timestamp::from_seconds(seconds, tb)
 }
 
+/// Generate a real .ts with HEVC video (non-H.264) for fallback tests.
+pub fn gen_ts_hevc(path: &std::path::Path, frames: usize) {
+    use ffmpeg_next::{codec, format, frame, packet::Packet, Dictionary, Rational};
+    ffmpeg_next::init().unwrap();
+    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Fatal);
+    let codec = match codec::encoder::find(codec::Id::HEVC) {
+        Some(c) => c,
+        None => panic!("no HEVC encoder"),
+    };
+    let mut octx = format::output_as(path, "mpegts").unwrap();
+    let mut ost = octx.add_stream(codec).unwrap();
+    let enc_ctx = codec::Context::new_with_codec(codec);
+    let mut enc = enc_ctx.encoder().video().unwrap();
+    enc.set_width(320);
+    enc.set_height(240);
+    enc.set_format(format::Pixel::YUV420P);
+    enc.set_frame_rate(Some(Rational(30, 1)));
+    enc.set_time_base(Rational(1, 90000));
+    let mut opts = Dictionary::new();
+    opts.set("preset", "ultrafast");
+    opts.set("crf", "28");
+    opts.set("g", "25");
+    let mut opened = enc.open_with(opts).unwrap();
+    ost.set_parameters(&opened);
+    ost.set_time_base(Rational(1, 90000));
+    let stream_index = ost.index();
+    let _ = ost;
+
+    octx.write_header().unwrap();
+
+    let mut video = frame::Video::new(format::Pixel::YUV420P, 320, 240);
+    for i in 0..frames {
+        for (j, b) in video.data_mut(0).iter_mut().enumerate() {
+            *b = ((i * 8 + j / 16) % 255) as u8;
+        }
+        for plane in 1..3 {
+            video.data_mut(plane).fill(128);
+        }
+        video.set_pts(Some((i as i64) * 3000));
+        opened.send_frame(&video).unwrap();
+        let mut pkt = Packet::empty();
+        while opened.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(stream_index);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+    }
+    opened.send_eof().unwrap();
+    let mut pkt = Packet::empty();
+    while opened.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(stream_index);
+        pkt.set_position(-1);
+        pkt.write_interleaved(&mut octx).unwrap();
+    }
+    octx.write_trailer().unwrap();
+}
+
 /// Generate an MP4 with H.264 video and AAC audio where each source second
 /// carries a distinct tone frequency: second N → (N+2)*100 Hz (200, 300, 400,
 /// ...). Used by A/V sync regression tests to detect tone-at-position.

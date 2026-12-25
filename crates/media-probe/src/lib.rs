@@ -835,7 +835,9 @@ pub fn validate_output_with_audio(
 
     let duration = probe.format.duration_sec.unwrap_or(0.0);
     if !duration.is_finite() || duration <= 0.0 {
-        return Err(FrameForgeError::Probe("output duration is not finite".into()));
+        return Err(FrameForgeError::Probe(
+            "output duration is not finite".into(),
+        ));
     }
     if let Some(expected) = expected_duration {
         if expected > 0.0 {
@@ -855,10 +857,7 @@ pub fn validate_output_with_audio(
     Ok(())
 }
 
-fn decode_one_frame(
-    path: &std::path::Path,
-    seek_to: Option<f64>,
-) -> Result<(), FrameForgeError> {
+fn decode_one_frame(path: &std::path::Path, seek_to: Option<f64>) -> Result<(), FrameForgeError> {
     ensure_ffmpeg_init()?;
     let mut ictx = ffmpeg_next::format::input(path)
         .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;

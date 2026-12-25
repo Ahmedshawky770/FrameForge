@@ -396,7 +396,7 @@ fn run(cmd: Commands) -> Result<(), FrameForgeError> {
                 Some("matroska")
             );
 
-            if is_mp4 && plan.merge_plan.copy_compatible {
+            if is_mp4 && plan.merge_plan.video_copy_compatible {
                 println!("Using smart rendering (copy GOPs + boundary re-encode)");
                 let mut executor = SmartRenderExecutor::new(
                     edl.clips.clone(),

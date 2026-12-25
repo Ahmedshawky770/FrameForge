@@ -731,6 +731,14 @@ pub(crate) fn split_segment(index: &KeyframeIndex, start: f64, end: f64) -> Vec<
 }
 
 /// Smart-rendering executor: copy GOPs + re-encode boundary GOPs.
+/// Actual paths taken during a smart render run (for reporting).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SmartRenderOutcome {
+    pub video_copied: bool,
+    pub audio_path: String,
+    pub fallback_reason: Option<String>,
+}
+
 pub struct SmartRenderExecutor {
     clips: Vec<Clip>,
     destination: PathBuf,
@@ -865,16 +873,23 @@ impl ExportExecutor for SmartRenderExecutor {
             let seg = plan.segments.first()?;
             let clip = clip_map.get(&seg.source_id)?;
             let ictx = format::input(clip).ok()?;
-            let bv_idx = ictx.streams().best(ffmpeg_next::media::Type::Video)?.index();
-            let bv = ictx.stream(bv_idx).ok_or_else(|| FrameForgeError::Export("no video".into())).ok()?;
+            let bv_idx = ictx
+                .streams()
+                .best(ffmpeg_next::media::Type::Video)?
+                .index();
+            let bv = ictx
+                .stream(bv_idx)
+                .ok_or_else(|| FrameForgeError::Export("no video".into()))
+                .ok()?;
             let extra = unsafe { parameters_extradata(bv.parameters().as_ptr()) }?;
             Some(extract_sps_pps_nals(&extra))
         })()
         .unwrap_or_default();
 
         let started = std::time::Instant::now();
+        let mut captured_outcome: Option<SmartRenderOutcome> = None;
         let mut res = atomic_write_validated(&destination, |temp_path, fmt| {
-            smart_render_multiple_files(
+            let o = smart_render_multiple_files(
                 temp_path,
                 plan,
                 cancel,
@@ -894,13 +909,15 @@ impl ExportExecutor for SmartRenderExecutor {
                 self.force_reencode,
                 self.allow_avc3,
                 run_source_sps_pps.clone(),
-            )
+            )?;
+            captured_outcome = Some(o);
+            Ok(())
         });
         // Fallback chain: if copy validation/mux fails, retry with full re-encode.
         if res.is_err() && !self.force_reencode {
             self.force_reencode = true;
             res = atomic_write_validated(&destination, |temp_path, fmt| {
-                smart_render_multiple_files(
+                let o = smart_render_multiple_files(
                     temp_path,
                     plan,
                     cancel,
@@ -920,7 +937,9 @@ impl ExportExecutor for SmartRenderExecutor {
                     true,
                     self.allow_avc3,
                     run_source_sps_pps.clone(),
-                )
+                )?;
+                captured_outcome = Some(o);
+                Ok(())
             });
         }
         if res.is_ok() && self.faststart {
@@ -937,40 +956,77 @@ impl ExportExecutor for SmartRenderExecutor {
                 .and_then(|p| p.format.duration_sec)
                 .unwrap_or(0.0);
             let elapsed_sec = started.elapsed().as_secs_f64().max(1e-6);
-            let speed_x = if elapsed_sec > 0.0 { duration_sec / elapsed_sec } else { 0.0 };
+            let speed_x = if elapsed_sec > 0.0 {
+                duration_sec / elapsed_sec
+            } else {
+                0.0
+            };
             let enc = crate::last_encoder_report();
-            let fallback_reason = enc.as_ref().and_then(|e| e.fallback_reason.clone());
+            let outcome = captured_outcome.clone();
+            let fallback_reason = outcome
+                .as_ref()
+                .and_then(|o| o.fallback_reason.clone())
+                .or_else(|| enc.as_ref().and_then(|e| e.fallback_reason.clone()));
             let encoder = enc
                 .as_ref()
                 .map(|e| e.encoder.clone())
                 .unwrap_or_else(|| "unknown".into());
-            let mode = if self.force_reencode
+            let video_actually_copied = outcome
+                .as_ref()
+                .map(|o| o.video_copied)
+                .unwrap_or(!self.force_reencode);
+            let full_video_reencode = self.force_reencode
+                || !video_actually_copied
                 || fallback_reason
                     .as_deref()
                     .map(|r| r.contains("re-encode"))
-                    .unwrap_or(false)
-            {
+                    .unwrap_or(false);
+            let mode = if full_video_reencode {
                 "re-encode".into()
             } else {
                 "smart-copy".into()
             };
+            let audio_path_report = outcome
+                .as_ref()
+                .map(|o| o.audio_path.clone())
+                .unwrap_or_else(|| "re-encode".into());
             let container_warning = if mode == "smart-copy"
-                && self.destination.to_string_lossy().to_lowercase().ends_with(".mp4")
+                && self
+                    .destination
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .ends_with(".mp4")
             {
                 Some("avc3 in-band parameter sets; verify playback in target players".into())
             } else {
                 None
             };
-            let bytes_in = std::fs::metadata(self.clips.first().map(|c| c.path.clone()).unwrap_or_default())
+            let bytes_in = std::fs::metadata(
+                self.clips
+                    .first()
+                    .map(|c| c.path.clone())
+                    .unwrap_or_default(),
+            )
+            .map(|m| m.len())
+            .unwrap_or(0);
+            // source size: sum clip paths? use first source; better: plan source. Use first clip size as proxy.
+            let bytes_out = std::fs::metadata(&destination)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            // source size: sum clip paths? use first source; better: plan source. Use first clip size as proxy.
-            let bytes_out = std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0);
-            let speed_mbps = if elapsed_sec > 0.0 { bytes_out as f64 / 1e6 / elapsed_sec } else { 0.0 };
+            let speed_mbps = if elapsed_sec > 0.0 {
+                bytes_out as f64 / 1e6 / elapsed_sec
+            } else {
+                0.0
+            };
             // same device check
-            let src_dev = std::fs::metadata(self.clips.first().map(|c| c.path.clone()).unwrap_or_default())
-                .map(|m| m.dev())
-                .unwrap_or(0);
+            let src_dev = std::fs::metadata(
+                self.clips
+                    .first()
+                    .map(|c| c.path.clone())
+                    .unwrap_or_default(),
+            )
+            .map(|m| m.dev())
+            .unwrap_or(0);
             let dst_dev = std::fs::metadata(destination.parent().unwrap_or(destination.as_path()))
                 .map(|m| m.dev())
                 .unwrap_or(0);
@@ -978,8 +1034,12 @@ impl ExportExecutor for SmartRenderExecutor {
             crate::set_last_ts_to_mp4_report(crate::TsToMp4Report {
                 mode,
                 encoder,
-                video_path: if self.force_reencode { "re-encode".into() } else { "copy".into() },
-                audio_path: "re-encode".into(),
+                video_path: if full_video_reencode {
+                    "re-encode".into()
+                } else {
+                    "copy".into()
+                },
+                audio_path: audio_path_report,
                 fallback_reason,
                 container_warning,
                 dropped_streams: 0,
@@ -1666,7 +1726,8 @@ fn source_has_inband_sps(ictx: &mut format::context::Input, video_ist_index: usi
             // AVCC
             let mut i = 0;
             while i + 4 <= data.len() {
-                let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+                let len =
+                    u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
                 if len == 0 || i + 4 + len > data.len() {
                     break;
                 }
@@ -1694,7 +1755,9 @@ fn source_has_inband_sps(ictx: &mut format::context::Input, video_ist_index: usi
 /// Return the stream indices belonging to the first program that contains a
 /// video stream, when the container declares programs (MPEG-TS). `None` when
 /// there are no programs, in which case all streams are used.
-fn selected_program_stream_indices(ictx: &ffmpeg_next::format::context::Input) -> Option<Vec<usize>> {
+fn selected_program_stream_indices(
+    ictx: &ffmpeg_next::format::context::Input,
+) -> Option<Vec<usize>> {
     unsafe {
         let ptr = ictx.as_ptr();
         if ptr.is_null() || (*ptr).nb_programs == 0 {
@@ -1749,7 +1812,7 @@ fn smart_render_multiple_files(
     force_reencode: bool,
     allow_avc3: bool,
     source_sps_pps: Vec<Vec<u8>>,
-) -> Result<()> {
+) -> Result<SmartRenderOutcome> {
     let fmt = output_format.unwrap_or("mp4");
     let is_mp4 = fmt == "mp4" || fmt == "mov";
     let is_mkv = fmt == "matroska";
@@ -1844,8 +1907,10 @@ fn smart_render_multiple_files(
     // (HEVC, AV1, VP9, MPEG-2, ...) fall back to full re-encode through the
     // same in-process encoder path — no external ffmpeg CLI is needed.
     let mut force_reencode = force_reencode;
+    let mut codec_fallback = false;
     if source_codec != codec::Id::H264 {
         force_reencode = true;
+        codec_fallback = true;
         eprintln!(
             "smart render: source codec {:?} is not H.264; falling back to full re-encode",
             source_codec
@@ -1932,6 +1997,16 @@ fn smart_render_multiple_files(
         verify_sps: !pure_conversion,
     })?;
 
+    if codec_fallback {
+        active_spec.fallback_reason = Some("source codec is not H.264; full re-encode".into());
+        set_last_encoder_report(EncoderReport {
+            requested: encoder_pref.to_string(),
+            encoder: active_spec.name.clone(),
+            hardware: active_spec.hardware,
+            fallback_reason: active_spec.fallback_reason.clone(),
+        });
+    }
+
     if inject_sps && allow_avc3 && render_is_mp4 && !pure_conversion {
         use_avc3 = true;
     }
@@ -1969,7 +2044,6 @@ fn smart_render_multiple_files(
         };
     }
 
-
     // Audio output streams: always re-encoded with one continuous sample
     // counter.  This is cheap next to video and avoids AAC priming gaps.
     let max_ist_index = input_streams.iter().map(|s| s.index()).max().unwrap_or(0);
@@ -1987,7 +2061,11 @@ fn smart_render_multiple_files(
     let source_is_ts = first_clip_path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts") || e.eq_ignore_ascii_case("m2ts"))
+        .map(|e| {
+            e.eq_ignore_ascii_case("ts")
+                || e.eq_ignore_ascii_case("mts")
+                || e.eq_ignore_ascii_case("m2ts")
+        })
         .unwrap_or(false);
     // MP2 audio in .ts is stream-copied instead of re-encoded — unless a
     // sync plan is active, which a packet copy cannot apply.
@@ -2016,8 +2094,16 @@ fn smart_render_multiple_files(
             sync_active,
             audio_sample_rate,
             audio_channels,
-            if ist_sr > 0 { Some(ist_sr as u32) } else { None },
-            if ist_ch > 0 { Some(ist_ch as u32) } else { None },
+            if ist_sr > 0 {
+                Some(ist_sr as u32)
+            } else {
+                None
+            },
+            if ist_ch > 0 {
+                Some(ist_ch as u32)
+            } else {
+                None
+            },
         );
         if audio_copy {
             let mut ost = octx
@@ -2175,7 +2261,13 @@ fn smart_render_multiple_files(
         let seg_end = segment.range.end.to_seconds();
         let start_offset_seconds = start_offset(clip_path, video_ist_index);
         let source_duration = format::input(clip_path)
-            .map(|c| if c.duration() > 0 { c.duration() as f64 / 1_000_000.0 } else { 0.0 })
+            .map(|c| {
+                if c.duration() > 0 {
+                    c.duration() as f64 / 1_000_000.0
+                } else {
+                    0.0
+                }
+            })
             .unwrap_or(0.0);
         // Only treat a segment that starts at the file head as a "whole-file"
         // export when its end is actually close to the source duration.  The
@@ -2196,7 +2288,9 @@ fn smart_render_multiple_files(
                 start: seg_start,
                 end: effective_seg_end,
             }]
-         } else if seg_start <= 1e-6 && (source_duration <= 0.0 || seg_end >= source_duration - whole_file_tol) {
+        } else if seg_start <= 1e-6
+            && (source_duration <= 0.0 || seg_end >= source_duration - whole_file_tol)
+        {
             let mut ictx = format::input(clip_path)
                 .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
             if first_packet_is_idr(&mut ictx, video_ist_index, start_offset_seconds, seg_start) {
@@ -2517,8 +2611,26 @@ fn smart_render_multiple_files(
     // written directly to `output_path` (== render_path).  If the direct
     // write succeeded, the file is complete and atomic (temp + rename
     // handled by the caller via atomic_write).
+    // Determine the actual audio path taken.
+    let transcoded_count = audio_transcoders.iter().filter(|t| t.is_some()).count();
+    let audio_path = if audio_copy_streams.is_empty() && transcoded_count == 0 {
+        "none".to_string()
+    } else if audio_copy_streams.is_empty() {
+        "re-encode".to_string()
+    } else if transcoded_count == 0 {
+        "copy".to_string()
+    } else {
+        "mixed".to_string()
+    };
+
+    let outcome = SmartRenderOutcome {
+        video_copied: !force_reencode,
+        audio_path,
+        fallback_reason: active_spec.fallback_reason.clone(),
+    };
+
     progress(1.0);
-    Ok(())
+    Ok(outcome)
 }
 
 /// Stream-copy the Matroska intermediate into the final MP4/MOV.
@@ -2930,7 +3042,11 @@ fn copy_part(
         let pkt_pts = raw_pts + wrap_offset;
         // adjust dts similarly
         let raw_dts = pkt.dts().unwrap_or(raw_pts);
-        let dts_wrap = if raw_dts + (1i64 << 32) < raw_pts { wrap_offset + (1i64 << 33) } else { wrap_offset };
+        let dts_wrap = if raw_dts + (1i64 << 32) < raw_pts {
+            wrap_offset + (1i64 << 33)
+        } else {
+            wrap_offset
+        };
         let pkt_dts = raw_dts + dts_wrap;
         let pkt_seconds = pkt_pts as f64 * tb_sec - start_offset_seconds;
         if pkt_seconds < part.start - EPS {
@@ -3030,7 +3146,8 @@ fn copy_part(
         *last_dts = new_dts;
         wrote = true;
         pkt_count = pkt_count.wrapping_add(1);
-        if seg_end > seg_start && total_segments > 0
+        if seg_end > seg_start
+            && total_segments > 0
             && (pkt_count & 511 == 0 || last_progress.elapsed().as_millis() >= 100)
         {
             let local = ((pkt_seconds - part.start) / (part.end - part.start)).clamp(0.0, 1.0);
@@ -3382,12 +3499,12 @@ fn reencode_part(
                     FrameForgeError::Export(format!("video encode write failed: {e}"))
                 })?;
             }
-        part_last_pts = new_pts;
-        part_last_dts = new_dts;
-        *last_pts = new_pts;
-        *last_dts = new_dts;
-        wrote = true;
-    }
+            part_last_pts = new_pts;
+            part_last_dts = new_dts;
+            *last_pts = new_pts;
+            *last_dts = new_dts;
+            wrote = true;
+        }
         Ok(())
     };
 
@@ -3441,12 +3558,12 @@ fn reencode_part(
                 )))
             }
         } {
-            feed_frame(&frame).map_err(|e| {
-                FrameForgeError::Export(format!("feed_frame failed: {e}"))
-            })?;
+            feed_frame(&frame)
+                .map_err(|e| FrameForgeError::Export(format!("feed_frame failed: {e}")))?;
         }
         reenc_pkt_count = reenc_pkt_count.wrapping_add(1);
-        if seg_end > seg_start && total_segments > 0
+        if seg_end > seg_start
+            && total_segments > 0
             && (reenc_pkt_count & 511 == 0 || reenc_last_progress.elapsed().as_millis() >= 100)
         {
             let local = ((pkt_seconds - part.start) / (part.end - part.start)).clamp(0.0, 1.0);
@@ -3741,7 +3858,8 @@ fn process_audio(
                     if of.samples() == 0 {
                         continue;
                     }
-                    let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
+                    let seg_end_samples =
+                        ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
                     enqueue_audio_frame(t, octx, &mut of, seg_end_samples)?;
                 }
             } else {
@@ -5049,11 +5167,19 @@ mod tests {
 
     #[test]
     fn mp2_copy_only_without_active_sync() {
-        assert!(audio_stream_copied(true, true, false, true, false, false, None, None, None, None));
+        assert!(audio_stream_copied(
+            true, true, false, true, false, false, None, None, None, None
+        ));
         // The regression: an active sync plan must force re-encoding.
-        assert!(!audio_stream_copied(true, true, false, true, false, true, None, None, None, None));
-        assert!(!audio_stream_copied(false, true, false, true, false, false, None, None, None, None));
-        assert!(!audio_stream_copied(true, false, false, true, false, false, None, None, None, None));
+        assert!(!audio_stream_copied(
+            true, true, false, true, false, true, None, None, None, None
+        ));
+        assert!(!audio_stream_copied(
+            false, true, false, true, false, false, None, None, None, None
+        ));
+        assert!(!audio_stream_copied(
+            true, false, false, true, false, false, None, None, None, None
+        ));
     }
 
     #[test]
@@ -5104,7 +5230,7 @@ mod tests {
 
     #[test]
     fn split_nals_annexb_roundtrip() {
-        let data = [0u8,0,0,1, 7,1,2,3, 0,0,0,1, 5,4,5,6];
+        let data = [0u8, 0, 0, 1, 7, 1, 2, 3, 0, 0, 0, 1, 5, 4, 5, 6];
         let nals = split_nals(&data);
         assert_eq!(nals.len(), 2);
         assert_eq!(nals[0].0, 7);
@@ -5114,20 +5240,20 @@ mod tests {
     #[test]
     fn inject_sps_pps_adds_when_idr_missing_sps() {
         // packet with single IDR nal (type 5), no sps
-        let mut pkt = vec![0u8,0,0,1, 5, 9,9];
-        let sps = vec![vec![7u8, 1,2], vec![8u8, 3,4]];
+        let pkt = vec![0u8, 0, 0, 1, 5, 9, 9];
+        let sps = vec![vec![7u8, 1, 2], vec![8u8, 3, 4]];
         let out = inject_sps_pps(&pkt, &sps);
         // should now contain sps (type7) and pps (type8) before idr
         let nals = split_nals(&out);
-        assert!(nals.iter().any(|(t,_)| *t == 7));
-        assert!(nals.iter().any(|(t,_)| *t == 8));
-        assert!(nals.iter().any(|(t,_)| *t == 5));
+        assert!(nals.iter().any(|(t, _)| *t == 7));
+        assert!(nals.iter().any(|(t, _)| *t == 8));
+        assert!(nals.iter().any(|(t, _)| *t == 5));
     }
 
     #[test]
     fn inject_sps_pps_noop_when_sps_present() {
-        let pkt = vec![0u8,0,0,1, 7,1,2, 0,0,0,1, 5,9];
-        let sps = vec![vec![7u8, 9,9]];
+        let pkt = vec![0u8, 0, 0, 1, 7, 1, 2, 0, 0, 0, 1, 5, 9];
+        let sps = vec![vec![7u8, 9, 9]];
         let out = inject_sps_pps(&pkt, &sps);
         assert_eq!(out, pkt);
     }
@@ -5136,11 +5262,11 @@ mod tests {
     fn extract_sps_pps_nals_avcc() {
         // avcC with 1 sps (len 3) + 1 pps (len 2)
         let mut avcc = vec![1u8, 0x42, 0, 0x1e, 0xff, 1]; // version/profile/compat/level + num_sps count in low 5 bits? Actually extradata[5]=num_sps
-        // extradata[5] should be 0xE1? Let's build manually: bytes: 0 version, profile, compat, level, length_size-1=3 (0xff), num_sps=1 (0x01? low 5 bits). Use 0x01.
+                                                          // extradata[5] should be 0xE1? Let's build manually: bytes: 0 version, profile, compat, level, length_size-1=3 (0xff), num_sps=1 (0x01? low 5 bits). Use 0x01.
         let mut v = vec![1u8, 0x42, 0x00, 0x1e, 0xff, 0x01];
-        v.extend_from_slice(&[0,3, 7,1,2]);
+        v.extend_from_slice(&[0, 3, 7, 1, 2]);
         v.push(1);
-        v.extend_from_slice(&[0,2, 8,3]);
+        v.extend_from_slice(&[0, 2, 8, 3]);
         let nals = extract_sps_pps_nals(&v);
         assert_eq!(nals.len(), 2);
         assert_eq!(nals[0][0] & 0x1f, 7);

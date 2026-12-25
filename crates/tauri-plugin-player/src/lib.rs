@@ -8,7 +8,7 @@ use base64::Engine;
 use frameforge_core_types::FrameForgeError;
 use frameforge_mpv_adapter::MpvPlayer;
 use frameforge_scrub_engine::ScrubSession;
-use image::{ImageBuffer, Rgba, imageops};
+use image::{imageops, ImageBuffer, Rgba};
 use png::Encoder;
 
 /// Single TrackInfo definition (owned by mpv-adapter, which is

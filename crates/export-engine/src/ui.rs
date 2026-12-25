@@ -33,7 +33,7 @@ pub fn export_reason(plan: &ExportPlan, path: ExportPath) -> String {
             "cuts are not keyframe-aligned; boundary GOPs are re-encoded".to_string()
         }
         ExportPath::FullReencode => {
-            if !plan.merge_plan.copy_compatible {
+            if !plan.merge_plan.video_copy_compatible {
                 "sources are not compatible for stream copy".to_string()
             } else {
                 "lossless copy is not possible for these cuts".to_string()

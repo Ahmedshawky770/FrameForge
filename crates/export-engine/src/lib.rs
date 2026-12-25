@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) mod vaapi;
 
 mod smart;
-pub use smart::{SmartRenderExecutor, TsToMp4Executor, ConvertTsToMp4Executor};
+pub use smart::{ConvertTsToMp4Executor, SmartRenderExecutor, TsToMp4Executor};
 
 mod split;
 pub use split::split_segment_internal;

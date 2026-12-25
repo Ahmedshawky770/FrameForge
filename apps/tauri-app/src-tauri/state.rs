@@ -490,7 +490,11 @@ mod tests {
                 !s.cancel.is_cancelled(),
                 "begin_export must install a fresh cancellation token"
             );
-            assert_eq!(f32::from_bits(s.progress.load(Ordering::Relaxed)), 0.0, "begin_export must reset progress");
+            assert_eq!(
+                f32::from_bits(s.progress.load(Ordering::Relaxed)),
+                0.0,
+                "begin_export must reset progress"
+            );
         }
         drop(guard);
         // Cancelling again must not poison the following export either.

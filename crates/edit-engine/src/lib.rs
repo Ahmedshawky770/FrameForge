@@ -66,6 +66,10 @@ pub struct MergePlan {
     /// re-encoded.
     #[serde(default)]
     pub copy_compatible: bool,
+    /// Video streams alone are compatible enough to smart-copy their GOPs
+    /// even when audio streams differ (audio is transcoded in that case).
+    #[serde(default)]
+    pub video_copy_compatible: bool,
     pub reasons: Vec<String>,
     pub alternative: String,
 }
@@ -535,6 +539,7 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     }
 
     let report = analyze_compatibility_tracks_with_clips(&edl.tracks, &edl.clips)?;
+    let video_report = analyze_video_compatibility_tracks_with_clips(&edl.tracks, &edl.clips)?;
     let lossless = edl.export.mode == ExportMode::StreamCopy
         && report.lossless_possible
         && all_keyframe_aligned;
@@ -547,11 +552,13 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     // Gating it on StreamCopy mode made every x264/vaapi/nvenc export
     // skip smart rendering entirely.
     let copy_compatible = report.lossless_possible;
+    let video_copy_compatible = video_report.lossless_possible;
 
     let merge_plan = MergePlan {
         order,
         lossless,
         copy_compatible,
+        video_copy_compatible,
         reasons: report.reasons.clone(),
         alternative: report.alternative.clone(),
     };
@@ -658,6 +665,26 @@ fn snap_cut_points(
 /// items). Paths that cannot be probed or that have no video stream produce
 /// an error naming the offending file instead of being silently skipped.
 pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityReport> {
+    analyze_compatibility_paths_with_kinds(
+        paths,
+        &[
+            frameforge_media_probe::StreamKind::Video,
+            frameforge_media_probe::StreamKind::Audio,
+            frameforge_media_probe::StreamKind::Subtitle,
+        ],
+    )
+}
+
+/// Video-only compatibility: ignores audio/subtitle parameter differences so
+/// H.264 video can be smart-copied while audio is transcoded separately.
+pub fn analyze_video_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityReport> {
+    analyze_compatibility_paths_with_kinds(paths, &[frameforge_media_probe::StreamKind::Video])
+}
+
+fn analyze_compatibility_paths_with_kinds(
+    paths: &[PathBuf],
+    kinds_filter: &[frameforge_media_probe::StreamKind],
+) -> Result<CompatibilityReport> {
     // Deduplicate while preserving order so a repeated clip does not create
     // spurious mismatches.
     let mut unique: Vec<PathBuf> = Vec::new();
@@ -693,16 +720,12 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
     // differently ordered streams produced missing segments or index
     // panics instead of a clean re-encode decision.
     use frameforge_media_probe::StreamKind;
+    let kinds_filter = kinds_filter;
     let mapped = |result: &frameforge_media_probe::ProbeResult| -> Vec<StreamParams> {
         result
             .streams
             .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    StreamKind::Video | StreamKind::Audio | StreamKind::Subtitle
-                )
-            })
+            .filter(|s| kinds_filter.contains(&s.kind))
             .map(StreamParams::from_stream_info)
             .collect()
     };
@@ -710,12 +733,7 @@ pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityRep
         result
             .streams
             .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    StreamKind::Video | StreamKind::Audio | StreamKind::Subtitle
-                )
-            })
+            .filter(|s| kinds_filter.contains(&s.kind))
             .map(|s| s.kind.clone())
             .collect()
     };
@@ -814,6 +832,25 @@ fn analyze_compatibility_tracks_with_clips(
         }
     }
     analyze_compatibility_paths(&paths)
+}
+
+/// Video-only compatibility across tracks (ignores audio/subtitle differences).
+fn analyze_video_compatibility_tracks_with_clips(
+    tracks: &[Track],
+    clips: &[Clip],
+) -> Result<CompatibilityReport> {
+    let derive_idx = first_deriving_track(tracks);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (track_idx, track) in tracks.iter().enumerate() {
+        if matches!(track.kind, TrackKind::Video) {
+            for item in track_items(track, clips, Some(track_idx) == derive_idx).iter() {
+                if item.enabled {
+                    paths.push(item.path.clone());
+                }
+            }
+        }
+    }
+    analyze_video_compatibility_paths(&paths)
 }
 
 /// Public compatibility analyzer.

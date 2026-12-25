@@ -2,10 +2,10 @@
 //!   cargo test -p frameforge-export-engine --test phase2_large -- --ignored --nocapture
 
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Track, TrackKind,
-    Timestamp, Timebase,
+    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
+    Timestamp, Track, TrackKind,
 };
-use frameforge_export_engine::{ExportExecutor, SmartRenderExecutor, CancelToken};
+use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -62,10 +62,31 @@ fn phase2_whole_file_success_and_strict_decode() {
     let out = dir.join("out.mp4");
     // generate a 60s H.264+MP2 TS
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
-               "-f", "lavfi", "-i", "sine=f=1000", "-t", "60",
-               "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M",
-               "-c:a", "mp2", "-b:a", "128k", "-f", "mpegts"])
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x480:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=1000",
+            "-t",
+            "60",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "2M",
+            "-c:a",
+            "mp2",
+            "-b:a",
+            "128k",
+            "-f",
+            "mpegts",
+        ])
         .arg(&src)
         .status();
 
@@ -88,11 +109,15 @@ fn phase2_whole_file_success_and_strict_decode() {
         assert!(!name.ends_with(".tmp"), "leftover temp: {}", name);
     }
 
-
     // duration within one frame (~1/30s)
     let out_probe = frameforge_media_probe::probe(&out).expect("probe out");
     let out_dur = out_probe.format.duration_sec.unwrap_or(0.0);
-    assert!((out_dur - dur).abs() < 0.1, "duration mismatch: {} vs {}", out_dur, dur);
+    assert!(
+        (out_dur - dur).abs() < 0.1,
+        "duration mismatch: {} vs {}",
+        out_dur,
+        dur
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -112,9 +137,23 @@ fn phase2_no_leftover_temp_on_failure() {
     let src = dir.join("src.ts");
     let out = dir.join("out.mp4");
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
-               "-t", "5", "-c:v", "libx264", "-preset", "ultrafast",
-               "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-t",
+            "5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(5.0);
     // point destination at a read-only dir to force failure
@@ -122,7 +161,8 @@ fn phase2_no_leftover_temp_on_failure() {
     let mut edl = make_edl(&src, dur);
     edl.export.destination = bad_out.clone();
     let plan = frameforge_edit_engine::plan_export(&edl).expect("plan");
-    let mut exec = SmartRenderExecutor::new(edl.clips, bad_out.clone(), "copy".into(), "fast".into());
+    let mut exec =
+        SmartRenderExecutor::new(edl.clips, bad_out.clone(), "copy".into(), "fast".into());
     let res = exec.run(&plan, &|_| {}, &CancelToken::new());
     assert!(res.is_err(), "expected failure");
     // no .tmp leftover in source dir
@@ -142,9 +182,23 @@ fn phase2_cancel_no_leftover_temp() {
     let src = dir.join("src.ts");
     let out = dir.join("out.mp4");
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
-               "-t", "30", "-c:v", "libx264", "-preset", "ultrafast",
-               "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(30.0);
     let mut edl = make_edl(&src, dur);

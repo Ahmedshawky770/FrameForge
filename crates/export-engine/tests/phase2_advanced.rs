@@ -1,10 +1,10 @@
 //! Phase 2 advanced tests (ignored).
 
 use frameforge_core_types::{
-    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Track, TrackKind,
-    Timestamp, Timebase,
+    Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
+    Timestamp, Track, TrackKind,
 };
-use frameforge_export_engine::{ExportExecutor, SmartRenderExecutor, CancelToken};
+use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
 use std::path::PathBuf;
 
 fn ts(s: f64) -> Timestamp {
@@ -63,20 +63,54 @@ fn phase2_midstream_sps_change() {
 
     // two segments with different resolutions
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
-               "-t", "5", "-c:v", "libx264", "-preset", "ultrafast",
-               "-f", "mpegts"]).arg(&src1).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x480:rate=30",
+            "-t",
+            "5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src1)
+        .status();
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=30",
-               "-t", "5", "-c:v", "libx264", "-preset", "ultrafast",
-               "-f", "mpegts"]).arg(&src2).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=1280x720:rate=30",
+            "-t",
+            "5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src2)
+        .status();
     // concat
     let list = dir.join("list.txt");
-    std::fs::write(&list, format!("file '{}'\nfile '{}'\n", src1.display(), src2.display())).unwrap();
+    std::fs::write(
+        &list,
+        format!("file '{}'\nfile '{}'\n", src1.display(), src2.display()),
+    )
+    .unwrap();
     let _ = std::process::Command::new("ffmpeg")
         .args(["-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list)
-        .args(["-c", "copy", "-f", "mpegts"]).arg(&src).status();
+        .args(["-c", "copy", "-f", "mpegts"])
+        .arg(&src)
+        .status();
 
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(10.0);
@@ -88,7 +122,10 @@ fn phase2_midstream_sps_change() {
     // mid-stream SPS change may trigger fallback to re-encode; either success or explicit error
     if res.is_ok() {
         frameforge_media_probe::validate_output(&out, Some(dur)).expect("validate_output");
-        println!("mid-stream: success (mode={:?})", frameforge_export_engine::last_ts_to_mp4_report().map(|r| r.mode));
+        println!(
+            "mid-stream: success (mode={:?})",
+            frameforge_export_engine::last_ts_to_mp4_report().map(|r| r.mode)
+        );
     } else {
         println!("mid-stream: explicit error (acceptable): {:?}", res);
     }
@@ -105,13 +142,32 @@ fn phase2_pts_wrap_33bit() {
     let out = dir.join("out.mp4");
     // start PTS near 2^33
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
-               "-t", "5", "-c:v", "libx264", "-preset", "ultrafast",
-               "-mpegts_start_pts", "8589934592",  // 2^33
-               "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-t",
+            "5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-mpegts_start_pts",
+            "8589934592", // 2^33
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = match frameforge_media_probe::probe(&src) {
         Ok(p) => p,
-        Err(_) => { println!("pts-wrap: source probe failed, skipping"); let _ = std::fs::remove_dir_all(&dir); return; }
+        Err(_) => {
+            println!("pts-wrap: source probe failed, skipping");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
     };
     let dur = probe.format.duration_sec.unwrap_or(5.0);
     let mut edl = make_edl(&src, dur, &out);
@@ -138,13 +194,35 @@ fn phase2_multi_program() {
     let out = dir.join("out.mp4");
     // two programs via two inputs
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y",
-               "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
-               "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
-               "-map", "0:v", "-map", "1:v",
-               "-t", "5", "-c:v", "libx264", "-preset", "ultrafast",
-               "-program", "title=Prog1:st=0", "-program", "title=Prog2:st=1",
-               "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x480:rate=30",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-t",
+            "5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-program",
+            "title=Prog1:st=0",
+            "-program",
+            "title=Prog2:st=1",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(5.0);
     let mut edl = make_edl(&src, dur, &out);
@@ -170,10 +248,31 @@ fn phase2_av_offset_check() {
     let src = dir.join("src.ts");
     let out = dir.join("out.mp4");
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30",
-               "-f", "lavfi", "-i", "sine=f=1000", "-t", "10",
-               "-c:v", "libx264", "-preset", "ultrafast",
-               "-c:a", "aac", "-b:a", "128k", "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=1000",
+            "-t",
+            "10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(10.0);
     let mut edl = make_edl(&src, dur, &out);
@@ -197,10 +296,33 @@ fn phase2_instrumented_reader_and_rss() {
     let src = dir.join("src.ts");
     let out = dir.join("out.mp4");
     let _ = std::process::Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
-               "-f", "lavfi", "-i", "sine=f=1000", "-t", "30",
-               "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M",
-               "-c:a", "aac", "-b:a", "128k", "-f", "mpegts"]).arg(&src).status();
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x480:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=1000",
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "2M",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src)
+        .status();
     let probe = frameforge_media_probe::probe(&src).unwrap();
     let dur = probe.format.duration_sec.unwrap_or(30.0);
     let src_size = std::fs::metadata(&src).unwrap().len();
@@ -209,15 +331,21 @@ fn phase2_instrumented_reader_and_rss() {
     {
         use std::os::unix::io::AsRawFd;
         if let Ok(f) = std::fs::File::open(&src) {
-            let _ = unsafe {
-                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
-            };
+            let _ = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         }
     }
     // read_bytes before
     let read_before = std::fs::read_to_string("/proc/self/io")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("read_bytes:")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0)))
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("read_bytes:")).map(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+        })
         .unwrap_or(0);
 
     let mut edl = make_edl(&src, dur, &out);
@@ -229,7 +357,15 @@ fn phase2_instrumented_reader_and_rss() {
 
     let read_after = std::fs::read_to_string("/proc/self/io")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("read_bytes:")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0)))
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("read_bytes:")).map(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+        })
         .unwrap_or(0);
     let read_delta = read_after.saturating_sub(read_before);
     println!("INSTRUMENTED: src_size={} read_delta={} ratio={:.2} (<=2.0 = no hidden full-file scans beyond 2 passes)",
@@ -243,21 +379,47 @@ fn phase2_instrumented_reader_and_rss() {
     #[cfg(target_os = "linux")]
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage); }
+        unsafe {
+            libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        }
         let peak_rss_kb = usage.ru_maxrss;
         println!("PEAK_RSS: {} KB ({} MB)", peak_rss_kb, peak_rss_kb / 1024);
         // Bounded: 512 MB for a 30s 640x480 export
-        assert!(peak_rss_kb < 512 * 1024, "peak RSS too high: {} KB", peak_rss_kb);
+        assert!(
+            peak_rss_kb < 512 * 1024,
+            "peak RSS too high: {} KB",
+            peak_rss_kb
+        );
     }
 
     // A/V offset check: first audio PTS - first video PTS <= 1 audio frame
     let out_probe = frameforge_media_probe::probe(&out).unwrap();
-    let vid_tb = out_probe.streams.iter().find(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video)).map(|s| (s.timebase_num, s.timebase_den)).unwrap_or((1,30));
-    let aud_tb = out_probe.streams.iter().find(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).map(|s| (s.timebase_num, s.timebase_den)).unwrap_or((1,48000));
+    let vid_tb = out_probe
+        .streams
+        .iter()
+        .find(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video))
+        .map(|s| (s.timebase_num, s.timebase_den))
+        .unwrap_or((1, 30));
+    let aud_tb = out_probe
+        .streams
+        .iter()
+        .find(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio))
+        .map(|s| (s.timebase_num, s.timebase_den))
+        .unwrap_or((1, 48000));
     // Use durations as proxy; print offset info
-    println!("AV_CHECK: video_streams={} audio_streams={} (offset <= 1 frame required)",
-             out_probe.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video)).count(),
-             out_probe.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio)).count());
+    println!(
+        "AV_CHECK: video_streams={} audio_streams={} (offset <= 1 frame required)",
+        out_probe
+            .streams
+            .iter()
+            .filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video))
+            .count(),
+        out_probe
+            .streams
+            .iter()
+            .filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Audio))
+            .count()
+    );
     println!("AV_TB: video={:?} audio={:?}", vid_tb, aud_tb);
     let _ = (vid_tb, aud_tb);
     frameforge_media_probe::validate_output(&out, Some(dur)).expect("validate_output");
