@@ -1,0 +1,114 @@
+/* ============================================================
+       RESPONSIVE DESIGN — التصميم المتجاوب
+       ============================================================ */
+    /* Below 1024px: project panel becomes a collapsible drawer, not hidden */
+    @media (max-width: 1024px) {
+      /* Primary row wraps as one block: transport + time on line 1, the
+         seek bar full-width on line 2. Row 2 already wraps internally. */
+      .timeline-row--primary { flex-wrap: wrap; }
+      .timeline-row--primary > .toolbar-divider { display: none; }
+      .timeline-row--primary > .transport-group { order: 1; }
+      .timeline-row--primary > .timeline-bar { order: 2; flex-basis: 100%; min-width: 0; }
+      .timeline-row--primary > #time-row { order: 3; margin-inline-start: auto; }
+      .timeline-row--primary > #latency-badge { order: 4; }
+      #app {
+        grid-template-columns: 1fr;
+        grid-template-rows: 1fr auto auto;
+      }
+      #project-panel {
+        grid-row: 3;
+        grid-column: 1;
+        max-height: 40vh;
+        border-inline-start: none;
+        border-top: 1px solid var(--border);
+        transition: max-height var(--transition-base), opacity var(--transition-base);
+        overflow-y: auto;
+      }
+      #project-panel.collapsed {
+        max-height: 0;
+        opacity: 0;
+        padding: 0;
+        overflow: hidden;
+      }
+      #btn-toggle-panel { display: inline-flex; }
+      .export-controls {
+        grid-template-columns: 1fr auto;
+      }
+      .export-actions {
+        width: 100%;
+        justify-content: stretch;
+      }
+      .export-actions button {
+        flex: 1;
+        white-space: normal;
+      }
+    }
+
+    @media (max-width: 640px) {
+      button, input, select {
+        min-height: 44px;
+      }
+      #timeline {
+        padding: var(--space-2);
+        gap: var(--space-1);
+      }
+      .timeline-row { flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+      /* Wrapped rows read by grouping, not by dividers — a lone divider at
+         a line start is noise. The volume slider keeps its 4px track
+         instead of inheriting the 44px touch-min-height as painted box. */
+      .timeline-row--secondary > .toolbar-divider { display: none; }
+      #timeline input[type="range"] { min-height: 0; height: 24px; }
+      .timeline-row--primary > .transport-group { flex-wrap: wrap; }
+      #toolbar-group-secondary { margin-inline-start: 0; }
+      .timeline-row--secondary > .subtitle-row { flex-basis: 100%; }
+      .timeline-row--secondary > .status { flex: 1 1 100%; }
+      .row {
+        min-width: 0;
+        flex-wrap: wrap;
+        gap: var(--space-1);
+      }
+      .row label {
+        min-width: 0;
+        flex: 0 0 auto;
+      }
+      #project-panel { max-height: 35vh; }
+      #project-panel.collapsed { max-height: 0; }
+      #video-surface #placeholder { padding: var(--space-4); }
+      #clip-list { max-height: 160px; padding: var(--space-1); }
+      .export-controls {
+        grid-template-columns: 1fr;
+        gap: var(--space-2);
+      }
+      .export-actions {
+        width: 100%;
+        justify-content: stretch;
+      }
+      .export-actions button {
+        flex: 1;
+        white-space: normal;
+      }
+      #keyboard-hint {
+        font-size: var(--text-xs);
+        padding: 0 var(--space-2);
+      }
+    }
+
+    @media (max-width: 480px) {
+      #project-panel { max-height: 30vh; }
+      #timeline { padding: var(--space-2) var(--space-1); }
+      .timeline-bar { min-width: 0; }
+      .clip-item {
+        gap: var(--space-1);
+        padding: var(--space-1);
+      }
+      .clip-item .clip-range {
+        min-width: 60px;
+        font-size: var(--text-xs);
+      }
+      #play-icon {
+        font-size: var(--text-2xl);
+        width: 52px;
+        height: 52px;
+      }
+    }
+

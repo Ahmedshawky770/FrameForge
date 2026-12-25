@@ -1,0 +1,186 @@
+    /* ============================================================
+       COMPONENTS
+       ============================================================ */
+    .status {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      margin-inline-start: auto;
+      white-space: nowrap;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex: 0 1 auto;
+      min-width: 0;
+      flex-wrap: wrap;
+      box-sizing: border-box;
+    }
+    .row label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      flex: 0 0 auto;
+      min-width: 0;
+      white-space: nowrap;
+      user-select: none;
+      font-weight: 500;
+    }
+    .row > input,
+    .row > select {
+      min-width: 0;
+    }
+    /* Timeline row internals: each control takes its natural width and
+       shrinks/truncates before the row wraps. */
+    #timeline .row > label { flex: 0 0 auto; }
+    #time-display { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    #volume-bar { flex: 1 1 80px; min-width: 56px; max-width: 150px; width: auto; }
+    /* No internal wrap: when the row is tight the track select (min-width 0)
+       shrinks and truncates instead of pushing Apply onto a second line. */
+    #subtitle-row { flex-wrap: nowrap; }
+    #subtitle-row select { flex: 0 1 170px; min-width: 0; }
+    #subtitle-row .check-label { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 0 auto; white-space: nowrap; }
+    #subtitle-delay { flex: 0 0 4em; width: 4em; }
+    #locale-toggle, #theme-toggle { font-size: var(--text-xs); padding: var(--space-1) var(--space-2); }
+    #btn-toggle-panel { display: none; }
+    #keyboard-hint {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      margin-top: var(--space-2);
+      text-align: center;
+      user-select: none;
+    }
+
+    /* Reduced motion */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+      #play-overlay, #timeline.visible, .timeline-progress { transition: none !important; }
+      #toast { transition: none !important; }
+      .timeline-thumb { transition: none !important; }
+      .dropdown-content.show { animation: none !important; }
+      .skeleton { animation: none !important; }
+    }
+
+    /* Toast notification */
+    #toast {
+      position: fixed;
+      bottom: var(--space-6);
+      inset-inline-start: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.85);
+      color: #fff;
+      padding: var(--space-2) var(--space-4);
+      border-radius: var(--radius-md);
+      font-size: var(--text-sm);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity var(--transition-base), transform var(--transition-base);
+      z-index: var(--z-toast);
+      box-shadow: var(--shadow-lg);
+      white-space: nowrap;
+    }
+    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* Language switcher dropdown */
+    .dropdown { position: relative; display: inline-block; }
+    .dropdown-content {
+      display: none;
+      position: fixed;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      min-width: 140px;
+      max-width: min(260px, calc(100vw - var(--space-8)));
+      max-height: 60vh;
+      overflow-y: auto;
+      z-index: var(--z-sticky);
+      box-shadow: var(--shadow-lg);
+      transform-origin: top left;
+    }
+    [dir="rtl"] .dropdown-content { transform-origin: top right; }
+    .dropdown-content.show {
+      display: block;
+      animation: fadeIn var(--transition-fast);
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .dropdown-item {
+      padding: var(--space-2) var(--space-3);
+      cursor: pointer;
+      color: var(--text);
+      font-size: var(--text-sm);
+    }
+    .dropdown-item:hover { background: var(--surface-hover); }
+    .dropdown-item.active {
+      font-weight: bold;
+      color: var(--accent-text);
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+    .dropdown-item:focus-visible { outline: var(--focus-ring); outline-offset: calc(-1 * var(--focus-offset)); }
+
+    /* Latency badge */
+    .latency-badge {
+      display: none;
+      font-size: var(--text-xs);
+      padding: var(--space-1) var(--space-3);
+      background: var(--surface-hover);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--text-subtle); border-radius: var(--radius-md); }
+    ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+    /* Subtle seeking indicator */
+    #timeline-bar.seeking { box-shadow: 0 0 0 1px var(--accent); opacity: 0.85; }
+
+
+    /* --- Empty states polish --- */
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-2);
+      padding: var(--space-8) var(--space-4);
+      text-align: center;
+      color: var(--text-muted);
+    }
+    .empty-state svg { opacity: 0.5; }
+    .empty-state p { font-weight: 600; color: var(--text); }
+    .empty-state small { font-size: var(--text-xs); }
+
+    /* --- Hover micro-interactions --- */
+    button, .merge-btn, .convert-btn {
+      transition: transform var(--transition-fast), background-color var(--transition-fast), box-shadow var(--transition-fast);
+    }
+    button:hover:not(:disabled), .merge-btn:hover, .convert-btn:hover {
+      transform: translateY(-1px);
+    }
+    button:active:not(:disabled), .merge-btn:active, .convert-btn:active {
+      transform: translateY(0);
+    }
+
+    /* --- Keyboard focus polish --- */
+    :focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: var(--focus-offset);
+      border-radius: var(--radius-sm);
+    }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+    }

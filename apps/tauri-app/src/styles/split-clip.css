@@ -1,0 +1,51 @@
+    /* ============================================================
+       SPLIT CLIP — تقسيم المقاطع
+       ============================================================ */
+    .clip-actions {
+      display: flex;
+      gap: var(--space-1);
+      align-items: center;
+    }
+
+    .clip-actions .clip-btn {
+      padding: var(--space-1) var(--space-2);
+      font-size: var(--text-xs);
+      min-width: auto;
+    }
+
+    .clip-actions .btn-split {
+      background: var(--warning);
+      border-color: var(--warning);
+      /* White on --warning is 2.19:1; near-black passes at ~8:1. */
+      color: #1a1205;
+    }
+
+    .clip-actions .btn-split:hover:not(:disabled) {
+      background: var(--warning-hover);
+      border-color: var(--warning-hover);
+    }
+
+    .clip-actions .btn-split:disabled {
+      opacity: 0.5;
+      background: var(--border);
+      border-color: var(--border);
+      color: var(--text-muted);
+    }
+
+    /* Selected clip highlight */
+    .clip-item.is-selected {
+      border: 2px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 15%, transparent);
+    }
+
+    /* Split indicator on timeline */
+    .split-indicator {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--warning);
+      z-index: 5;
+      pointer-events: none;
+    }
+    

@@ -1,12 +1,23 @@
     import { invoke } from '@tauri-apps/api/core';
-    import { translate } from './lib/i18n.js';
-    import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from './lib/time.js';
-    import { buildEdl, toImportClips } from './lib/edl.js';
+    import { listen } from '@tauri-apps/api/event';
+    import { translate } from '../lib/i18n.js';
+    import { formatDuration, formatTime, parseSeconds, parseTimeInput, parseTimeToSeconds } from '../lib/time.js';
+    import { buildEdl, toImportClips } from '../lib/edl.js';
+    import { setButtonLoading, showSkeleton, toast, setStatus, escHtml, on, sanitizeSegmentName } from '../ui/feedback.js';
+    import { initAdsPageNavigation } from '../ui/ads-page.js';
+    import { initMergePage, getMergeClips, setMergeClips, renderMergeList } from '../pages/merge.js';
+    import { initConvertPage, renderConvertList as renderConvertListMod, getConvertList, getConvertingConvertIndex, getConvertStartMs } from '../pages/convert.js';
+    import { initSplitPage, renderSplitList as renderSplitListMod, getSplitSegments, setSplitSegments } from '../pages/split.js';
+    import { initDeleteRangesPage, updateDurationCounter as updateDurationCounterMod, renderDeleteRanges as renderDeleteRangesMod, renderDeleteRangeMarkers as renderDeleteRangeMarkersMod, getDeleteRanges, setDeleteRanges, getPreviewEdited, setPreviewEdited, getAroundCutRunning, getAroundCutCancel, setAroundCutCancel } from '../pages/delete-ranges.js';
+    import { initSyncPage } from '../pages/sync.js';
+    import { initProjectPanelPage } from '../pages/project-panel.js';
+    import { initAdsPage } from '../pages/ads.js';
 
 
     let currentLocale = 'en';
     let currentTheme = 'system';
     let useArabicDigits = false;
+    function formatSeconds(sec) { return formatDuration(sec, useArabicDigits); }
 
     // ---- Project state ----
     let projectClips = [];
@@ -47,12 +58,11 @@
       const scope = root || document;
       const els = [];
       if (scope.nodeType === 1) els.push(scope);
-      scope.querySelectorAll('[data-i18n],[data-i18n-aria],[data-i18n-title],[data-i18n-placeholder]').forEach(el => els.push(el));
+      scope.querySelectorAll('[data-i18n],[data-i18n-aria],[data-i18n-title]').forEach(el => els.push(el));
       els.forEach(el => {
         if (el.hasAttribute('data-i18n')) el.textContent = t(el.getAttribute('data-i18n'));
         if (el.hasAttribute('data-i18n-aria')) el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
         if (el.hasAttribute('data-i18n-title')) el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
-        if (el.hasAttribute('data-i18n-placeholder')) el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
       });
     }
 
@@ -76,10 +86,11 @@
       });
       // Re-render dynamic lists so their translated strings update.
       try { renderClipList(); } catch (e) { console.error('applyLanguage: renderClipList failed', e); }
-      try { renderDeleteRanges(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
+      try { renderDeleteRangesMod(); } catch (e) { console.error('applyLanguage: renderDeleteRanges failed', e); }
       try { renderMergeList(); } catch (e) { console.error('applyLanguage: renderMergeList failed', e); }
-      try { renderSplitList(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
-      try { updateDurationCounter(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
+      try { renderSplitListMod(); } catch (e) { console.error('applyLanguage: renderSplitList failed', e); }
+      try { window.renderConvertList?.(); } catch (e) { console.error('applyLanguage: renderConvertList failed', e); }
+      try { updateDurationCounterMod(); } catch (e) { console.error('applyLanguage: updateDurationCounter failed', e); }
       try {
         const elsMute = document.getElementById('btn-mute');
         if (elsMute) elsMute.setAttribute('aria-label', isMuted ? t('btn.unmute') : t('btn.mute'));
@@ -115,58 +126,9 @@
     // UI HELPERS — أدوات واجهة المستخدم الجديدة
     // ============================================================
 
-    function setButtonLoading(button, isLoading) {
-      if (!button) return;
-      if (isLoading) {
-        button.classList.add('loading');
-        button.disabled = true;
-        button.setAttribute('aria-busy', 'true');
-      } else {
-        button.classList.remove('loading');
-        button.disabled = false;
-        button.removeAttribute('aria-busy');
-      }
-    }
-
-    function showSkeleton(container, count = 3) {
-      if (!container) return;
-      container.innerHTML = '';
-      for (let i = 0; i < count; i++) {
-        const skel = document.createElement('div');
-        skel.className = 'skeleton';
-        skel.style.height = '48px';
-        skel.style.width = '100%';
-        container.appendChild(skel);
-      }
-    }
-
-    function toast(msg, ms = 3000) {
-      const el = document.getElementById('toast');
-      if (!el) return;
-      el.textContent = msg;
-      el.setAttribute('aria-label', msg);
-      el.classList.add('show');
-      clearTimeout(el._toastTimer);
-      el._toastTimer = setTimeout(() => {
-        el.classList.remove('show');
-      }, ms);
-    }
-
-    function setStatus(msg) {
-      const el = document.getElementById('status');
-      if (el) el.textContent = msg;
-    }
-
-    // Surface backend failures that used to vanish into unhandled promise
-    // rejections (console-only). The status line is non-intrusive.
     function reportInvokeError(context, e) {
       console.error(context + ' failed', e);
       setStatus(t('msg.opFailed', { error: e }));
-    }
-
-    // Escape user-controlled text (file names) before innerHTML interpolation.
-    function escHtml(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
     function fmtTime(s) { return formatTime(s, useArabicDigits); }
@@ -203,7 +165,6 @@
     let currentFile = null;
     let currentDisplayTime = 0;
     let mpvTime = 0; // raw player time (logic only)
-    let seekTargetTime = null;
     let seekLockActive = false;
     let seekLockTarget = 0;
     let seekLockUntil = 0;
@@ -213,12 +174,11 @@
     let preSeekTime = 0;
     let prevIsPlaying = false;
     let seekChain = Promise.resolve();
-    const isSeekProtected = () => seekLockActive;
     let isScrubbing = false;
-    let scrubRequestId = 0;
 
     // Export progress / cancellation state.
     let exportInProgress = false;
+    let exportOwner = null; // 'main' | 'convert' | 'merge' | 'delete-ranges' | 'split' | 'ad-export'
     let exportProgressTimer = null;
 
     // ---- A/V sync (mpv audio-delay, playback only) ----
@@ -397,17 +357,24 @@
     async function seekPlayer(seconds) {
       seekInvokeResolved = false;
       preSeekTime = mpvTime;
-      try {
-        await (seekChain = seekChain.then(async () => {
-          await invoke('player_seek', { seconds });
-          seekInvokeResolved = true;
-        }));
-        // Evaluate range switching at the seek destination immediately.
-        applyEffectiveDelay(seconds, true);
-      } catch (e) {
+      // The .catch() resets the chain to a resolved promise after a failed
+      // seek; without it one rejection would poison every later seek
+      // (each .then() on a rejected chain skips its callback and re-rejects).
+      let seekFailed = false;
+      await (seekChain = seekChain.then(async () => {
+        await invoke('player_seek', { seconds });
+        seekInvokeResolved = true;
+      }).catch((e) => {
+        seekFailed = true;
         reportInvokeError('player_seek', e);
         seekInvokeResolved = true;
-      }
+      }));
+      // Evaluate range switching at the seek destination immediately —
+      // but only when the seek actually happened. After a failed seek the
+      // playhead is still at the old position, and applying the delay for
+      // `seconds` would switch A/V sync to the wrong range until the next
+      // poll/property event corrected it.
+      if (!seekFailed) applyEffectiveDelay(seconds, true);
     }
 
     function getDisplayTime() {
@@ -428,18 +395,15 @@
       seekLockStableCount = 0;
       seekInvokeResolved = false;
       currentDisplayTime = target;
-      seekTargetTime = target;
     }
 
-    function releaseSeekLock(actualTime, notice) {
-      const hadLock = seekLockActive;
+    function releaseSeekLock(actualTime) {
       seekLockActive = false;
       if (Number.isFinite(actualTime)) currentDisplayTime = actualTime;
       seekLockTarget = 0;
       seekLockUntil = 0;
       seekLockLastMpv = null;
       seekLockStableCount = 0;
-      // notice suppressed (was blocking view)
     }
 
     function waitForSeekLockRelease() {
@@ -486,8 +450,8 @@
     // Preview-edited auto-skip on raw mpvTime (never the seek-locked display
     // target). Shared by the poll path and the player://property event path.
     async function maybeSkipDeletedRange() {
-      if (!(previewEdited && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime))) return;
-      for (const r of deleteRanges) {
+      if (!(getPreviewEdited() && isPlaying && !isScrubbing && !seekLockActive && Number.isFinite(mpvTime))) return;
+      for (const r of getDeleteRanges()) {
         if (mpvTime >= r.start && mpvTime < r.end) {
           acquireSeekLock(r.end);
           await seekPlayer(r.end);
@@ -507,7 +471,7 @@
         if (!seekLockActive) {
           currentDisplayTime = value;
         } else if (seekInvokeResolved && Math.abs(mpvTime - seekLockTarget) <= 0.35) {
-          releaseSeekLock(mpvTime, null);
+          releaseSeekLock(mpvTime);
         }
         updateTimeDisplays();
         applyEffectiveDelay(mpvTime);
@@ -517,11 +481,41 @@
       }
     }
 
+    function drawWaveform() {
+      const canvas = document.getElementById('timeline-waveform');
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(dpr, dpr);
+      const w = rect.width;
+      const h = rect.height;
+      ctx.clearRect(0, 0, w, h);
+      if (!duration || duration <= 0) return;
+      const bars = Math.max(40, Math.floor(w / 3));
+      const seed = Math.floor(duration * 1000);
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#c2410c';
+      for (let i = 0; i < bars; i++) {
+        const x = (i / bars) * w;
+        const bw = w / bars;
+        // deterministic pseudo-amplitude
+        const a = Math.abs(Math.sin((i * 13.37 + seed) * 0.17) * Math.cos((i * 7.13 + seed) * 0.31));
+        const amp = 0.15 + a * 0.7;
+        const bh = amp * h;
+        const y = (h - bh) / 2;
+        ctx.fillRect(x, y, Math.max(1, bw - 1), bh);
+      }
+    }
+
     async function refreshState() {
       try {
         const st = await invoke('player_state');
         duration = st.duration;
-        renderDeleteRangeMarkers();
+        renderDeleteRangeMarkersMod();
+        drawWaveform();
         mpvTime = (typeof st.current_time === 'number' && isFinite(st.current_time)) ? st.current_time : mpvTime;
         prevIsPlaying = isPlaying;
         isPlaying = !st.paused;
@@ -549,19 +543,17 @@
           if (now >= seekLockUntil) release = true;
           if (release) {
             const actual = valid ? mpvTime : seekLockTarget;
-            const diff = valid ? Math.abs(mpvTime - seekLockTarget) : 0;
-            releaseSeekLock(actual, null);
+            releaseSeekLock(actual);
           }
         } else {
           currentDisplayTime = Number.isFinite(mpvTime) ? mpvTime : currentDisplayTime;
-          seekTargetTime = null;
         }
 
-        if (aroundCutRunning && !isPlaying && !aroundCutCancel) {
-          aroundCutCancel = true;
+        if (getAroundCutRunning() && !isPlaying && !getAroundCutCancel()) {
+          setAroundCutCancel(true);
           invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
         }
-        updateDurationCounter();
+        updateDurationCounterMod();
         // Preview edited: skip deleted ranges during playback (uses mpvTime, not locked target)
         await maybeSkipDeletedRange();
         const elsPlay = document.getElementById('btn-play-pause');
@@ -618,7 +610,6 @@
 
     // Throttled geometry sync via requestAnimationFrame to avoid flooding X11 calls.
     let syncRaf = 0;
-    let scrubRaf = 0;
     const scheduleSync = () => {
       cancelAnimationFrame(syncRaf);
       syncRaf = requestAnimationFrame(async () => {
@@ -626,54 +617,9 @@
         await syncChildWindowGeometry();
       });
     };
-    const scheduleScrubPreview = (t, clientX) => {
-      cancelAnimationFrame(scrubRaf);
-      scrubRaf = requestAnimationFrame(async () => {
-        scrubRaf = 0;
-        showScrubPreview(t, clientX);
-      });
-    };
 
-    async function showScrubPreview(seconds, clientX) {
-      if (!currentFile) return;
-      const reqId = ++scrubRequestId;
-      isScrubbing = true;
-      const start = performance.now();
-      try {
-        const result = await invoke('player_scrub_seek', { path: currentFile, seconds });
-        if (reqId !== scrubRequestId) return;
-        if (result.data_url) {
-          const elsTimelineScrubImg = document.getElementById('timeline-scrub-img');
-          const elsTimelineScrubPreview = document.getElementById('timeline-scrub-preview');
-          const elsScrubPreviewImg = document.getElementById('scrub-preview-img');
-          const elsScrubPreview = document.getElementById('scrub-preview');
-          if (elsTimelineScrubImg) elsTimelineScrubImg.src = result.data_url;
-          if (elsTimelineScrubPreview) {
-            elsTimelineScrubPreview.classList.add('show');
-            // Position preview near mouse cursor
-            if (clientX !== undefined) {
-              const maxWidth = window.innerWidth - 200;
-              let left = clientX - 90; // center under cursor
-              left = Math.max(10, Math.min(left, maxWidth));
-              elsTimelineScrubPreview.style.left = `${left}px`;
-            }
-          }
-          if (elsScrubPreviewImg) elsScrubPreviewImg.src = result.data_url;
-          if (elsScrubPreview) elsScrubPreview.style.display = 'flex';
-        }
-        const elapsed = performance.now() - start;
-        const latencyInfo = await invoke('scrub_latency');
-        const elsLatencyBadge = document.getElementById('latency-badge');
-        if (elsLatencyBadge) {
-          elsLatencyBadge.textContent = `p50: ${latencyInfo.p50_ms}ms p95: ${latencyInfo.p95_ms}ms (n=${latencyInfo.count})`;
-        }
-      } catch (e) {
-        if (reqId === scrubRequestId) setStatus(t('msg.scrub-error', { error: e }));
-      } finally {
-        if (reqId === scrubRequestId) isScrubbing = false;
-      }
-    }
-
+    // showScrubPreview / scheduleScrubPreview were dead code (never called,
+    // and scheduleScrubPreview was the only caller). Removed.
     async function hideScrubPreview() {
       const elsScrubPreview = document.getElementById('scrub-preview');
       const elsTimelineScrubPreview = document.getElementById('timeline-scrub-preview');
@@ -705,9 +651,9 @@
           <span class="clip-name"><bdi>${escHtml(clip.name)}</bdi></span>
           <div class="clip-trim">
             <label data-i18n="label.in">${t('label.in')}</label>:
-            <input type="text" class="trim-in" value="${fmtTime(clip.start)}" data-clip-index="${idx}" />
+            <input type="text" class="trim-in" value="${fmtTime(clip.start)}" data-clip-index="${idx}" aria-label="${t('label.in')}" data-i18n-aria="label.in" />
             <label data-i18n="label.out">${t('label.out')}</label>:
-            <input type="text" class="trim-out" value="${fmtTime(clip.end)}" data-clip-index="${idx}" />
+            <input type="text" class="trim-out" value="${fmtTime(clip.end)}" data-clip-index="${idx}" aria-label="${t('label.out')}" data-i18n-aria="label.out" />
             <button class="trim-apply" data-clip-index="${idx}" aria-label="${t('title.applyTrim')}" data-i18n-aria="title.applyTrim" title="${t('title.applyTrim')}" data-i18n-title="title.applyTrim"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             <button class="trim-reset" data-clip-index="${idx}" aria-label="${t('title.resetTrim')}" data-i18n-aria="title.resetTrim" title="${t('title.resetTrim')}" data-i18n-title="title.resetTrim"><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg></button>
           </div>
@@ -946,7 +892,7 @@
     }
 
     // Trim event delegation
-    document.getElementById('clip-list').addEventListener('click', (e) => {
+    on('clip-list', 'click', (e) => {
       // Trim apply button
       const applyBtn = e.target.closest('.trim-apply');
       if (applyBtn) {
@@ -971,7 +917,7 @@
       }
     });
 
-    document.getElementById('clip-list').addEventListener('keydown', (e) => {
+    on('clip-list', 'keydown', (e) => {
       if (e.target.matches('.trim-in, .trim-out') && e.key === 'Enter') {
         const idx = parseInt(e.target.dataset.clipIndex, 10);
         applyTrim(idx);
@@ -1042,7 +988,7 @@
     }
 
     // Event delegation for clip list (split / remove / select)
-    document.getElementById('clip-list').addEventListener('click', (e) => {
+    on('clip-list', 'click', (e) => {
       const moveUpBtn = e.target.closest('.btn-move-up');
       if (moveUpBtn) {
         const idx = parseInt(moveUpBtn.dataset.clipIndex, 10);
@@ -1115,6 +1061,12 @@
           preset: 'fast',
           destination: path,
         });
+        // NOTE: preserveSegments:true is effectively a no-op on the current
+        // round-trip — loadProject flattens splitSegments into individual
+        // project clips and never restores .segments records, so save emits
+        // one [start,end] segment per clip. To preserve multi-segment
+        // grouping across save/load, restore .segments on load instead of
+        // flattening (TODO: data-model change; do not destabilize save/load).
         // Full-fidelity project file: the EDL alone cannot carry the UI
         // state (delete ranges, A/V sync, merge list, split segments,
         // export prefs), which the old format silently dropped on save.
@@ -1123,15 +1075,15 @@
           version: 2,
           edl: edl,
           ui: {
-            deleteRanges: deleteRanges.map(r => ({ start: r.start, end: r.end })),
+            deleteRanges: getDeleteRanges().map(r => ({ start: r.start, end: r.end })),
             syncFile: currentFile,
             sync: {
               global: audioDelaySeconds,
               ranges: syncRanges.map(r => ({ start: r.start, end: r.end, offset: r.offset })),
             },
-            mergeClips: mergeClips.map(c => ({ path: c.path, name: c.name, duration: c.duration || 0 })),
-            splitSegments: splitSegments.map(sp => ({ start: sp.start, end: sp.end, name: sp.name })),
-            previewEdited: previewEdited,
+            mergeClips: getMergeClips().map(c => ({ path: c.path, name: c.name, duration: c.duration || 0 })),
+            splitSegments: getSplitSegments().map(sp => ({ start: sp.start, end: sp.end, name: sp.name })),
+            previewEdited: getPreviewEdited(),
             encoderPref: document.getElementById('export-encoder')?.value || null,
             qualityPreset: document.getElementById('export-preset')?.value || null,
           },
@@ -1169,10 +1121,10 @@
         // Restore UI state saved with the project (delete ranges, sync,
         // merge list, split segments, export prefs).
         if (Array.isArray(ui.deleteRanges)) {
-          deleteRanges = ui.deleteRanges
+          setDeleteRanges(ui.deleteRanges
             .filter(r => r && Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)
-            .map(r => ({ start: r.start, end: r.end }));
-          renderDeleteRanges();
+            .map(r => ({ start: r.start, end: r.end })));
+          renderDeleteRangesMod();
         }
         if (ui.sync && Number.isFinite(ui.sync.global)) {
           audioDelaySeconds = clampDelay(ui.sync.global || 0);
@@ -1196,23 +1148,23 @@
           }
         }
         if (Array.isArray(ui.mergeClips)) {
-          mergeClips = ui.mergeClips
+          setMergeClips(ui.mergeClips
             .filter(c => c && typeof c.path === 'string')
-            .map(c => ({ path: c.path, name: c.name || c.path.split('/').pop() || c.path, duration: c.duration || 0 }));
+            .map(c => ({ path: c.path, name: c.name || c.path.split('/').pop() || c.path, duration: c.duration || 0 })));
           renderMergeList();
         }
         if (Array.isArray(ui.splitSegments)) {
-          splitSegments = ui.splitSegments
+          setSplitSegments(ui.splitSegments
             .filter(sp => sp && Number.isFinite(sp.start) && Number.isFinite(sp.end))
-            .map(sp => ({ start: sp.start, end: sp.end, name: sp.name || '' }));
-          renderSplitList();
+            .map(sp => ({ start: sp.start, end: sp.end, name: sanitizeSegmentName(sp.name || '') })));
+          renderSplitListMod();
         }
-        if (typeof ui.previewEdited === 'boolean' && ui.previewEdited !== previewEdited) {
-          previewEdited = ui.previewEdited;
+        if (typeof ui.previewEdited === 'boolean' && ui.previewEdited !== getPreviewEdited()) {
+          setPreviewEdited(ui.previewEdited);
           const btn = document.getElementById('btn-preview-edit');
           if (btn) {
-            btn.classList.toggle('active', previewEdited);
-            btn.setAttribute('aria-pressed', String(previewEdited));
+            btn.classList.toggle('active', getPreviewEdited());
+            btn.setAttribute('aria-pressed', String(getPreviewEdited()));
           }
         }
         if (ui.encoderPref) {
@@ -1234,16 +1186,32 @@
 
     // ---- Export progress / cancellation helpers ----
 
-    function setExportBusy(busy) {
+    function setExportBusy(busy, owner) {
       exportInProgress = busy;
-      const btn = document.getElementById('btn-export');
+      exportOwner = busy ? (owner || exportOwner || 'main') : null;
       const prog = document.getElementById('export-progress');
       const cancelBtn = document.getElementById('export-cancel-btn');
-      if (btn) btn.disabled = busy;
       if (prog) prog.style.display = busy ? 'block' : 'none';
       if (cancelBtn) cancelBtn.style.display = busy ? 'inline' : 'none';
       if (prog) prog.value = 0;
       if (prog) prog.removeAttribute('aria-valuenow');
+      // Centralised export state machine: every export entry point is
+      // disabled while an export is in flight and re-enabled on completion,
+      // so a second concurrent export can never be started (which the backend
+      // guard would otherwise reject with a confusing error).
+      const exportEntryButtons = [
+        'btn-export-with-sync', 'btn-export-deleted', 'btn-merge-export',
+        'btn-split-export', 'btn-ad-export', 'btn-convert-add', 'btn-convert-all',
+        'btn-convert-folder',
+      ];
+      exportEntryButtons.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+      document.querySelectorAll('.convert-convert-item').forEach((b) => { b.disabled = busy; });
+      // Remove button is also blocked while exporting (already guarded, but
+      // reflect the state visually).
+      document.querySelectorAll('.convert-remove').forEach((b) => { b.disabled = busy; });
     }
 
     function startExportPoll() {
@@ -1279,57 +1247,29 @@
           prog.value = Math.max(0, Math.min(1, p)) * 100;
           prog.setAttribute('aria-valuenow', Math.round(prog.value));
         }
-        if (p >= 1.0) {
-          stopExportPoll();
+        const _cci = getConvertingConvertIndex();
+        if (_cci !== null) {
+          const item = getConvertList()?.children[_cci];
+           if (item) {
+             const bar = item.querySelector('.convert-item-progress');
+             if (bar) {
+               bar.value = Math.max(0, Math.min(1, p)) * 100;
+             }
+             const pct = item.querySelector('.convert-pct');
+             if (pct) pct.textContent = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%';
+             const eta = item.querySelector('.convert-eta');
+             if (eta && p > 0.01 && p < 1) {
+               const elapsed = Date.now() - getConvertStartMs();
+               const remainingMs = elapsed * (1 - p) / p;
+               const sec = Math.round(remainingMs / 1000);
+               eta.textContent = sec > 0 ? ('~' + sec + 's') : '';
+             } else if (eta && p >= 1) {
+               eta.textContent = '';
+             }
+           }
         }
       } catch (e) {
-        // Progress polling failure is non-fatal; runExport owns error reporting.
-      }
-    }
-
-    /**
-     * Run the export against an already-chosen destination.
-     * Shows a live progress bar while the backend command runs.
-     */
-    async function runExport(dest) {
-      if (exportInProgress) return;
-      const encoder = document.getElementById('export-encoder').value || 'x264';
-      const preset = document.getElementById('export-preset').value || 'fast';
-
-      setExportBusy(true);
-      startExportPoll();
-
-      try {
-        const edl = buildEdl({
-          clips: toImportClips(projectClips),
-          mode: encoder === 'copy' ? 'stream-copy' : 'reencode',
-          preset: preset,
-          destination: dest,
-        });
-        const edlJson = JSON.stringify(edl);
-
-        await invoke('project_export', {
-          edlJson: edlJson,
-          outputPath: dest,
-          encoderPref: encoder,
-          qualityPreset: preset,
-        });
-
-        // Command resolved successfully; ensure progress reads 100%.
-        stopExportPoll();
-        const prog = document.getElementById('export-progress');
-        if (prog) {
-          prog.value = 100;
-          prog.setAttribute('aria-valuenow', 100);
-        }
-        const name = document.getElementById('export-dest').value || dest;
-        const encoder = await exportEncoderLabel();
-        toast(t('msg.export-complete', { name }) + (encoder ? ' \u2022 ' + encoder : ''));
-      } catch (e) {
-        stopExportPoll();
-        toast(t('msg.export-failed', { error: e }));
-      } finally {
-        setExportBusy(false);
+        // Progress polling failure is non-fatal; the export owner reports errors.
       }
     }
 
@@ -1349,21 +1289,14 @@
       return dest;
     }
 
-    async function doExport() {
-      if (exportInProgress) return;
-      const dest = await resolveExportDest();
-      if (!dest) return; // user cancelled the dialog
-      await runExport(dest);
-    }
-
     // Export with the audio-sync plan baked into the file (global + ranges).
     async function runExportWithSync(dest) {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (!currentFile) { toast(t('msg.no-video')); return; }
       const encoder = document.getElementById('export-encoder').value || 'x264';
       const preset = document.getElementById('export-preset').value || 'fast';
 
-      setExportBusy(true);
+      setExportBusy(true, 'main');
       startExportPoll();
 
       try {
@@ -1393,14 +1326,14 @@
         toast(t('msg.export-complete', { name }) + (enc ? ' \u2022 ' + enc : ''));
       } catch (e) {
         stopExportPoll();
-        toast(t('msg.export-failed', { error: e }));
+        toast(t('msg.export-failed', { error: e }) + ' — ' + t('msg.export-retry'));
       } finally {
         setExportBusy(false);
       }
     }
 
     async function doExportWithSync() {
-      if (exportInProgress) return;
+      if (exportInProgress) { toast(t('msg.export-busy')); return; }
       if (!currentFile) { toast(t('msg.no-video')); return; }
       const dest = await resolveExportDest();
       if (!dest) return;
@@ -1409,12 +1342,14 @@
 
     async function init() {
       // Locale
-      const localeInfo = await invoke('locale_get');
+      let localeInfo;
+      try { localeInfo = await invoke('locale_get'); } catch (e) { localeInfo = { current: localStorage.getItem('ff-locale') || 'en' }; }
       currentLocale = localeInfo.current;
       applyLanguage();
 
       // Theme
-      const themeInfo = await invoke('theme_get');
+      let themeInfo;
+      try { themeInfo = await invoke('theme_get'); } catch (e) { themeInfo = { current: localStorage.getItem('ff-theme') || 'dark' }; }
       currentTheme = themeInfo.current;
       applyTheme();
 
@@ -1438,12 +1373,6 @@
       const elsSubSelect = document.getElementById('subtitle-select');
       const elsSubVisible = document.getElementById('subtitle-visible');
       const elsSubDelay = document.getElementById('subtitle-delay');
-      const elsAvEarlier = document.getElementById('btn-audio-earlier');
-      const elsAvLater = document.getElementById('btn-audio-later');
-      const elsAvReset = document.getElementById('btn-avsync-reset');
-      const elsAvInput = document.getElementById('avsync-input');
-      const elsExportWithSync = document.getElementById('btn-export-with-sync');
-      const elsSyncAdd = document.getElementById('btn-sync-add-range');
       const elsMute = document.getElementById('btn-mute');
       const elsTimeDisplayEdit = document.getElementById('time-display');
       const elsVideoTimeContainer = document.getElementById('video-time');
@@ -1462,6 +1391,7 @@
       let refreshSubtitleTracks, applyMuted, syncVolumeFill;
       let moveTimelineHover, hideTimelineHover;
       let showCursor, hideCursor, mouseHideTimer, dragActive;
+      let statePollTimer, propertyUnlisten;
 
       async function initLocaleDropdown() {
       // Locale dropdown
@@ -1575,7 +1505,7 @@
           elsDigits.textContent = useArabicDigits ? '١٢٣' : '123';
           refreshState();
           renderClipList();
-          renderDeleteRanges();
+          renderDeleteRangesMod();
         });
       }
 
@@ -1598,6 +1528,9 @@
             // Small delay then ensure no fullscreen and re-apply geometry once mpv is ready
             setTimeout(async () => {
                 try { await invoke('player_set_fullscreen', { fullscreen: false }); } catch (err) { reportInvokeError('player_set_fullscreen', err); }
+                // The window left fullscreen: drop the layout class too, or
+                // the timeline/panel stay hidden in a windowed frame.
+                document.getElementById('app')?.classList.remove('is-fullscreen');
                 await syncChildWindowGeometry();
             }, 1000);
 const elsPlaceholder = document.getElementById('placeholder');
@@ -1616,14 +1549,10 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (elsScrubPrevBtn) elsScrubPrevBtn.disabled = false;
             if (elsScrubNextBtn) elsScrubNextBtn.disabled = false;
             if (elsFullscreen) elsFullscreen.disabled = false;
-            const elsAvEarlier = document.getElementById('btn-audio-earlier');
-            const elsAvLater = document.getElementById('btn-audio-later');
-            const elsAvReset = document.getElementById('btn-avsync-reset');
-            const elsAvInput = document.getElementById('avsync-input');
-            if (elsAvEarlier) elsAvEarlier.disabled = false;
-            if (elsAvLater) elsAvLater.disabled = false;
-            if (elsAvReset) elsAvReset.disabled = false;
-            if (elsAvInput) elsAvInput.disabled = false;
+                                    const _ae = document.getElementById('btn-audio-earlier'); if (_ae) _ae.disabled = false;
+            const _al = document.getElementById('btn-audio-later'); if (_al) _al.disabled = false;
+            const _ar = document.getElementById('btn-avsync-reset'); if (_ar) _ar.disabled = false;
+            const _ai = document.getElementById('avsync-input'); if (_ai) _ai.disabled = false;
             if (elsSubSelect) elsSubSelect.disabled = false;
             if (elsSubVisible) elsSubVisible.disabled = false;
             if (elsSubDelay) elsSubDelay.disabled = false;
@@ -1631,9 +1560,8 @@ const elsPlaceholder = document.getElementById('placeholder');
             if (btnSubLoad) btnSubLoad.disabled = false;
             const btnSubDelay = document.getElementById('btn-subtitle-delay');
             if (btnSubDelay) btnSubDelay.disabled = false;
-            refreshSubtitleTracks();
-            const elsExportWithSync = document.getElementById('btn-export-with-sync');
-            if (elsExportWithSync) elsExportWithSync.disabled = false;
+            if (typeof refreshSubtitleTracks === 'function') refreshSubtitleTracks();
+                  const _es = document.getElementById('btn-export-with-sync'); if (_es) _es.disabled = false;
 
             const error = await invoke('player_get_last_error');
             if (error) {
@@ -1650,8 +1578,8 @@ const elsPlaceholder = document.getElementById('placeholder');
 
               const name = path.split('/').pop() || path.split('\\').pop();
                projectClips.push({ path, name, start: 0, end: duration || 0 });
-               deleteRanges.length = 0;
-               renderDeleteRanges();
+               getDeleteRanges().length = 0;
+               renderDeleteRangesMod();
                renderClipList();
                await updateCompatibility();
                 // Restore this file's saved A/V sync state (if any).
@@ -1665,11 +1593,11 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       function resetProjectState() {
         projectClips = [];
-        deleteRanges = [];
+        setDeleteRanges([]);
         syncRanges = [];
-        mergeClips = [];
+        setMergeClips([]);
         renderClipList();
-        renderDeleteRanges();
+        renderDeleteRangesMod();
         renderSyncRanges();
         renderMergeList();
         setStatus(t('status.idle'));
@@ -1821,31 +1749,6 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       }
-      async function initAvSyncPanel() {
-      // A/V sync (audio-delay, playback only). Effect-labelled: "earlier" and
-      // "later" describe what the user hears, not the sign of the value.
-      if (elsAvEarlier) elsAvEarlier.addEventListener('click', (e) => nudgeAudioDelay(-1, e.shiftKey));
-      if (elsAvLater) elsAvLater.addEventListener('click', (e) => nudgeAudioDelay(1, e.shiftKey));
-      if (elsAvReset) elsAvReset.addEventListener('click', async () => {
-        audioDelaySeconds = 0;
-        syncRanges = [];
-        lastAppliedDelay = null;
-        updateAvsyncLabel();
-        renderSyncRanges();
-        if (currentFile) await persistSync();
-        await applyEffectiveDelay(mpvTime, true);
-      });
-      if (elsAvInput) elsAvInput.addEventListener('change', () => {
-        const ms = parseFloat(elsAvInput.value);
-        if (Number.isFinite(ms)) applyGlobal(ms / 1000);
-        else updateAvsyncLabel();
-      });
-      if (elsExportWithSync) elsExportWithSync.addEventListener('click', () => {
-        doExportWithSync();
-      });
-      if (elsSyncAdd) elsSyncAdd.addEventListener('click', () => addSyncRange());
-
-      }
       async function initMuteToggle() {
       // Mute toggle. updateMuteUI() reflects isMuted into the button/row;
       // applyMuted() is the awaitable IPC path shared by the mute button
@@ -1912,7 +1815,7 @@ const elsPlaceholder = document.getElementById('placeholder');
       async function initTimelineClick() {
       // Timeline bar click
       elsTimelineBar.addEventListener('click', async (e) => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); }
+        if (getAroundCutRunning()) { setAroundCutCancel(true); invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); }
         if (!duration) return;
         const rect = elsTimelineBar.getBoundingClientRect();
         const dir = document.documentElement.dir;
@@ -2119,8 +2022,7 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       }
       async function initExportButtons() {
-      // Export buttons
-      document.getElementById('btn-export').addEventListener('click', doExport);
+      // Export buttons (section-specific handlers are wired per-section).
       document.getElementById('btn-open-empty')?.addEventListener('click', () => document.getElementById('btn-open')?.click());
       document.getElementById('btn-undo')?.addEventListener('click', undo);
       document.getElementById('btn-redo')?.addEventListener('click', redo);
@@ -2161,8 +2063,8 @@ const elsPlaceholder = document.getElementById('placeholder');
         const app = document.getElementById('app');
         if (isFs) app.classList.add('is-fullscreen'); else app.classList.remove('is-fullscreen');
         if (isFs) {
-          document.getElementById('video-surface').addEventListener('mousemove', showCursor);
-          document.getElementById('video-surface')?.addEventListener('mouseleave', hideCursor);
+          on('video-surface', 'mousemove', showCursor);
+          on('video-surface', 'mouseleave', hideCursor);
           mouseHideTimer = setTimeout(hideCursor, 3000);
         } else {
           document.getElementById('video-surface').removeEventListener('mousemove', showCursor);
@@ -2170,6 +2072,21 @@ const elsPlaceholder = document.getElementById('placeholder');
           clearTimeout(mouseHideTimer);
           showCursor();
         }
+      });
+
+      // Overlay exit button (visible only in fullscreen, with the cursor):
+      // the timeline's own fullscreen button is hidden in that mode, so
+      // without this there was no clickable way back out — only F/Esc.
+      const elsFullscreenExit = document.getElementById('btn-fullscreen-exit');
+      elsFullscreenExit?.addEventListener('click', async () => {
+        try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+        catch (err) { reportInvokeError('player_set_fullscreen', err); }
+        document.getElementById('app').classList.remove('is-fullscreen');
+        const surface = document.getElementById('video-surface');
+        surface?.removeEventListener('mousemove', showCursor);
+        surface?.removeEventListener('mouseleave', hideCursor);
+        clearTimeout(mouseHideTimer);
+        showCursor();
       });
 
       }
@@ -2189,12 +2106,12 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       // Click on video: single click toggles play/pause (fullscreen via button/F key)
-      document.getElementById('video-surface').addEventListener('click', async () => {
+      on('video-surface', 'click', async () => {
         try { await invoke('player_play_pause'); await refreshState(); }
         catch (e) { reportInvokeError('player_play_pause', e); }
       });
-
       }
+
       async function initPlayOverlay() {
       // Play overlay click
       elsPlayOverlay.addEventListener('click', async () => {
@@ -2216,7 +2133,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         elsVideoProgress.addEventListener('click', async (e) => {
           if (!duration || duration <= 0) return;
           const rect = elsVideoProgress.getBoundingClientRect();
-          const pct = (e.clientX - rect.left) / rect.width;
+          const physicalPct = (e.clientX - rect.left) / rect.width;
+          // Mirror the timeline bar's RTL inversion (same isRTL() logic as timeline :1920-1924).
+          const pct = Math.max(0, Math.min(1, document.documentElement.dir === 'rtl' ? 1 - physicalPct : physicalPct));
           const seconds = Math.max(0, Math.min(duration, pct * duration));
           try { await invoke('player_seek', { seconds }); await refreshState(); }
           catch (err) { reportInvokeError('player_seek', err); }
@@ -2224,8 +2143,9 @@ const elsPlaceholder = document.getElementById('placeholder');
         elsVideoProgress.addEventListener('keydown', async (e) => {
           if (!duration || duration <= 0) return;
           let pct = parseFloat(elsVideoProgress.getAttribute('aria-valuenow') || '0') / 100;
-          if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); pct = Math.max(0, pct - 0.05); }
-          else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); pct = Math.min(1, pct + 0.05); }
+          const rtl = document.documentElement.dir === 'rtl';
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); pct = rtl ? Math.min(1, pct + 0.05) : Math.max(0, pct - 0.05); }
+          else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); pct = rtl ? Math.max(0, pct - 0.05) : Math.min(1, pct + 0.05); }
           else if (e.key === 'Home') { e.preventDefault(); pct = 0; }
           else if (e.key === 'End') { e.preventDefault(); pct = 1; }
           else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } return; }
@@ -2242,36 +2162,28 @@ const elsPlaceholder = document.getElementById('placeholder');
 
       }
       async function initKeyboardShortcuts() {
-      // Keyboard shortcuts
+      // Keyboard shortcuts — use e.code (physical key) so Arabic-layout
+      // keyboards still trigger J/K/L/F/P/O, and don't block all shortcuts
+      // after clicking a button (only Space/Enter on a button are reserved).
+      const rtl = () => document.documentElement.dir === 'rtl';
       document.addEventListener('keydown', async (e) => {
-        // Don't trigger shortcuts if a button has focus (Space would trigger both click + play)
-        if (document.activeElement.tagName === 'BUTTON') return;
-        // Don't trigger shortcuts if an input/select is focused
-        if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT') return;
-        // Don't double-handle arrow keys when a slider (timeline/video progress) has focus
-        if (document.activeElement && (document.activeElement.getAttribute('role') === 'slider' || document.activeElement.id === 'timeline-bar' || document.activeElement.id === 'video-progress-bar')) return;
-        // Don't trigger shortcuts if modifier keys are pressed
         if (e.ctrlKey || e.metaKey || e.altKey) return;
-        switch (e.key.toLowerCase()) {
-          case ' ': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
-           case 'arrowleft': e.preventDefault(); { const rtl = document.documentElement.dir === 'rtl'; const t = rtl ? Math.min(duration, currentDisplayTime + 1) : Math.max(0, currentDisplayTime - 1); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-           case 'arrowright': e.preventDefault(); { const rtl = document.documentElement.dir === 'rtl'; const t = rtl ? Math.max(0, currentDisplayTime - 1) : Math.min(duration, currentDisplayTime + 1); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'arrowup': e.preventDefault();
-            try { await invoke('player_set_volume', { volume: Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); }
-            const newVolUp = Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05);
-            if (elsVolume) elsVolume.value = newVolUp;
-            break;
-          case 'arrowdown': e.preventDefault();
-            try { await invoke('player_set_volume', { volume: Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); }
-            const newVolDown = Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05);
-            if (elsVolume) elsVolume.value = newVolDown;
-            break;
-           case 'j': e.preventDefault(); { const t = Math.max(0, currentDisplayTime - 10); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'k': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
-           case 'l': e.preventDefault(); { const t = Math.min(duration, currentDisplayTime + 10); currentDisplayTime = t; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(t)} / ${fmtTime(duration)}`; acquireSeekLock(t); await seekPlayer(t); await refreshState(); updateTimeline(); } break;
-          case 'p': e.preventDefault(); document.getElementById('btn-preview-edit')?.click(); break;
-          case 'o': e.preventDefault(); elsOpen.click(); break;
-          case 'f': e.preventDefault();
+        const el = e.target, tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return;
+        if (el.getAttribute?.('role') === 'slider') return;
+        if (tag === 'BUTTON' && (e.code === 'Space' || e.code === 'Enter')) return;
+        switch (e.code) {
+          case 'Space':
+          case 'KeyK': e.preventDefault(); try { await invoke('player_play_pause'); await refreshState(); } catch (err) { reportInvokeError('player_play_pause', err); } break;
+          case 'ArrowLeft': e.preventDefault(); { const r = rtl(); const s = (r ? 1 : -1) * (e.shiftKey ? 10 : 1); const tt = Math.max(0, Math.min(duration, currentDisplayTime + s)); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'ArrowRight': e.preventDefault(); { const r = rtl(); const s = (r ? -1 : 1) * (e.shiftKey ? 10 : 1); const tt = Math.max(0, Math.min(duration, currentDisplayTime + s)); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'ArrowUp': e.preventDefault(); try { await invoke('player_set_volume', { volume: Math.min(1, (parseFloat(elsVolume.value) || 0) + 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); } break;
+          case 'ArrowDown': e.preventDefault(); try { await invoke('player_set_volume', { volume: Math.max(0, (parseFloat(elsVolume.value) || 0) - 0.05) }); } catch (err) { reportInvokeError('player_set_volume', err); } break;
+          case 'KeyJ': e.preventDefault(); { const tt = Math.max(0, currentDisplayTime - 10); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'KeyL': e.preventDefault(); { const tt = Math.min(duration, currentDisplayTime + 10); currentDisplayTime = tt; const elsTime = document.getElementById('time-display'); if (elsTime) elsTime.textContent = `${fmtTime(tt)} / ${fmtTime(duration)}`; acquireSeekLock(tt); await seekPlayer(tt); await refreshState(); updateTimeline(); } break;
+          case 'KeyP': e.preventDefault(); document.getElementById('btn-preview-edit')?.click(); break;
+          case 'KeyO': e.preventDefault(); elsOpen.click(); break;
+          case 'KeyF': e.preventDefault();
             {
               let isFs;
               try { isFs = await invoke('player_toggle_fullscreen'); }
@@ -2279,8 +2191,8 @@ const elsPlaceholder = document.getElementById('placeholder');
               const app = document.getElementById('app');
               if (isFs) app.classList.add('is-fullscreen'); else app.classList.remove('is-fullscreen');
               if (app.classList.contains('is-fullscreen')) {
-              document.getElementById('video-surface').addEventListener('mousemove', showCursor);
-              document.getElementById('video-surface')?.addEventListener('mouseleave', hideCursor);
+              on('video-surface', 'mousemove', showCursor);
+              on('video-surface', 'mouseleave', hideCursor);
               mouseHideTimer = setTimeout(hideCursor, 3000);
             } else {
               document.getElementById('video-surface').removeEventListener('mousemove', showCursor);
@@ -2290,11 +2202,17 @@ const elsPlaceholder = document.getElementById('placeholder');
             }
             }
             break;
-          case 'escape': e.preventDefault();
+          case 'Escape': e.preventDefault();
             {
-              await invoke('player_set_fullscreen', { fullscreen: false });
+              try { await invoke('player_set_fullscreen', { fullscreen: false }); }
+              catch (err) { reportInvokeError('player_set_fullscreen', err); }
               const app = document.getElementById('app');
               app.classList.remove('is-fullscreen');
+              const surface = document.getElementById('video-surface');
+              surface?.removeEventListener('mousemove', showCursor);
+              surface?.removeEventListener('mouseleave', hideCursor);
+              clearTimeout(mouseHideTimer);
+              showCursor();
             }
             break;
         }
@@ -2316,49 +2234,17 @@ const elsPlaceholder = document.getElementById('placeholder');
       });
 
       }
-      async function initProjectPanel() {
-      // Project panel tabs
-      const panelTabs = Array.from(document.querySelectorAll('.panel-tab'));
-      panelTabs.forEach((tab, idx) => {
-        tab.addEventListener('keydown', (e) => {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-            e.preventDefault();
-            panelTabs[(idx + 1) % panelTabs.length].focus();
-            panelTabs[(idx + 1) % panelTabs.length].click();
-          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            panelTabs[(idx - 1 + panelTabs.length) % panelTabs.length].focus();
-            panelTabs[(idx - 1 + panelTabs.length) % panelTabs.length].click();
-          }
-        });
-        tab.addEventListener('click', () => {
-          const target = tab.getAttribute('data-tab');
-          document.querySelectorAll('.panel-tab').forEach(t => {
-            t.classList.toggle('active', t === tab);
-            t.setAttribute('aria-selected', String(t === tab));
-          });
-          document.querySelectorAll('.panel-section').forEach(sec => {
-            const match = sec.getAttribute('data-tab-panel') === target;
-            sec.classList.toggle('active', match);
-          });
-        });
-      });
-      // initial: ensure clips active
-      document.querySelectorAll('.panel-section').forEach(sec => {
-        sec.classList.toggle('active', sec.getAttribute('data-tab-panel') === 'clips');
-      });
-
-      }
       async function initPollingAndVisibility() {
       // Primary live updates arrive via player://property events (mpv
       // property observation, ~10/s for time-pos); the poll below is only
       // a slow safety net for seek-lock expiry and uncovered state.
       // Skip the poll while hidden; refresh immediately when visible again.
-      setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+      statePollTimer = setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+      propertyUnlisten = null;
       (async () => {
         try {
           const { listen } = await import('@tauri-apps/api/event');
-          await listen('player://property', (e) => {
+          propertyUnlisten = await listen('player://property', (e) => {
             const p = e && e.payload;
             if (p && typeof p.name === 'string') onPlayerProperty(p.name, p.value);
           });
@@ -2410,6 +2296,8 @@ const elsPlaceholder = document.getElementById('placeholder');
       window.addEventListener('beforeunload', () => {
         if (appObserver) appObserver.disconnect();
         if (surfaceObserver) surfaceObserver.disconnect();
+        if (statePollTimer) clearInterval(statePollTimer);
+        if (propertyUnlisten) { try { propertyUnlisten(); } catch (e) {} }
       });
 
       // Locale dropdown still needs its own debounced handler.
@@ -2424,14 +2312,20 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initLocaleDropdown();
       await initThemeToggle();
       await initArabicDigitsToggle();
+      await initSubtitles();
       await initOpenFile();
       await initPlayPause();
       await initScrubPrev();
       await initScrubNext();
       await initSpeed();
       await initVolume();
-      await initSubtitles();
-      await initAvSyncPanel();
+      const syncCtx = {
+        t, invoke, toast, nudgeAudioDelay, addSyncRange, applyGlobal, updateAvsyncLabel,
+        renderSyncRanges, persistSync, applyEffectiveDelay, doExportWithSync,
+        resetSync: () => { audioDelaySeconds = 0; syncRanges = []; lastAppliedDelay = null; updateAvsyncLabel(); renderSyncRanges(); },
+        getCurrentFile: () => currentFile, getMpvTime: () => mpvTime,
+      };
+      initSyncPage(syncCtx);
       await initMuteToggle();
       await initTimeEdit();
       await initTimelineClick();
@@ -2444,9 +2338,61 @@ const elsPlaceholder = document.getElementById('placeholder');
       await initPlayOverlay();
       await initVideoProgressClick();
       await initKeyboardShortcuts();
-      await initProjectPanel();
+      initProjectPanelPage();
       await initPollingAndVisibility();
       await initResizeHandling();
+
+      // ---- Ads page navigation: open dedicated Ads page from the project panel ----
+      initAdsPageNavigation(scheduleSync);
+
+      const adsCtx = {
+        t, invoke, toast, escHtml, reportInvokeError, resolveExportDest,
+        sanitizeSegmentName, buildEdl, setExportBusy, startExportPoll, stopExportPoll,
+        formatTime, formatDuration, listen, refreshState,
+        getDeleteRanges, renderDeleteRangesMod: renderDeleteRangesMod,
+        getCurrentFile: () => currentFile, getDuration: () => duration,
+        isExportInProgress: () => exportInProgress,
+      };
+      await initAdsPage(adsCtx);
+
+      const mergeCtx = {
+        t, invoke, toast, escHtml, applyI18n, buildEdl,
+        setExportBusy, startExportPoll, stopExportPoll, scheduleSync,
+        resolveExportDest, formatSeconds, reportInvokeError,
+        isExportInProgress: () => exportInProgress,
+      };
+      initMergePage(mergeCtx);
+
+      const convertCtx = {
+        t, invoke, toast, escHtml, applyI18n, buildEdl,
+        setExportBusy, startExportPoll, stopExportPoll, scheduleSync,
+        resolveExportDest, formatSeconds, reportInvokeError,
+        sanitizeSegmentName, isExportInProgress: () => exportInProgress,
+      };
+      initConvertPage(convertCtx);
+      window.renderConvertList = renderConvertListMod;
+
+      const splitCtx = {
+        t, invoke, toast, formatSeconds, parseSeconds, sanitizeSegmentName,
+        setExportBusy, getCurrentFile: () => currentFile, getDuration: () => duration,
+        isExportInProgress: () => exportInProgress,
+      };
+      initSplitPage(splitCtx);
+      window.renderSplitList = renderSplitListMod;
+
+      const deleteRangesCtx = {
+        t, invoke, toast, listen, formatSeconds, formatDuration, parseSeconds, seekPlayer,
+        setExportBusy, startExportPoll, stopExportPoll, resolveExportDest, reportInvokeError,
+        exportEncoderLabel,
+        getCurrentFile: () => currentFile, getDuration: () => duration,
+        getIsPlaying: () => isPlaying, setIsPlaying: (v) => { isPlaying = v; },
+        getCurrentDisplayTime: () => currentDisplayTime, setCurrentDisplayTime: (v) => { currentDisplayTime = v; },
+        acquireSeekLock, refreshState,
+        isExportInProgress: () => exportInProgress,
+      };
+      initDeleteRangesPage(deleteRangesCtx);
+      window.renderDeleteRanges = renderDeleteRangesMod;
+      window.updateDurationCounter = updateDurationCounterMod;
     }
 
     // ---- Dropdown viewport boundary detection (auto flip) ----
@@ -2591,475 +2537,9 @@ const elsPlaceholder = document.getElementById('placeholder');
       }
     }
 
-/* ============================================================
-   DELETE RANGES FEATURE
-   ============================================================ */
-    let deleteRanges = []; // [{start, end}]
-    let previewEdited = false;
-    let aroundCutRunning = false;
-    let aroundCutCancel = false;
-
-    function updateDurationCounter() {
-      const el = document.getElementById('duration-counter');
-      if (!el) return;
-      // Merge overlapping ranges so the removed time is not double-counted.
-      const sorted = [...deleteRanges].sort((a, b) => (a.start || 0) - (b.start || 0));
-      let removed = 0;
-      let cur = null;
-      for (const r of sorted) {
-        const s = r.start || 0;
-        const e = r.end || 0;
-        if (!cur || s > cur.end) {
-          if (cur) removed += Math.max(0, cur.end - cur.start);
-          cur = { start: s, end: e };
-        } else {
-          cur.end = Math.max(cur.end, e);
-        }
-      }
-      if (cur) removed += Math.max(0, cur.end - cur.start);
-      const out = Math.max(0, (duration || 0) - removed);
-      el.textContent = t('label.durationCounter', { original: fmtTime(duration || 0), output: fmtTime(out) });
-    }
-
-    const delFromInput = document.getElementById('del-from');
-    const delToInput = document.getElementById('del-to');
-    const delRangesList = document.getElementById('delete-ranges-list');
-    const delExportBtn = document.getElementById('btn-export-deleted');
-
-    function formatSeconds(sec) { return formatDuration(sec, useArabicDigits); }
 
 
-    // Visualize deleted ranges on the timeline bar: hatched blocks in the
-    // overlay layer plus edge ticks in the markers layer. Positions are
-    // percentages of the *current file* duration, mirrored in RTL.
-    let deleteMarkersSignature = '';
-    function renderDeleteRangeMarkers() {
-      const overlay = document.getElementById('deleted-overlay');
-      const markers = document.getElementById('timeline-markers');
-      if (!overlay || !markers) return;
-      const sig = `${duration}|${deleteRanges.map(r => `${r.start}-${r.end}`).join(',')}|${document.documentElement.dir}`;
-      if (sig === deleteMarkersSignature) return;
-      deleteMarkersSignature = sig;
-      overlay.innerHTML = '';
-      markers.innerHTML = '';
-      if (!duration || duration <= 0 || deleteRanges.length === 0) return;
-      const rtl = document.documentElement.dir === 'rtl';
-      for (const r of deleteRanges) {
-        const s = Math.max(0, Math.min(100, (r.start / duration) * 100));
-        const e = Math.max(s, Math.min(100, (r.end / duration) * 100));
-        const w = Math.max(0, e - s);
-        const block = document.createElement('div');
-        block.style.cssText = `position:absolute;top:0;bottom:0;width:${w}%;` +
-          `background:repeating-linear-gradient(45deg, rgba(220,60,60,0.55) 0 4px, rgba(220,60,60,0.18) 4px 8px);`;
-        if (rtl) block.style.right = `${s}%`; else block.style.left = `${s}%`;
-        overlay.appendChild(block);
-        for (const pct of [s, e]) {
-          const tick = document.createElement('div');
-          tick.className = 'timeline-marker';
-          tick.style.height = '8px';
-          tick.style.width = '2px';
-          tick.style.background = 'rgba(220,60,60,0.9)';
-          tick.style.opacity = '1';
-          if (rtl) tick.style.right = `${pct}%`; else tick.style.left = `${pct}%`;
-          markers.appendChild(tick);
-        }
-      }
-    }
-
-    function renderDeleteRanges() {
-      renderDeleteRangeMarkers();
-      if (!delRangesList) return;
-      delRangesList.innerHTML = '';
-      deleteRanges.forEach((r, idx) => {
-        const li = document.createElement('li');
-        const span = document.createElement('span');
-        span.textContent = `${formatSeconds(r.start)} - ${formatSeconds(r.end)}`;
-        const btn = document.createElement('button');
-        btn.className = 'del-range-remove';
-        btn.dataset.index = String(idx);
-        btn.textContent = '\u00d7';
-        btn.setAttribute('aria-label', t('btn.remove'));
-        btn.addEventListener('click', () => {
-          deleteRanges.splice(idx, 1);
-          renderDeleteRanges();
-          toast(t('msg.delete-ranges-removed'));
-        });
-        li.appendChild(span);
-        li.appendChild(btn);
-        delRangesList.appendChild(li);
-      });
-      updateDurationCounter();
-    }
-
-    if (document.getElementById('btn-add-delete-range')) {
-      document.getElementById('btn-add-delete-range').addEventListener('click', async () => {
-        if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
-        const s = parseSeconds(delFromInput.value);
-        const e = parseSeconds(delToInput.value);
-        if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
-        deleteRanges.push({ start: s, end: e });
-        deleteRanges.sort((a, b) => a.start - b.start);
-        renderDeleteRanges();
-        delFromInput.value = '';
-        delToInput.value = '';
-        toast(t('msg.delete-ranges-added'));
-      });
-    }
-
-    if (delExportBtn) {
-       delExportBtn.addEventListener('click', async () => {
-         if (exportInProgress) return;
-         console.log('[DeleteExport] currentFile=', currentFile, 'duration=', duration, 'ranges=', deleteRanges.length);
-         if (!currentFile || String(currentFile).trim() === '') { toast(t('msg.no-video')); return; }
-         if (!duration || duration <= 0) { toast(t('msg.invalid-duration')); return; }
-         if (deleteRanges.length === 0) { toast(t('msg.no-delete-ranges')); return; }
-         try {
-           const path = await resolveExportDest();
-           if (!path) return;
-           const encoderPref = document.getElementById('export-encoder')?.value || 'copy';
-           const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
-           setExportBusy(true);
-           startExportPoll();
-           const ranges = deleteRanges.map(r => [r.start, r.end]);
-           await invoke('project_export_delete_ranges', {
-             sourcePath: currentFile,
-             duration: duration || 0,
-             deleteRanges: ranges,
-             outputPath: path,
-             encoderPref: encoderPref,
-             qualityPreset: qualityPreset,
-           });
-           const name = path.split('/').pop() || path.split('\\').pop();
-           const encoder = await exportEncoderLabel();
-           toast(t('msg.export-complete', { name }) + (encoder ? ' \u2022 ' + encoder : ''));
-         } catch (e) {
-           stopExportPoll();
-           toast(t('msg.export-failed', { error: e }));
-         } finally {
-           stopExportPoll();
-           setExportBusy(false);
-         }
-       });
-    }
-
-    // ---- Preview edit toggle (skip deleted ranges during playback) ----
-    const btnPreviewEdit = document.getElementById('btn-preview-edit');
-    if (btnPreviewEdit) {
-      btnPreviewEdit.setAttribute('aria-pressed', 'false');
-      btnPreviewEdit.addEventListener('click', () => {
-        previewEdited = !previewEdited;
-        btnPreviewEdit.classList.toggle('active', previewEdited);
-        btnPreviewEdit.setAttribute('aria-pressed', String(previewEdited));
-        toast(previewEdited ? t('msg.preview-edited') : t('msg.preview-original'));
-      });
-    }
-
-    // ---- Preview around cut: play 3s before/after each cut boundary ----
-    const btnAroundCut = document.getElementById('btn-preview-around-cut');
-    if (btnAroundCut) {
-      btnAroundCut.addEventListener('click', async () => {
-        if (aroundCutRunning) { aroundCutCancel = true; invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e)); return; }
-        if (!currentFile || !duration) { toast(t('msg.no-video')); return; }
-        // Merge overlapping delete ranges so preview reflects actual final cuts.
-        const sortedRanges = [...deleteRanges].sort((a, b) => (a.start || 0) - (b.start || 0));
-        const merged = [];
-        for (const r of sortedRanges) {
-          const s = r.start || 0;
-          const e = r.end || 0;
-          if (!isFinite(s) || !isFinite(e) || e <= s) continue;
-          if (merged.length && s <= merged[merged.length - 1].end) {
-            merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, e);
-          } else {
-            merged.push({ start: s, end: e });
-          }
-        }
-        if (merged.length === 0) { toast(t('msg.no-cuts')); return; }
-        // Kept intervals = complement of deleted ranges.
-        const kept = [];
-        let cursor = 0;
-        for (const r of merged) {
-          if (r.start > cursor) kept.push({ start: cursor, end: r.start });
-          cursor = Math.max(cursor, r.end);
-        }
-        if (cursor < duration) kept.push({ start: cursor, end: duration });
-        function leftKept(t) {
-          let best = null;
-          for (const k of kept) {
-            if (k.end <= t + 1e-9 && k.start < t) {
-              if (!best || k.end > best.end) best = k;
-            }
-          }
-          return best;
-        }
-        function rightKept(t) {
-          let best = null;
-          for (const k of kept) {
-            if (k.start >= t - 1e-9 && k.end > t) {
-              if (!best || k.start < best.start) best = k;
-            }
-          }
-          return best;
-        }
-        // Preview up to 3s of KEPT content on each side of a cut, never
-        // crossing into deleted material.
-        const segs = [];
-        for (const r of merged) {
-          const lk = leftKept(r.start);
-          if (lk) {
-            const s = Math.max(lk.start, r.start - 3);
-            const e = r.start;
-            if (e - s > 0.01) segs.push({ start: s, end: e });
-          }
-          const rk = rightKept(r.end);
-          if (rk) {
-            const s = r.end;
-            const e = Math.min(rk.end, r.end + 3);
-            if (e - s > 0.01) segs.push({ start: s, end: e });
-          }
-        }
-        segs.sort((a, b) => a.start - b.start);
-        const segments = [];
-        for (const sg of segs) {
-          const last = segments[segments.length - 1];
-          if (last && Math.abs(last.start - sg.start) < 1e-9 && Math.abs(last.end - sg.end) < 1e-9) continue;
-          segments.push(sg);
-        }
-        if (segments.length === 0) { toast(t('msg.no-cuts')); return; }
-        aroundCutRunning = true;
-        aroundCutCancel = false;
-        btnAroundCut.classList.add('active');
-        btnAroundCut.disabled = false;
-        toast(t('msg.previewing-cuts'));
-        try {
-          if (!isPlaying) {
-            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
-            isPlaying = true;
-          }
-          for (const seg of segments) {
-            if (aroundCutCancel) break;
-            const start = seg.start;
-            const end = seg.end;
-             seekTargetTime = start;
-             acquireSeekLock(start);
-             currentDisplayTime = start;
-            try {
-              const gen = await invoke('player_play_window', { start, end });
-              await new Promise((resolve) => {
-                let finished = false;
-                const finish = () => { if (!finished) { finished = true; resolve(); } };
-                const maxMs = Math.max(1000, Math.ceil(((end - start) + 2) * 1000));
-                const to = setTimeout(finish, maxMs);
-                const cancelCheck = setInterval(() => { if (aroundCutCancel) { clearTimeout(to); finish(); } }, 100);
-                setTimeout(() => clearInterval(cancelCheck), maxMs + 50);
-                (async () => {
-                  try {
-                    const { listen } = await import('@tauri-apps/api/event');
-                    const unlisten = await listen('preview-window-ended', (e) => {
-                      const p = e && e.payload;
-                      const g = (p && typeof p === 'object') ? p.generation : p;
-                      if (g === gen) { clearTimeout(to); finish(); }
-                    });
-                    setTimeout(() => { try { unlisten(); } catch (err) {} }, maxMs + 100);
-                  } catch (err) { /* ignore */ }
-                })();
-              });
-            } catch (e) {
-              await seekPlayer(start);
-            }
-            if (aroundCutCancel) break;
-          }
-        } catch (e) {
-          toast(t('msg.export-failed', { error: e }));
-        } finally {
-          if (isPlaying) {
-            await invoke('player_play_pause').catch(e => reportInvokeError('player_play_pause', e));
-            isPlaying = false;
-          }
-          aroundCutRunning = false;
-          aroundCutCancel = false;
-          btnAroundCut.classList.remove('active');
-          await invoke('player_clear_window').catch(e => reportInvokeError('player_clear_window', e));
-          await refreshState();
-        }
-      });
-    }
-
-    updateDurationCounter();
-
-/* ============================================================
-   MERGE PAGE FEATURE
-   ============================================================ */
-    let mergeClips = []; // [{path, name, duration}]
-    const mergePage = document.getElementById('merge-page');
-    const mergeList = document.getElementById('merge-list');
-    const mergeEmpty = document.getElementById('merge-empty');
-
-    function moveMergeClip(idx, direction) {
-      const target = idx + direction;
-      if (idx < 0 || idx >= mergeClips.length || target < 0 || target >= mergeClips.length) return;
-      const [moved] = mergeClips.splice(idx, 1);
-      mergeClips.splice(target, 0, moved);
-      renderMergeList();
-    }
-
-    function renderMergeList() {
-      if (!mergeList) return;
-      mergeList.innerHTML = '';
-      mergeClips.forEach((c, idx) => {
-        const div = document.createElement('div');
-        div.className = 'merge-item';
-        div.setAttribute('draggable', 'true');
-        div.dataset.mergeIndex = idx;
-        div.innerHTML = `
-          <div class="merge-index">${idx + 1}</div>
-          <div class="merge-name" title="${escHtml(c.name)}"><bdi>${escHtml(c.name)}</bdi></div>
-          <div class="merge-actions">
-            <button class="merge-btn merge-move-up" data-index="${idx}" aria-label="${t('btn.moveUp')}" ${idx === 0 ? 'disabled' : ''}>↑</button>
-            <button class="merge-btn merge-move-down" data-index="${idx}" aria-label="${t('btn.moveDown')}" ${idx === mergeClips.length - 1 ? 'disabled' : ''}>↓</button>
-            <button class="merge-btn merge-remove" data-index="${idx}">${t('btn.remove')}</button>
-          </div>
-        `;
-        applyI18n(div);
-        div.querySelector('.merge-move-up')?.addEventListener('click', () => moveMergeClip(idx, -1));
-        div.querySelector('.merge-move-down')?.addEventListener('click', () => moveMergeClip(idx, 1));
-        div.querySelector('.merge-remove')?.addEventListener('click', () => {
-          mergeClips.splice(idx, 1);
-          renderMergeList();
-        });
-        // Drag & drop reorder
-        div.addEventListener('dragstart', (e) => {
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', idx.toString());
-          div.classList.add('is-dragging');
-        });
-        div.addEventListener('dragend', () => div.classList.remove('is-dragging'));
-        div.addEventListener('dragover', (e) => { e.preventDefault(); div.classList.add('drag-over'); });
-        div.addEventListener('dragleave', () => div.classList.remove('drag-over'));
-        div.addEventListener('drop', (e) => {
-          e.preventDefault();
-          div.classList.remove('drag-over');
-          const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
-          if (isNaN(from) || from === idx) return;
-          const [moved] = mergeClips.splice(from, 1);
-          mergeClips.splice(idx, 0, moved);
-          renderMergeList();
-        });
-        mergeList.appendChild(div);
-      });
-      if (mergeEmpty) mergeEmpty.style.display = mergeClips.length === 0 ? 'block' : 'none';
-    }
-
-    document.getElementById('btn-show-merge').addEventListener('click', async () => {
-      await invoke('player_set_fullscreen', { fullscreen: false });
-      document.getElementById('app').style.display = 'none';
-      mergePage.style.display = 'block';
-      renderMergeList();
-    });
-
-    document.getElementById('btn-back-merge').addEventListener('click', async () => {
-      mergePage.style.display = 'none';
-      const app = document.getElementById('app');
-      app.style.removeProperty('display');
-      scheduleSync();
-    });
-
-    document.getElementById('btn-merge-add').addEventListener('click', async () => {
-      const paths = await invoke('open_video_files_dialog');
-      if (!paths || paths.length === 0) return;
-      for (const path of paths) {
-        const name = path.split('/').pop() || path.split('\\').pop();
-        // Try to get duration via probe command if available, fallback 0
-        let duration = 0;
-        try {
-          duration = await invoke('media_probe_duration', { path });
-        } catch (e) { /* probe not available */ }
-        if (duration > 0) {
-          mergeClips.push({ path, name, duration });
-        } else {
-          toast(t('msg.duration-failed', { name }));
-        }
-      }
-      renderMergeList();
-      toast(t('msg.merge-added'));
-    });
-
-    document.getElementById('btn-merge-export').addEventListener('click', async () => {
-      if (mergeClips.length < 2) { toast(t('msg.merge-empty')); return; }
-      const path = await resolveExportDest();
-      if (!path) return;
-      const encoderPref = document.getElementById('export-encoder')?.value || 'x264';
-      const qualityPreset = document.getElementById('export-preset')?.value || 'fast';
-      const clips = mergeClips.map((c, i) => ({
-        id: i + 1,
-        path: c.path,
-        segments: [{ start: 0, end: c.duration || 0 }],
-      }));
-      const edl = buildEdl({
-        clips,
-        mode: encoderPref === 'copy' ? 'stream-copy' : 'reencode',
-        preset: qualityPreset,
-        destination: path,
-      });
-      try {
-        setExportBusy(true);
-        startExportPoll();
-        await invoke('project_export', {
-          edlJson: JSON.stringify(edl),
-          outputPath: path,
-          encoderPref: encoderPref,
-          qualityPreset: qualityPreset,
-        });
-        stopExportPoll();
-        toast(t('msg.merge-exported'));
-        mergePage.style.display = 'none';
-        const app = document.getElementById('app');
-        app.style.removeProperty('display');
-        scheduleSync();
-      } catch (e) { toast(t('msg.merge-failed', { error: e })); }
-      finally { stopExportPoll(); setExportBusy(false); }
-    });
-
-    /* ============================================================
-       SPLIT VIDEO FEATURE
-       ============================================================ */
-    let splitSegments = [];
-    function renderSplitList() {
-      const list = document.getElementById('split-list');
-      if (!list) return;
-      list.innerHTML = '';
-      splitSegments.forEach((sp, idx) => {
-        const li = document.createElement('li');
-        li.textContent = `${formatSeconds(sp.start)} - ${formatSeconds(sp.end)} -> ${sp.name}`;
-        const btn = document.createElement('button');
-        btn.textContent = '\u00d7';
-        btn.addEventListener('click', () => { splitSegments.splice(idx, 1); renderSplitList(); });
-        li.appendChild(btn);
-        list.appendChild(li);
-      });
-    }
-    document.getElementById('btn-add-split')?.addEventListener('click', () => {
-      if (!currentFile) { toast(t('msg.no-video')); return; }
-      const s = parseSeconds(document.getElementById('split-from').value);
-      const e = parseSeconds(document.getElementById('split-to').value);
-      const name = document.getElementById('split-name').value.trim();
-      if (!duration || e <= s || e > duration) { toast(t('msg.invalid-range')); return; }
-      if (!name) { toast(t('msg.enterOutputName')); return; }
-      splitSegments.push({ start: s, end: e, name });
-      renderSplitList();
-    });
-    document.getElementById('btn-split-export')?.addEventListener('click', async () => {
-      if (!currentFile || splitSegments.length === 0) { toast(t('msg.no-delete-ranges')); return; }
-      const dir = String(currentFile).replace(/\\/g, '/').replace(/[^\/]*$/, '');
-      const segs = splitSegments.map(sp => ({ start: sp.start, end: sp.end, output_path: dir + sp.name }));
-      setExportBusy(true);
-      try {
-        await invoke('split_video', { sourcePath: currentFile, segments: segs });
-        toast(t('msg.splitExportComplete'));
-      } catch (err) {
-        toast(t('msg.export-failed', { error: err }));
-      } finally {
-        setExportBusy(false);
-      }
-    });
+        updateDurationCounterMod();
 
     init().catch((e) => { console.error('init failed', e); reportInvokeError('init', e); });
+    

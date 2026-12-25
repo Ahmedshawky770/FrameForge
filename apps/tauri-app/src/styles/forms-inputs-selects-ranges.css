@@ -1,0 +1,54 @@
+    /* ============================================================
+       FORMS — inputs, selects, ranges
+       ============================================================ */
+    input[type=range] {
+      accent-color: var(--accent);
+      cursor: pointer;
+      height: 6px;
+    }
+    input[type=range]:focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: var(--focus-offset);
+    }
+    select {
+      appearance: none;
+      background: var(--surface-hover);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: var(--space-1) var(--space-3);
+      cursor: pointer;
+      font-size: var(--text-sm);
+      font-family: inherit;
+      min-height: 32px;
+    }
+    select option {
+      background: var(--surface);
+      color: var(--text);
+    }
+    select:focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: var(--focus-offset);
+    }
+    input[type=text], input[type=number] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: var(--space-1) var(--space-3);
+      font-size: var(--text-sm);
+      font-family: inherit;
+      min-height: 32px;
+      width: 100%;
+    }
+    input[type=text]:focus-visible, input[type=number]:focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: var(--focus-offset);
+      border-color: var(--border-focus);
+    }
+    input:disabled, select:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      background: var(--surface-hover);
+    }
+

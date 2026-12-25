@@ -1,0 +1,106 @@
+  /* ---------- Ads page (dedicated section) ---------- */
+  #ads-page {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 50);
+    background: var(--bg);
+    color: var(--text);
+  }
+  #ads-page header.ads-page-header {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: var(--space-3);
+  }
+  #ads-page header.ads-page-header h1 {
+    margin: 0;
+    font-size: var(--text-lg);
+    font-weight: 700;
+  }
+  #ads-page .ads-section {
+    margin-bottom: var(--space-4);
+  }
+  #ads-page .ads-tab-panel {
+    display: none;
+  }
+  #ads-page .ads-tab-panel.active {
+    display: block;
+  }
+  #ads-page .panel-tab.active {
+    color: var(--accent);
+  }
+  #ads-page .ad-detect-header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+  #ads-page .ad-detect-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: center;
+  }
+  #ads-page .ad-detect-options {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  #ads-page .ad-detect-options label {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-size: var(--text-xs);
+    color: var(--text);
+    cursor: pointer;
+    margin: 0;
+  }
+  #ads-page .ad-detect-options input[type="checkbox"] {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    flex: 0 0 auto;
+    accent-color: var(--accent);
+  }
+  #ads-page .ad-detect-progress {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    margin-bottom: var(--space-2);
+  }
+  #ads-page .ad-detect-progress progress {
+    flex: 1;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bg);
+  }
+  #ads-page .ad-detect-progress progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: 3px;
+  }
+  #ads-page .ad-detect-results {
+    margin-top: var(--space-2);
+  }
+  #ads-page .ad-detect-results h5 {
+    margin: 0 0 var(--space-1) 0;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  #ads-page .ad-detect-actions {
+    display: flex;
+    gap: var(--space-1);
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--border);
+  }
+

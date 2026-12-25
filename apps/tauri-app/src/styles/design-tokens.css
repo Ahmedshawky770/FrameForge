@@ -1,0 +1,127 @@
+    /* ============================================================
+       DESIGN TOKENS — نظام المتغيرات الموحد
+       ============================================================ */
+    :root {
+      /* --- Colors (Dark) --- */
+      --bg: #0b0e14;
+      --surface: #131822;
+      --surface-hover: #1c2333;
+      --surface-active: #232a3a;
+      --text: #e6eaf2;
+      --text-muted: #8a96ab;
+      --text-subtle: #9ca3af;
+      --accent: #c2410c;
+      --accent-hover: #9a3412;
+      --accent-active: #7c2d12;
+      /* Accent used AS TEXT on the dark surface: --accent itself is only
+         3.4:1 there (fails AA for labels/links); this step reaches ~6:1. */
+      --accent-text: #f97316;
+      /* Text over the always-black video surface (both themes). */
+      --on-video-text: #d7dee8;
+      --border: #232a3a;
+      --border-focus: #c2410c;
+      --danger: #e74c3c;
+      --danger-hover: #c0392b;
+      --success: #2ecc71;
+      --success-hover: #27ae60;
+      --warning: #f39c12;
+      --warning-hover: #e67e22;
+      --backdrop: rgba(0, 0, 0, 0.6);
+      --surface-overlay: rgba(0, 0, 0, 0.2);
+      --scrub-preview-bg: #000;
+
+      /* --- Spacing Scale (4px grid) --- */
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-6: 24px;
+      --space-8: 32px;
+
+      /* --- Border Radius --- */
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-xl: 16px;
+      --radius-full: 9999px;
+
+      /* --- Shadows --- */
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 4px 6px rgba(0, 0, 0, 0.4);
+      --shadow-lg: 0 10px 25px rgba(0, 0, 0, 0.5);
+
+      /* --- Transitions --- */
+      --transition-fast: 0.15s ease;
+      --transition-base: 0.2s ease;
+      --transition-slow: 0.3s ease;
+
+      /* --- Focus / Accessibility --- */
+      --focus-ring: 2px solid var(--accent);
+      --focus-offset: 2px;
+
+      /* --- Timeline --- */
+      --timeline-bar-height: 32px;
+      --timeline-track-height: 6px;
+      --timeline-thumb-size: 16px;
+
+      /* --- Typography --- */
+      --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-display: "Space Grotesk", "Inter", system-ui, sans-serif;
+      --font-arabic: "Noto Sans Arabic", "Tajawal", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+      /* --- Type Scale --- */
+      --text-2xs: 0.6875rem;
+      --text-compact: 0.6875rem;
+      --text-xs: 0.75rem;
+      --text-sm: 0.875rem;
+      --text-base: 1rem;
+      --text-md: 1.125rem;
+      --text-lg: 1.25rem;
+      --text-2xl: 2rem;
+      --text-3xl: 3rem;
+      /* Line heights: Arabic body needs generous leading; headings tighter */
+      --lh-body: 1.6;
+      --lh-heading: 1.4;
+
+      /* --- Z-Index (app-level layers; small values inside #timeline-bar
+         and .clip-item are local stacking contexts and stay literal) --- */
+      --z-video: 10;
+      --z-video-preview: 15;
+      --z-video-overlay: 20;
+      --z-video-controls: 25;
+      --z-video-placeholder: 30;
+      --z-panel: 100;
+      --z-timeline: 150;
+      --z-sticky: 200;
+      --z-modal-backdrop: 500;
+      --z-modal: 600;
+      --z-toast: 1000;
+      --z-drag: 9999;
+      --z-scrub-preview: 100;
+    }
+
+    [data-theme="light"] {
+      /* --- Colors (Light) --- */
+      --bg: #f4f1ea;
+      --surface: #faf8f3;
+      --surface-hover: #e8e3d9;
+      --surface-active: #ddd6c8;
+      --text: #111111;
+      --text-muted: #3f3f3f;
+      --text-subtle: #555555;
+      --accent: #c2410c;
+      --accent-hover: #9a3412;
+      --accent-active: #7c2d12;
+      /* On the light surface #c2410c is only ~4.5:1; one step darker reaches AA comfortably. */
+      --accent-text: #9a3412;
+      --border: #d1d5db;
+      --border-focus: #2bb8aa;
+      --danger: #dc2626;
+      --danger-hover: #b91c1c;
+      --success: #059669;
+      --success-hover: #047857;
+      --warning: #d97706;
+      --warning-hover: #b45309;
+      --backdrop: rgba(0, 0, 0, 0.4);
+      --surface-overlay: rgba(0, 0, 0, 0.05);
+    }
+

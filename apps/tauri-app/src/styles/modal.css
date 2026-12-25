@@ -1,0 +1,207 @@
+    /* ============================================================
+       MODAL — حوار تشخيص
+       ============================================================ */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: var(--z-modal-backdrop);
+      padding: var(--space-4);
+    }
+    .modal-backdrop.show { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      padding: var(--space-4);
+      max-width: 560px;
+      width: 100%;
+      max-height: 80vh;
+      overflow: auto;
+      box-shadow: var(--shadow-lg);
+    }
+    .modal header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: var(--space-3);
+    }
+    .modal h2 { margin: 0; font-size: var(--text-lg); font-weight: 700; }
+    .modal pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      color: var(--text);
+      margin: 0;
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-6);
+      color: var(--text-muted);
+      text-align: center;
+    }
+    .empty-state svg { opacity: 0.6; }
+    .empty-state p { margin: 0; font-weight: 600; color: var(--text); }
+    .empty-state small { font-size: var(--text-xs); }
+
+    @container (max-width: 280px) {
+      .panel-tabs { flex-wrap: wrap; }
+      .export-controls { grid-template-columns: 1fr; }
+      .clip-item { flex-wrap: wrap; }
+    }
+
+    /* Ad Detection */
+    .ad-detect-header {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      margin-bottom: var(--space-4);
+    }
+    .ad-detect-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+      align-items: center;
+    }
+    .ad-detect-controls label {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      font-size: var(--text-sm);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .ad-detect-controls input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+    }
+    .ad-detect-progress {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      margin-bottom: var(--space-3);
+    }
+    .ad-detect-progress progress {
+      flex: 1;
+      height: 8px;
+      appearance: none;
+      border-radius: 4px;
+      background: var(--bg);
+    }
+    .ad-detect-progress progress::-webkit-progress-bar {
+      background: var(--bg);
+      border-radius: 4px;
+    }
+    .ad-detect-progress progress::-webkit-progress-value {
+      background: var(--accent);
+      border-radius: 4px;
+    }
+    .ad-detect-progress progress::-moz-progress-bar {
+      background: var(--accent);
+      border-radius: 4px;
+    }
+    .ad-detect-results {
+      margin-top: var(--space-4);
+    }
+    .ad-detect-results h5 {
+      margin: 0 0 var(--space-2);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+    }
+    .ad-candidate {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: var(--space-3);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      margin-bottom: var(--space-2);
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .ad-candidate-info {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+      flex: 1;
+      min-width: 200px;
+    }
+    .ad-candidate-time {
+      font-weight: 600;
+      color: var(--text);
+      font-size: var(--text-sm);
+    }
+    .ad-candidate-signals {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+    }
+    .ad-candidate-confidence {
+      font-size: var(--text-xs);
+      color: var(--accent);
+      font-weight: 500;
+    }
+    .ad-candidate-actions {
+      display: flex;
+      gap: var(--space-1);
+    }
+    .ad-candidate-actions button {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: var(--space-1) var(--space-2);
+      color: var(--text);
+      font-size: var(--text-xs);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .ad-candidate-actions button:hover {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+    .ad-candidate-actions button.ad-candidate-confirm:hover {
+      background: var(--success);
+      border-color: var(--success);
+      color: white;
+    }
+    .ad-candidate-actions button.ad-candidate-remove:hover {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: white;
+    }
+    .ad-detect-actions {
+      display: flex;
+      gap: var(--space-2);
+      margin-top: var(--space-3);
+      padding-top: var(--space-3);
+      border-top: 1px solid var(--border);
+    }
+    .ad-detect-options {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+      align-items: center;
+    }
+    .ad-candidate-actions button {
+      min-width: 36px;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+

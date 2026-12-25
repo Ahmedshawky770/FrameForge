@@ -1,0 +1,256 @@
+    /* ============================================================
+       TIMELINE — إعادة تصميم شاملة
+       ============================================================ */
+    /* Transport deck: two explicit rows (see markup). Row 1 is the scrub
+       job — transport, seek bar, time. Row 2 is settings — speed, volume,
+       subtitles, status, app controls. Rows never reorder; they only wrap
+       internally when the window gets narrow. */
+    #timeline {
+      grid-row: 2;
+      grid-column: 1 / -1;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+      padding: var(--space-2) var(--space-4);
+      position: relative;
+      z-index: var(--z-timeline);
+      flex-shrink: 0;
+      box-shadow: var(--shadow-sm);
+      box-sizing: border-box;
+      min-width: 0;
+    }
+    .timeline-row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      min-width: 0;
+      flex-wrap: nowrap;
+    }
+    .timeline-row--primary { min-height: 32px; }
+    .timeline-row--secondary { flex-wrap: wrap; row-gap: var(--space-1); }
+    .transport-group { flex: 0 0 auto; flex-wrap: nowrap; }
+    #toolbar-group-secondary { flex: 0 0 auto; flex-wrap: nowrap; margin-inline-start: auto; }
+    /* The seek bar owns the primary row's free space; it is the only
+       primary-row item allowed to shrink below its content. */
+    .timeline-row--primary > .timeline-bar { flex: 1 1 auto; min-width: 120px; }
+    .timeline-row--primary > .row { flex: 0 0 auto; }
+    .timeline-row--secondary > .row { flex: 0 1 auto; min-width: 0; }
+    /* Subtitles carry the most controls in row 2: they get the free space
+       and shrink (select truncates) before anything else wraps. The ID
+       selector outranks the generic .row rule above regardless of order. */
+    .timeline-row--secondary > #subtitle-row { flex: 1 1 300px; min-width: 0; }
+    /* Status is a single truncated line that yields space first. */
+    #timeline .status {
+      flex: 0 1 160px;
+      min-width: 0;
+      margin-inline-start: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #timeline .toolbar-divider { flex: 0 0 auto; }
+    #timeline button { min-width: 0; }
+    #project-panel { grid-row: 1; grid-column: 2; position: relative; z-index: var(--z-panel); padding: var(--space-3); background: var(--surface); border-inline-start: 1px solid var(--border); pointer-events: auto; overflow-y: auto; box-sizing: border-box; min-height: 0; container-type: inline-size; display: flex; flex-direction: column; gap: var(--space-3); font-size: var(--text-sm); }
+    #timeline.hidden { transform: translateY(100%); }
+    #timeline.visible { transform: translateY(0); transition: transform var(--transition-slow); }
+
+    .toolbar-group { display: flex; align-items: center; gap: var(--space-2); flex-wrap: nowrap; min-width: 0; }
+    .toolbar-divider { width: 1px; background: var(--border); height: 20px; margin: 0 var(--space-1); flex: 0 0 auto; }
+
+    /* Seek bar: a 32px hit area with a 6px visible track centered in it.
+       The track is the ::before layer; .timeline-progress stays an in-flow
+       flex item (height = track) so the JS width%/margin RTL logic and the
+       absolutely-positioned thumb/markers/overlay keep working unchanged. */
+    .timeline-bar {
+      display: flex;
+      align-items: center;
+      /* Room for the thumb (radius 8px) at the 0%/100% extremes, which
+         translates ±50% of its width past the bar's edge. */
+      margin-inline: var(--space-2);
+      min-width: 0;
+      height: var(--timeline-bar-height);
+      cursor: pointer;
+      position: relative;
+      overflow: visible;
+      touch-action: none;
+      border-radius: var(--radius-md);
+    }
+    .timeline-bar::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: var(--timeline-track-height);
+      transform: translateY(-50%);
+      background: var(--surface-active);
+      border-radius: var(--radius-full);
+      pointer-events: none;
+    }
+    .timeline-bar:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+    #deleted-overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 5; }
+    .timeline-bar[dir="rtl"] { direction: rtl; }
+    .timeline-progress {
+      position: relative;
+      z-index: 1;
+      height: var(--timeline-track-height);
+      background: var(--accent);
+      width: 0%;
+      border-radius: var(--radius-full);
+      transition: width var(--transition-fast);
+      flex: 0 0 auto;
+    }
+
+    .timeline-scrub-preview {
+      position: absolute;
+      /* JS sets only `left` (against the #timeline box); center vertically
+         on the strip explicitly instead of relying on static position. */
+      top: 50%;
+      transform: translateY(-50%);
+      width: 180px;
+      height: 100px;
+      background: var(--scrub-preview-bg);
+      border: 2px solid var(--accent);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-lg);
+      display: none;
+      pointer-events: none;
+      z-index: var(--z-scrub-preview);
+    }
+    .timeline-scrub-preview img { width: 100%; height: 100%; object-fit: cover; border-radius: var(--radius-sm); }
+    .timeline-scrub-preview.show { display: block; }
+
+    .timeline-thumb {
+      width: var(--timeline-thumb-size);
+      height: var(--timeline-thumb-size);
+      background: var(--accent);
+      border: 2px solid #fff;
+      border-radius: var(--radius-full);
+      position: absolute;
+      top: 50%;
+      left: 0%;
+      transform: translate(-50%, -50%);
+      cursor: pointer;
+      z-index: 10;
+      box-shadow: 0 0 10px rgba(0, 0, 0, 0.7);
+      transition: transform var(--transition-fast);
+    }
+    .timeline-thumb:hover { transform: translate(-50%, -50%) scale(1.15); }
+    .timeline-thumb:active { transform: translate(-50%, -50%) scale(1.3); }
+
+    .timeline-markers {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 100%;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .timeline-marker {
+      position: absolute;
+      width: 1px;
+      height: 4px;
+      background: var(--text-subtle);
+      top: 50%;
+      transform: translateY(-50%);
+      opacity: 0.5;
+    }
+
+    /* Hover readout — معاينة الوقت عند تمرير المؤشر على الشريط */
+    .timeline-hover-line {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 2px;
+      margin-inline-start: -1px;
+      background: var(--text);
+      border-radius: var(--radius-full);
+      opacity: 0;
+      pointer-events: none;
+      z-index: 6;
+      transition: opacity var(--transition-fast);
+    }
+    .timeline-hover-line.visible { opacity: 0.6; }
+
+    .timeline-hover-tooltip {
+      position: absolute;
+      top: 0;
+      left: 0;
+      padding: 5px;
+      background: var(--surface-active);
+      color: var(--text);
+      border: 1px solid var(--border-focus);
+      border-radius: var(--radius-sm);
+      box-shadow: var(--shadow-md);
+      font-family: var(--font-mono);
+      font-size: var(--text-2xs);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      visibility: hidden;
+      z-index: var(--z-sticky);
+      transform: translate(-50%, 0);
+      transition: opacity var(--transition-fast), visibility var(--transition-fast);
+    }
+    .timeline-hover-tooltip.visible { opacity: 1; visibility: visible; }
+    .timeline-hover-tooltip::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      bottom: -3px;
+      width: 6px;
+      height: 6px;
+      background: var(--surface-active);
+      border-right: 1px solid var(--border-focus);
+      border-bottom: 1px solid var(--border-focus);
+      transform: translateX(-50%) rotate(45deg);
+    }
+
+    /* Volume slider: the filled part reflects the level (0% while muted).
+       The painted track is a fixed 4px stripe centered in the input box,
+       so taller touch boxes (<=640px) don't become solid accent pills. */
+    #volume-bar {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      border-radius: var(--radius-full);
+      background: linear-gradient(
+        to right,
+        var(--accent) 0 var(--vol-pct, 100%),
+        var(--surface-active) var(--vol-pct, 100%) 100%
+      );
+      background-repeat: no-repeat;
+      background-position: center;
+      background-size: 100% 4px;
+    }
+    [dir="rtl"] #volume-bar {
+      background: linear-gradient(
+        to left,
+        var(--accent) 0 var(--vol-pct, 100%),
+        var(--surface-active) var(--vol-pct, 100%) 100%
+      );
+    }
+    #volume-bar::-webkit-slider-runnable-track {
+      height: 4px;
+      background: transparent;
+      border-radius: var(--radius-full);
+    }
+    #volume-bar::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 12px;
+      height: 12px;
+      margin-top: -4px;
+      border-radius: var(--radius-full);
+      background: var(--text);
+      border: 2px solid var(--accent);
+      box-shadow: var(--shadow-sm);
+    }
+    #volume-row.is-muted label { opacity: 0.55; }
+
+    #timeline-waveform { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; opacity: 0.18; mix-blend-mode: screen; }

@@ -1,0 +1,26 @@
+    /* ============================================================
+       ACCESSIBILITY — Skip to content
+       ============================================================ */
+    #skip-to-content {
+      position: absolute;
+      left: -9999px;
+      top: auto;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      z-index: -1;
+    }
+    #skip-to-content:focus {
+      position: static;
+      width: auto;
+      height: auto;
+      overflow: visible;
+      z-index: var(--z-modal);
+      padding: var(--space-2) var(--space-4);
+      background: var(--accent);
+      color: #fff;
+      border-radius: var(--radius-md);
+      text-decoration: none;
+      font-weight: 500;
+    }
+

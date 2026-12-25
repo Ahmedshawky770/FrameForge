@@ -1,0 +1,24 @@
+    /* ============================================================
+       RESET & BASE
+       ============================================================ */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      transition: background-color var(--transition-base), color var(--transition-base);
+      font-family: var(--font-body);
+      font-size: var(--text-sm);
+      line-height: var(--lh-body);
+      overflow-y: auto;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    #app { height: 100%; position: relative; display: grid; transition: background-color var(--transition-base); grid-template-rows: 1fr auto; grid-template-columns: minmax(0, 1fr) 320px; background: var(--bg); overflow: visible; gap: 0; }
+
+    a { color: var(--accent-text); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    h1, h2, h3, .display { font-family: var(--font-display); letter-spacing: -0.02em; line-height: var(--lh-heading); }
+

@@ -1,0 +1,77 @@
+    /* ============================================================
+       FULLSCREEN MODE — وضع الشاشة الكاملة
+       ============================================================ */
+    #app.is-fullscreen #timeline {
+      display: none;
+    }
+
+    #app.is-fullscreen #project-panel {
+      display: none;
+    }
+
+    /* Collapse the panel's grid column too: hiding the panel alone leaves
+       its fixed 320px track in place as an empty strip beside the video
+       (the video only spans column 1), so the "fullscreen" picture never
+       actually covered the full window width. */
+    #app.is-fullscreen {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    #app.is-fullscreen #keyboard-hint {
+      display: none;
+    }
+
+    #app.is-fullscreen #video-surface {
+      background: #000;
+    }
+
+    /* Cursor is VISIBLE by default in fullscreen (moving the mouse shows
+       it via showCursor removing .cursor-hidden); it hides only after 3s
+       of inactivity. The previous blanket `cursor: none` on the surface
+       applied unconditionally, so the cursor could never appear. The
+       universal rule is needed because buttons set their own cursor. */
+    #app.is-fullscreen.cursor-hidden,
+    #app.is-fullscreen.cursor-hidden * {
+      cursor: none !important;
+    }
+
+    /* Exit-fullscreen button: lives in the video overlay (the timeline's
+       own fullscreen button is display:none with #timeline in this mode),
+       shown while the cursor is shown, hidden together with it after
+       inactivity. Positioned with logical properties for RTL. */
+    #btn-fullscreen-exit {
+      display: none;
+      position: absolute;
+      top: var(--space-3);
+      inset-inline-end: var(--space-3);
+      z-index: var(--z-scrub-preview);
+      pointer-events: auto;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-1) var(--space-3);
+      background: rgba(0, 0, 0, 0.55);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      border-radius: var(--radius-full);
+      font-size: var(--text-sm);
+      cursor: pointer;
+    }
+
+    #app.is-fullscreen #btn-fullscreen-exit {
+      display: inline-flex;
+    }
+
+    #app.is-fullscreen.cursor-hidden #btn-fullscreen-exit {
+      display: none;
+    }
+
+    #btn-fullscreen-exit:hover {
+      background: rgba(0, 0, 0, 0.8);
+    }
+
+    /* Fullscreen button visual state */
+    #btn-fullscreen.is-active {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+

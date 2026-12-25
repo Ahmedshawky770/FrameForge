@@ -1,0 +1,72 @@
+    /* ============================================================
+       CLIP TRIM CONTROLS — أدوات قص المقاطع
+       ============================================================ */
+    .clip-trim {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      margin-inline-start: var(--space-2);
+      padding: var(--space-1);
+      background: var(--surface-overlay);
+      border-radius: var(--radius-sm);
+      font-size: var(--text-xs);
+      font-family: var(--font-mono);
+    }
+
+    .clip-trim input {
+      width: 55px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: var(--radius-sm);
+      padding: 2px 4px;
+      font-size: var(--text-xs);
+      font-family: var(--font-mono);
+    }
+
+    .clip-trim input:focus-visible {
+      outline: var(--focus-ring);
+      border-color: var(--border-focus);
+    }
+
+    .clip-trim label {
+      font-size: var(--text-xs);
+      color: var(--text-muted);
+      margin-bottom: 0;
+      white-space: nowrap;
+    }
+
+    .clip-trim button {
+      padding: 2px 6px;
+      font-size: var(--text-xs);
+      min-width: auto;
+    }
+
+    /* Drag & Drop states */
+    .clip-item.drag-over {
+      border: 2px dashed var(--accent);
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+      transform: scale(1.02);
+      z-index: 10;
+    }
+
+    .clip-item.is-dragging {
+      opacity: 0.5;
+      border: 2px dashed var(--accent);
+      background: color-mix(in srgb, var(--accent) 20%, transparent);
+    }
+
+    .clip-item .clip-handle {
+      cursor: grab;
+    }
+
+    .clip-item.is-dragging .clip-handle {
+      cursor: grabbing;
+    }
+
+    /* Empty drop zone */
+    #clip-list.empty-zone {
+      border: 2px dashed var(--border);
+      background: rgba(255, 255, 255, 0.02);
+    }
+

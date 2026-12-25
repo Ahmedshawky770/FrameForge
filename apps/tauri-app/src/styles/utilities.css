@@ -1,0 +1,36 @@
+    /* ============================================================
+       UTILITIES
+       ============================================================ */
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      border: 0;
+      white-space: nowrap;
+    }
+    .text-center { text-align: center; }
+    .font-mono { font-family: var(--font-mono); }
+    .font-semibold { font-weight: 600; }
+
+
+    /* --- Motion --- */
+    @keyframes ff-fade-up {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .ff-stagger > * {
+      opacity: 0;
+      animation: ff-fade-up 0.3s ease forwards;
+    }
+    .ff-stagger > *:nth-child(1) { animation-delay: 0ms; }
+    .ff-stagger > *:nth-child(2) { animation-delay: 60ms; }
+    .ff-stagger > *:nth-child(3) { animation-delay: 120ms; }
+    .ff-stagger > *:nth-child(4) { animation-delay: 180ms; }
+    .ff-stagger > *:nth-child(5) { animation-delay: 240ms; }
+    @media (prefers-reduced-motion: reduce) {
+      .ff-stagger > * { animation: none; opacity: 1; transform: none; }
+    }

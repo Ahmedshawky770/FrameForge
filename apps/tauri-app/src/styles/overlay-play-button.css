@@ -1,0 +1,127 @@
+    /* ============================================================
+       OVERLAY & PLAY BUTTON
+       ============================================================ */
+    #overlay { position: absolute; inset: 0; pointer-events: none; z-index: var(--z-video-overlay); background: transparent; }
+    /* overlay stays click-through; play-overlay inside it handles play/pause clicks */
+    #play-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.4);
+       cursor: pointer;
+       transition: opacity var(--transition-base), transform var(--transition-base);
+     }
+    #play-overlay.hidden { opacity: 0; pointer-events: none; }
+    #play-overlay:hover { background: rgba(0, 0, 0, 0.6); }
+    #play-icon {
+      font-size: var(--text-3xl);
+      color: rgba(255, 255, 255, 0.9);
+      filter: drop-shadow(0 0 10px rgba(0, 0, 0, 0.5));
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 64px;
+      height: 64px;
+      border-radius: var(--radius-full);
+      background: rgba(0, 0, 0, 0.3);
+    }
+    #pause-icon {
+      display: none;
+      font-size: var(--text-2xl);
+      color: rgba(255, 255, 255, 0.9);
+      filter: drop-shadow(0 0 10px rgba(0, 0, 0, 0.5));
+      margin-inline-start: 4px;
+    }
+
+    /* Hover controls over video — fade in/out smoothly */
+    #video-controls {
+      position: absolute;
+      inset: auto 0 0 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-3) var(--space-4);
+      background: linear-gradient(to top, rgba(0, 0, 0, 0.7), transparent);
+      border-radius: 0 0 var(--radius-md) var(--radius-md);
+      z-index: var(--z-video-controls);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--transition-base) ease, transform var(--transition-base) ease;
+      transform: translateY(10px);
+    }
+    #video-surface:hover #video-controls,
+    #video-controls:hover {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    #video-controls.hidden {
+      opacity: 0 !important;
+      transform: translateY(10px) !important;
+      pointer-events: none !important;
+    }
+
+        #video-progress-bar {
+      width: 100%;
+      height: 6px;
+      background: rgba(255, 255, 255, 0.25);
+      border-radius: var(--radius-full);
+      cursor: pointer;
+      position: relative;
+      overflow: hidden;
+    }
+    #video-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: var(--radius-full);
+      transition: width var(--transition-fast) linear;
+    }
+    #video-progress-thumb {
+      position: absolute;
+      left: 0%;
+      top: 50%;
+      width: 12px;
+      height: 12px;
+      background: var(--text);
+      border-radius: var(--radius-full);
+      transform: translate(-50%, -50%);
+      box-shadow: 0 0 6px rgba(0, 0, 0, 0.6);
+      pointer-events: none;
+      transition: left var(--transition-fast) linear;
+    }
+
+    #video-time {
+      display: flex;
+      gap: var(--space-2);
+      font-size: var(--text-xs);
+      color: var(--text);
+      font-family: var(--font-mono);
+      text-shadow: 0 0 4px rgba(0, 0, 0, 0.6);
+      white-space: nowrap;
+    }
+    .time-edit-input {
+      width: 78px;
+      font: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--accent);
+      border-radius: var(--radius-sm);
+      padding: 0 var(--space-1);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      outline: none;
+    }
+    .time-edit-input:focus {
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+    #time-display.time-editing { cursor: text; }
+    #time-display { cursor: pointer; }
+    #video-current-time { cursor: pointer; }
+

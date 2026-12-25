@@ -1,0 +1,37 @@
+    /* ============================================================
+       VIDEO SURFACE
+       ============================================================ */
+    #video-surface { grid-row: 1; grid-column: 1; position: relative; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; z-index: var(--z-video); pointer-events: none; padding: var(--space-4); box-sizing: border-box; }
+    /* UI controls above video — overlay stays click-through (semi-transparent black backdrop) */
+    #play-overlay, #timeline, #project-panel, #toast {
+        pointer-events: auto;
+    }
+    #video-surface #placeholder {
+      /* The video surface is always black (both themes), so muted theme
+         text would fail contrast in light mode (1.99:1) — fixed token. */
+      color: var(--on-video-text);
+      font-size: var(--text-md);
+      text-align: center;
+      padding: var(--space-6);
+      max-width: 80%;
+      position: relative;
+      z-index: var(--z-video-placeholder);
+    }
+    #video-surface #scrub-preview {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: var(--z-video-preview);
+      background: var(--backdrop);
+    }
+    #video-surface #scrub-preview img {
+      max-width: 95%;
+      max-height: 95%;
+      object-fit: contain;
+      border: 2px solid var(--accent);
+      box-shadow: var(--shadow-lg);
+      border-radius: var(--radius-sm);
+    }
+
