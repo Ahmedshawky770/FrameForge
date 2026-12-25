@@ -22,6 +22,7 @@ export function formatTime(s, arabicDigits = false) {
   return toArabicDigits(`${m}:${secStr}`);
 }
 export function formatDuration(sec, arabicDigits = false) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
   const toArabicDigits = (x) => convertDigits(x, arabicDigits);
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -30,6 +31,11 @@ export function formatDuration(sec, arabicDigits = false) {
   const ms = Math.round((s - whole) * 1000);
   return toArabicDigits(`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(whole).padStart(2,'0')}.${String(ms).padStart(3,'0')}`);
 }
+/**
+ * Lenient seconds parser: invalid/empty input becomes 0. Handles `M:SS`,
+ * `H:MM:SS`, and bare numbers. Used by trim/delete/split fields where a
+ * forgiving parse is preferred. Legacy behavior pinned by tests.
+ */
 export function parseTimeToSeconds(str) {
   if (!str) return 0;
   const parts = str.split(':').map(p => parseFloat(p) || 0);
@@ -37,6 +43,12 @@ export function parseTimeToSeconds(str) {
   if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
   return Number(str) || 0;
 }
+/**
+ * Strict time parser: returns null on any invalid input (empty, negative,
+ * non-numeric, malformed segments). Accepts `M:SS`, `H:MM:SS`, `SS.mmm`,
+ * and bare non-negative seconds. Used by sync ranges where validity must be
+ * enforced. Legacy behavior pinned by tests.
+ */
 export function parseTimeInput(str) {
   if (typeof str !== 'string') return null;
   const s = str.trim();
@@ -50,6 +62,12 @@ export function parseTimeInput(str) {
   if (!isFinite(n) || n < 0) return null;
   return n;
 }
+/**
+ * Lenient seconds parser (superset of parseTimeToSeconds): invalid input
+ * becomes 0. Handles `M:SS`, `H:MM:SS`, and bare numbers. Unlike
+ * parseTimeInput a 4-part value yields parts[0] rather than null; this
+ * legacy behavior is intentionally preserved. Used by delete/split fields.
+ */
 export function parseSeconds(str) {
   if (!str) return 0;
   const parts = str.split(':').map(p => parseFloat(p) || 0);

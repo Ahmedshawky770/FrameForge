@@ -96,6 +96,11 @@ impl Timestamp {
     /// [`Timebase::new`] so a zero/invalid timebase (e.g. from a direct
     /// struct literal) can never cause a division by zero. The sanitized
     /// timebase is stored, keeping `to_seconds` consistent.
+    ///
+    /// Callers must finite-check `seconds` before calling this (e.g. the
+    /// CLI segment parser and `validate_edl`): this sanitizer silently
+    /// maps non-finite input to 0, so an unchecked NaN/inf would become a
+    /// bogus zero timestamp instead of an error.
     pub fn from_seconds(seconds: f64, tb: Timebase) -> Self {
         let tb = Timebase::new(tb.num, tb.den);
         let factor = tb.as_f64();
