@@ -1,6 +1,126 @@
 use frameforge_export_engine::CancelToken;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Delete range in a project
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl DeleteRange {
+    pub fn new(start: f64, end: f64) -> Self {
+        Self { start, end }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.end - self.start
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.end > self.start && self.start >= 0.0
+    }
+}
+
+/// Project state for managing delete ranges and project metadata
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ProjectState {
+    /// Delete ranges marked for removal during export
+    pub delete_ranges: Vec<DeleteRange>,
+    /// Path to the currently loaded source file
+    pub source_path: Option<String>,
+    /// Duration of the loaded media in seconds
+    pub duration: f64,
+}
+
+impl ProjectState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_delete_range(&mut self, start: f64, end: f64) -> Result<(), String> {
+        if end <= start {
+            return Err("end must be greater than start".into());
+        }
+        if start < 0.0 {
+            return Err("start must be >= 0".into());
+        }
+        self.delete_ranges.push(DeleteRange::new(start, end));
+        self.sort_and_merge();
+        Ok(())
+    }
+
+    pub fn add_delete_ranges(&mut self, ranges: Vec<(f64, f64)>) -> Result<(), String> {
+        for (start, end) in ranges {
+            self.add_delete_range(start, end)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_delete_range(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.delete_ranges.len() {
+            return Err("index out of bounds".into());
+        }
+        self.delete_ranges.remove(index);
+        Ok(())
+    }
+
+    pub fn clear_delete_ranges(&mut self) {
+        self.delete_ranges.clear();
+    }
+
+    pub fn get_delete_ranges(&self) -> Vec<(f64, f64)> {
+        self.delete_ranges
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    pub fn sort_and_merge(&mut self) {
+        self.delete_ranges.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut merged: Vec<DeleteRange> = Vec::new();
+        for range in self.delete_ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        self.delete_ranges = merged;
+    }
+
+    pub fn total_deleted_duration(&self) -> f64 {
+        self.delete_ranges.iter().map(|r| r.duration()).sum()
+    }
+
+    pub fn remaining_duration(&self, total_duration: f64) -> f64 {
+        total_duration - self.total_deleted_duration()
+    }
+
+    pub fn is_valid_for_export(&self, duration: f64) -> Result<(), String> {
+        if duration <= 0.0 {
+            return Err("duration must be greater than zero".into());
+        }
+        if self.delete_ranges.is_empty() {
+            return Err("no delete ranges to export".into());
+        }
+        for range in &self.delete_ranges {
+            if range.start < 0.0 || range.end > duration {
+                return Err("range out of bounds".into());
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Window XID state for mpv video embedding
 #[derive(Debug, Clone, Default)]
@@ -153,6 +273,64 @@ pub struct ScrubState {
     pub session: Option<frameforge_scrub_engine::ScrubSession>,
 }
 
+/// Latest-wins generation counter for scrub operations.
+///
+/// Deliberately NOT a field of [`ScrubState`]: the generation must be
+/// incremented and read without taking the scrub-session mutex. A counter
+/// inside that mutex can only change while no scrub is running (the mutex
+/// is held for the whole decode), which makes superseded-work detection
+/// useless exactly when it matters — and forces async command handlers to
+/// block a runtime worker on the mutex just to bump the counter. Living
+/// behind its own `Arc<AtomicU64>` lets a new seek supersede queued and
+/// in-flight work immediately, with no locking at all.
+#[derive(Debug, Default)]
+pub struct ScrubGeneration {
+    counter: Arc<AtomicU64>,
+}
+
+impl ScrubGeneration {
+    /// Allocate the next generation. Returns the NEW counter value, so the
+    /// first operation gets generation 1 and `current() == 1` while it is
+    /// the latest. (Returning `fetch_add`'s previous value instead would
+    /// make every operation compare unequal to the stored counter and be
+    /// discarded as stale.)
+    pub fn next(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Current (latest allocated) generation, 0 before any scrub operation.
+    pub fn current(&self) -> u64 {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    /// Cloneable handle for the blocking scrub task, which must be able to
+    /// read the counter without holding the scrub-session mutex.
+    pub fn counter_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.counter)
+    }
+}
+
+/// Best-effort fsync of `path`'s parent directory after an atomic rename,
+/// so the directory entry itself is durable (completes the temp+rename
+/// pattern used by the JSON stores in `commands::audio_sync` /
+/// `commands::locale_theme`). Failures are ignored: some filesystems do
+/// not support directory fsync, and durability there degrades to the
+/// pre-rename state rather than failing the save.
+pub fn sync_parent_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// Launch arguments handed over from the desktop entry / shell
 /// (`--new-project`, `--open-file <path>`, or a positional path). Consumed
 /// once by the frontend via `cli_take_pending` during startup.
@@ -197,7 +375,7 @@ pub struct CompatibilityInfo {
 #[derive(Debug, Default)]
 pub struct ExportState {
     /// 0.0 ..= 1.0 progress of the current export.
-    pub progress: f32,
+    pub progress: AtomicU32,
     /// Cancellation token shared with the export executor.
     pub cancel: CancelToken,
     /// True while an export is running; blocks concurrent export starts
@@ -226,7 +404,7 @@ impl Drop for InFlightGuard {
 
 impl ExportState {
     pub fn reset(&mut self) {
-        self.progress = 0.0;
+        self.progress.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.cancel = CancelToken::new();
         self.in_flight = false;
         self.last_encoder = None;
@@ -249,7 +427,7 @@ impl ExportState {
             return Err("export already in progress".into());
         }
         s.cancel = CancelToken::new();
-        s.progress = 0.0;
+        s.progress.store(0.0f32.to_bits(), Ordering::Relaxed);
         s.in_flight = true;
         Ok(InFlightGuard {
             state: Arc::clone(state),
@@ -303,7 +481,7 @@ mod tests {
         }
         {
             let mut s = state.lock().unwrap();
-            s.progress = 0.7;
+            s.progress.store(0.7f32.to_bits(), Ordering::Relaxed);
         }
         let guard = ExportState::begin_export(&state).expect("export should start");
         {
@@ -312,7 +490,7 @@ mod tests {
                 !s.cancel.is_cancelled(),
                 "begin_export must install a fresh cancellation token"
             );
-            assert_eq!(s.progress, 0.0, "begin_export must reset progress");
+            assert_eq!(f32::from_bits(s.progress.load(Ordering::Relaxed)), 0.0, "begin_export must reset progress");
         }
         drop(guard);
         // Cancelling again must not poison the following export either.
@@ -322,14 +500,32 @@ mod tests {
     }
 
     #[test]
+    fn scrub_generation_next_returns_new_value() {
+        // Pins the latest-wins contract: the value handed to an operation
+        // must equal `current()` while it is the newest operation (the
+        // previous fetch_add-based code returned the previous value, so
+        // every operation self-discarded as stale).
+        let gen = ScrubGeneration::default();
+        assert_eq!(gen.current(), 0);
+        let first = gen.next();
+        assert_eq!(first, 1);
+        assert_eq!(gen.current(), first);
+        let second = gen.next();
+        assert_eq!(second, 2);
+        assert_ne!(first, gen.current(), "first op must now read as superseded");
+    }
+
+    #[test]
     fn reset_clears_in_flight() {
-        let mut state = ExportState::default();
-        state.in_flight = true;
-        state.progress = 0.5;
-        state.last_encoder = Some("h264_nvenc".into());
+        let mut state = ExportState {
+            in_flight: true,
+            progress: AtomicU32::new(0.5f32.to_bits()),
+            last_encoder: Some("h264_nvenc".into()),
+            ..Default::default()
+        };
         state.reset();
         assert!(!state.in_flight);
-        assert_eq!(state.progress, 0.0);
+        assert_eq!(f32::from_bits(state.progress.load(Ordering::Relaxed)), 0.0);
         assert!(state.last_encoder.is_none());
     }
 }

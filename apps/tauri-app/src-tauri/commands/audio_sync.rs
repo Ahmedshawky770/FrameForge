@@ -9,10 +9,12 @@
 //! *additional* offsets. The effective live value (`global + active_range`) is
 //! computed in the frontend and applied via `player_set_audio_delay`.
 
+use crate::state::sync_parent_dir;
 use frameforge_mpv_adapter::MpvPlayer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use tauri::{command, AppHandle, Manager, State};
 
@@ -49,6 +51,13 @@ struct SyncStore {
     entries: HashMap<String, FileSync>,
 }
 
+/// Static mutex to serialize all audio_sync store writes.
+static STORE_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Tracks whether we've already backed up a corrupt file in this process
+/// to avoid repeated backup attempts.
+static CORRUPT_BACKED_UP: AtomicBool = AtomicBool::new(false);
+
 fn store_path(app: &AppHandle) -> PathBuf {
     let dir = app
         .path()
@@ -58,18 +67,34 @@ fn store_path(app: &AppHandle) -> PathBuf {
 }
 
 fn load_store(app: &AppHandle) -> SyncStore {
-    std::fs::read_to_string(store_path(app))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let path = store_path(app);
+    // Distinguish "no file yet" from "file exists but is corrupt": only the
+    // latter consumes the backup-once flag and renames the file aside.
+    // Treating a missing file (first run) as corruption would burn the
+    // one-time backup and leave a later real corruption unbacked-up.
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(store) => store,
+            Err(_) => {
+                if !CORRUPT_BACKED_UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let corrupt_path = path.with_extension("json.corrupt");
+                    let _ = std::fs::rename(&path, &corrupt_path);
+                }
+                SyncStore::default()
+            }
+        },
+        Err(_) => SyncStore::default(),
+    }
 }
 
 /// Persist `store` to `path`, creating parent directories as needed.
-/// Every failure (directory creation, serialization, write) is returned
+/// Uses atomic write: write to temp file, then rename over target.
+/// Every failure (directory creation, serialization, write, rename) is returned
 /// with context so callers can surface it instead of reporting success
-/// for a sync offset that was never saved. Mirrors `save_prefs_to_path`
-/// in `locale_theme`.
+/// for a sync offset that was never saved.
 fn save_store_to_path(path: &std::path::Path, store: &SyncStore) -> Result<(), String> {
+    let _guard = STORE_MUTEX.lock().map_err(|e| e.to_string())?;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -80,8 +105,23 @@ fn save_store_to_path(path: &std::path::Path, store: &SyncStore) -> Result<(), S
     }
     let json = serde_json::to_string(store)
         .map_err(|e| format!("cannot serialize audio-sync store: {e}"))?;
-    std::fs::write(path, json)
-        .map_err(|e| format!("cannot write audio-sync store to {}: {e}", path.display()))
+
+    // Atomic write: temp file + fsync + rename (+ directory fsync where
+    // supported), so a crash/power loss cannot leave a half-written or
+    // zero-length store behind the rename.
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json)
+        .map_err(|e| format!("cannot write audio-sync temp file: {e}"))?;
+    let tmp_file = std::fs::File::open(&tmp_path)
+        .map_err(|e| format!("cannot open audio-sync temp file: {e}"))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| format!("cannot sync audio-sync temp file: {e}"))?;
+    drop(tmp_file);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("cannot rename audio-sync temp file: {e}"))?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 fn save_store(app: &AppHandle, store: &SyncStore) -> Result<(), String> {
