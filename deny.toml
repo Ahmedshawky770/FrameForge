@@ -33,6 +33,7 @@ allow = [
     "Unicode-DFS-2016",
     "Unlicense",
     "Zlib",
+    "NCSA",
     # The project's own license and copyleft dependencies pulled in by the
     # FFmpeg/x264 ecosystem. GPL code must stay clearly opted-in, not
     # accidental: adding a GPL dependency requires adding it here on purpose.

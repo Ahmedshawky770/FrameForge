@@ -23,3 +23,12 @@ logo1.jpg
 # Flatpak vendored crates (generated locally, never committed)
 packaging/flatpak/vendor/
 build-dir/
+
+# Local dev artifacts & machine-specific caches (never committed)
+ad_fingerprints.db
+apps/tauri-app/ad_fingerprints.db
+.novel-assistant/
+模板/
+AAA/
+vedios/
+crates/export-engine/tests/fixtures/large/

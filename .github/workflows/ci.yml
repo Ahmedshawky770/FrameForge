@@ -183,6 +183,16 @@ jobs:
       - name: Run Tauri/mpv/plugin tests
         run: cargo test -p frameforge-tauri-app --lib -p frameforge-mpv-adapter -p frameforge-tauri-plugin-player
 
+      # Full-workspace clippy gate: the `check` job above only lints the
+      # headless crates because its runner intentionally installs no
+      # libmpv/WebKit headers. THIS job installs them (see "Install system
+      # dependencies (full build)"), so lint EVERYTHING here — workspace +
+      # all targets (tests included) — so mpv/tauri/plugin code cannot
+      # regress silently. Do not move this step back into `check`: building
+      # the mpv/tauri crates there fails at pkg-config.
+      - name: Run clippy (full workspace, all targets)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Run smoke test (headless X11)
         run: |
           # Start Xvfb for headless display testing
