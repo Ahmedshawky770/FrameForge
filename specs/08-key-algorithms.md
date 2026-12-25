@@ -18,9 +18,9 @@ build_keyframe_index(path):
     return index
 ```
 - MPEG-TS has no index; partial-index fallback: index what's read, fall back to av_seek_frame + decode-forward for unindexed regions.
-- Store index in memory (LRU-capped); persist optional sidecar `.ffindex`.
+- Store index in memory (fixed-cap cache with full-clear eviction); persist optional sidecar `.ffindex`.
 - Implemented in `frameforge_media_probe::build_keyframe_index` using ffmpeg-next packet iteration.
-- Implementation note (as shipped): the scan is synchronous (no background thread), the cache is an in-memory `HashMap` keyed by path + file fingerprint with no eviction cap, and no `.ffindex` sidecar is written. The background/LRU/sidecar design above remains a future optimization.
+- Implementation note (as shipped): the scan is synchronous (no background thread), the cache is an in-memory `HashMap<PathBuf, CacheEntry>` keyed by canonical path + file fingerprint (len + mtime_nanos) with `KEYFRAME_CACHE_MAX_ENTRIES = 256` — when a new entry would exceed this, the whole cache is cleared. Entries are validated against `limit` (seconds covered), so a request for more than the cached limit forces a rescan. No `.ffindex` sidecar is written. The background/LRU/sidecar design above remains a future optimization.
 
 ## 8.2 Seek-and-decode (frame-accurate preview)
 ```

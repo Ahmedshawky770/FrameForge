@@ -121,17 +121,12 @@ pub enum FrameForgeError {
     #[error("Probe error: {0}")] Probe(String),
     #[error("Seek error: {0}")] Seek(String),
     #[error("Export error: {0}")] Export(String),
+    #[error("Smart render unsupported: {0}")] SmartRenderUnsupported(String),
     #[error("Compatibility error: {0}")] Compatibility(String),
     #[error("Invalid EDL: {0}")] InvalidEdl(String),
     #[error("Hardware not available: {0}")] HwNotAvailable(String),
 }
 pub type Result<T> = std::result::Result<T, FrameForgeError>;
-
-// FFmpeg initialization: there is no shared guard module. Each public
-// entry point (probe, scrub session, exporters) calls
-// `ffmpeg_next::init()` itself, which is idempotent, and lowers the log
-// level to Fatal. (The `ffmpeg_init` Once-guard sketched here in earlier
-// drafts was never built; call sites are the source of truth.)
 ```
 
 ### media-probe
@@ -152,6 +147,7 @@ pub struct StreamInfo {
     pub sample_rate: Option<u32>, pub channels: Option<u32>,
     pub profile: Option<String>,
     pub start_time: Option<f64>, // seconds; None if AV_NOPTS_VALUE
+    pub extradata: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,11 +167,18 @@ pub struct KeyframeEntry { pub pts: Timestamp, pub file_offset: u64 }
 pub struct KeyframeIndex { pub entries: Vec<KeyframeEntry> }
 
 impl KeyframeIndex {
+    pub fn new() -> Self;
     pub fn latest_keyframe_at_or_before(&self, target: &Timestamp) -> Option<&KeyframeEntry>;
+    pub fn first_keyframe_at_or_after(&self, target: &Timestamp) -> Option<&KeyframeEntry>;
+    pub fn first_keyframe_after(&self, target: &Timestamp) -> Option<&KeyframeEntry>;
+    pub fn last_keyframe_before(&self, target: &Timestamp) -> Option<&KeyframeEntry>;
 }
 
 pub fn probe(path: &Path) -> Result<ProbeResult>;
 pub fn build_keyframe_index(path: &Path) -> Result<KeyframeIndex>;
+pub fn build_keyframe_index_until(path: &Path, max_seconds: f64) -> Result<KeyframeIndex>;
+pub fn build_keyframe_index_cached(path: &Path, max_seconds: Option<f64>) -> Result<Arc<KeyframeIndex>>;
+pub fn clear_keyframe_index_cache();
 
 /// A/V sync hint (never applied automatically). Returns
 /// `audio_start - video_start` in seconds, or None when either stream is
@@ -198,6 +201,7 @@ pub struct CancelToken { /* Arc<AtomicBool> */ }
 impl CancelToken {
     pub fn new() -> Self;
     pub fn cancel(&self);
+    pub fn reset(&self);
     pub fn is_cancelled(&self) -> bool;
 }
 
@@ -208,12 +212,12 @@ pub struct ScrubResult {
     pub cancelled: bool,
 }
 
-pub struct ScrubSession {
-    pub token: CancelToken,
-    // ... internal state
-}
+pub struct ScrubSession { /* token, ictx, decoder, ... — internal */ }
 impl ScrubSession {
     pub fn new() -> Self;
+    pub fn cancel(&self);
+    pub fn current_path(&self) -> Option<&Path>;
+    pub fn current_pts(&self) -> Option<i64>;
     pub fn open_file(&mut self, path: &Path) -> Result<()>;
     pub fn seek(&mut self, target: Timestamp) -> Result<ScrubResult>;
     pub fn seek_to_file(&mut self, path: &Path, target: Timestamp) -> Result<ScrubResult>;
@@ -225,7 +229,7 @@ impl ScrubSession {
 
 ### edit-engine
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapMode { Keyframe, Exact }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,6 +250,8 @@ pub struct PlannedSegment {
 pub struct MergePlan {
     pub order: Vec<SourceId>,
     pub lossless: bool,
+    #[serde(default)]
+    pub copy_compatible: bool,
     pub reasons: Vec<String>,
     pub alternative: String,
 }
@@ -277,6 +283,7 @@ pub struct CompatibilityReport {
 
 pub fn plan_export(edl: &Edl) -> Result<ExportPlan>;
 pub fn analyze_compatibility(tracks: &[Track]) -> Result<CompatibilityReport>;
+pub fn analyze_compatibility_paths(paths: &[PathBuf]) -> Result<CompatibilityReport>;
 pub fn validate_edl(edl: &Edl) -> Result<()>;
 pub fn ripple_edit(track: &mut Track, after_time: Timestamp, delta_seconds: f64);
 pub fn insert_item_ripple(track: &mut Track, item: TimelineItem, at_time: Timestamp) -> Result<()>;
@@ -309,28 +316,55 @@ impl ReencodeExecutor {
     pub fn with_normalization(self, width: Option<u32>, height: Option<u32>, fps_num: Option<u32>, fps_den: Option<u32>, pix_fmt: Option<String>, audio_sample_rate: Option<u32>, audio_channels: Option<u32>) -> Self;
 }
 
-// A/V sync baked into an export (see specs/13-av-sync.md)
-pub struct SyncRange { pub start: f64, pub end: f64, pub offset: f64 } // seconds; + = audio later
-pub struct SyncPlan { pub global: f64, pub ranges: Vec<SyncRange> }
-impl SyncPlan { pub fn is_active(&self) -> bool; }
-
 pub struct SmartRenderExecutor;
 impl SmartRenderExecutor {
     pub fn new(clips: Vec<Clip>, destination: PathBuf, encoder_pref: String, quality_preset: String) -> Self;
     pub fn with_normalization(self, width: Option<u32>, height: Option<u32>, fps_num: Option<u32>, fps_den: Option<u32>, pix_fmt: Option<String>, audio_sample_rate: Option<u32>, audio_channels: Option<u32>) -> Self;
     pub fn with_force_reencode(self, force: bool) -> Self;
+    pub fn with_avc3(self, allow: bool) -> Self;
+    /// Bake an audio-sync plan (global + per-range offsets) into the export.
     pub fn with_audio_sync(self, sync: Option<SyncPlan>) -> Self;
 }
 
+/// Audio-sync plan baked into an export (see specs/13-av-sync.md).
+/// The effective audio-delay at source time `t` is `global + active_range.offset`;
+/// the engine maps ranges onto the output timeline through the export plan's segments.
+pub struct SyncRange { pub start: f64, pub end: f64, pub offset: f64 } // seconds; + = audio later
+pub struct SyncPlan { pub global: f64, pub ranges: Vec<SyncRange> }
+impl SyncPlan {
+    /// True when the plan would actually change the audio (any non-zero offset).
+    pub fn is_active(&self) -> bool;
+}
+
+pub struct EncoderReport {
+    pub requested: String,
+    pub encoder: String,
+    pub hardware: bool,
+    pub fallback_reason: Option<String>,
+}
+
 pub fn disk_space_free(destination: &Path) -> Result<u64>;
+pub fn ensure_disk_space(destination: &Path, estimated_bytes: u64) -> Result<()>;
+pub fn estimate_output_bytes(plan: &ExportPlan, clip_map: &HashMap<SourceId, PathBuf>) -> Result<u64>;
+pub fn output_format_from_extension(path: &Path) -> Option<&'static str>;
 pub fn atomic_write<F>(destination: &Path, write: F) -> Result<()> where F: FnMut(&Path, Option<&'static str>) -> Result<()>;
+
+// UI-facing helpers
+pub mod ui {
+    pub enum ExportPath { CopyLossless, SmartCopy, FullReencode }
+    pub fn export_reason(plan: &ExportPlan, path: ExportPath) -> String;
+    pub fn lossless_badge_visible(plan: &ExportPlan) -> bool;
+    pub fn estimate_export_seconds(plan: &ExportPlan, path: ExportPath, hardware: bool) -> u64;
+}
 ```
 
 ### mpv-adapter
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
-    pub index: u32,
+    pub index: u32, // positional index in mpv track-list (used for selection)
+    #[serde(default)]
+    pub id: u32, // real mpv track id (diagnostics; 0 for legacy JSON)
     pub kind: String, // "video", "audio", "subtitle"
     pub title: Option<String>,
     pub lang: Option<String>,
@@ -341,18 +375,16 @@ pub struct MpvPlayer { /* libmpv handle */ }
 impl MpvPlayer {
     pub fn new() -> Result<Self>;
     pub fn load(&mut self, path: &Path) -> Result<()>;
-    pub fn play_pause(&mut self);
-    pub fn seek(&mut self, t: Timestamp);
-    pub fn seek_relative(&mut self, seconds: f64);
-    pub fn seek_absolute(&mut self, seconds: f64);
-    pub fn set_speed(&mut self, f: f64);
-    pub fn set_volume(&mut self, f: f64); // 0.0-1.0
-    pub fn set_muted(&mut self, muted: bool);
-    pub fn step_frame(&mut self);
-    pub fn toggle_fullscreen(&mut self);
-    pub fn set_fullscreen(&mut self, fullscreen: bool);
-    pub fn set_geometry(&mut self, x: i32, y: i32, width: i32, height: i32);
-    pub fn center_video_in_window(&mut self, window_width: i32, window_height: i32);
+    pub fn current_path(&self) -> Option<&str>;
+    pub fn last_error(&self) -> String;
+    pub fn play_pause(&mut self) -> Result<()>;
+    pub fn seek_absolute(&mut self, seconds: f64) -> Result<()>;
+    pub fn set_speed(&mut self, f: f64) -> Result<()>; // 0.01..=100
+    pub fn set_volume(&mut self, f: f64) -> Result<()>; // 0.0-1.0
+    pub fn set_muted(&mut self, muted: bool) -> Result<()>;
+    pub fn step_frame(&mut self) -> Result<()>;
+    pub fn toggle_fullscreen(&mut self) -> Result<()>;
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
     pub fn load_subtitle(&mut self, path: &Path) -> Result<()>;
     pub fn get_tracks(&self) -> Result<Vec<TrackInfo>>;
     pub fn select_track(&mut self, index: u32, selected: bool) -> Result<()>;
@@ -362,10 +394,8 @@ impl MpvPlayer {
     pub fn set_subtitle_delay(&mut self, seconds: f64) -> Result<()>;
     pub fn set_audio_delay(&mut self, seconds: f64) -> Result<()>; // + = audio later
     pub fn get_audio_delay(&self) -> Option<f64>;
-    pub fn set_wid(&mut self, wid: u64); // X11 embedding
-    pub fn set_wayland_mode(&mut self); // Wayland native window
-    pub fn get_mpv_window_id(&self) -> Option<u64>;
-    pub fn set_window_geometry(&mut self, x: i32, y: i32, width: u32, height: u32);
+    pub fn set_wid(&mut self, wid: u64) -> Result<()>; // X11 embedding
+    pub fn set_wayland_mode(&mut self) -> Result<()>; // Wayland native window
     pub fn time_position(&self) -> Option<f64>;
     pub fn duration(&self) -> Option<f64>;
     pub fn paused(&self) -> bool;
@@ -374,12 +404,13 @@ impl MpvPlayer {
     pub fn command(&mut self, name: &str, args: &[&str]) -> Result<()>;
     pub fn set_property<T: libmpv::SetData>(&mut self, name: &str, value: T) -> Result<()>;
     pub fn get_property<T: libmpv::GetData>(&self, name: &str) -> Result<T>;
-    pub fn set_hwdec(&mut self, mode: &str);
+    pub fn set_hwdec(&mut self, mode: &str) -> Result<()>;
     pub fn get_hwdec(&self) -> Option<String>;
-    pub fn set_vo(&mut self, vo: &str);
+    pub fn set_vo(&mut self, vo: &str) -> Result<()>;
     pub fn get_vo(&self) -> Option<String>;
-    pub fn is_running(&self) -> bool;
-    pub fn last_error(&self) -> String;
+    pub fn set_app_handle(&mut self, app: tauri::AppHandle);
+    pub fn play_window(&mut self, start: f64, end: f64) -> Result<u64>;
+    pub fn clear_window(&mut self);
 }
 ```
 
@@ -407,33 +438,68 @@ pub struct PlayerState {
     pub playback_rate: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrackInfo { /* same as mpv-adapter TrackInfo */ }
+pub type PlayerHandle = std::sync::Mutex<MpvPlayer>;
 
 pub fn player_load_inner(p: &mut MpvPlayer, src: &str, wid: Option<u64>, is_wayland: bool) -> Result<()>;
-pub fn player_play_pause_inner(p: &mut MpvPlayer);
-pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64);
-pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64);
-pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64);
-pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool);
-pub fn player_step_frame_inner(p: &mut MpvPlayer);
-pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer);
+pub fn player_play_pause_inner(p: &mut MpvPlayer) -> Result<()>;
+pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
+pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) -> Result<()>;
+pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) -> Result<()>;
+pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) -> Result<()>;
+pub fn player_step_frame_inner(p: &mut MpvPlayer) -> Result<()>;
+pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) -> Result<()>;
 pub fn player_get_tracks_inner(p: &MpvPlayer) -> Result<Vec<TrackInfo>>;
 pub fn player_select_track_inner(p: &mut MpvPlayer, index: u32, selected: bool) -> Result<()>;
 pub fn player_select_subtitle_track_inner(p: &mut MpvPlayer, index: u32) -> Result<()>;
 pub fn player_disable_subtitles_inner(p: &mut MpvPlayer) -> Result<()>;
 pub fn player_set_subtitle_visibility_inner(p: &mut MpvPlayer, visible: bool) -> Result<()>;
 pub fn player_set_subtitle_delay_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
-pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64);
+pub fn player_set_audio_delay_inner(p: &mut MpvPlayer, seconds: f64) -> Result<()>;
 pub fn player_get_audio_delay_inner(p: &MpvPlayer) -> Option<f64>;
 pub fn player_load_subtitle_inner(p: &mut MpvPlayer, path: &str) -> Result<()>;
 pub fn player_last_error(p: &MpvPlayer) -> String;
-pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str);
+pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) -> Result<()>;
 pub fn player_get_hwdec(p: &MpvPlayer) -> Option<String>;
-pub fn player_set_vo(p: &mut MpvPlayer, vo: &str);
+pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) -> Result<()>;
 pub fn player_get_vo(p: &MpvPlayer) -> Option<String>;
 pub fn player_get_volume(p: &MpvPlayer) -> Option<f64>;
 pub fn player_get_speed(p: &MpvPlayer) -> Option<f64>;
+pub fn extract_thumbnail(path: &str, timestamp_sec: f64, width: u32, height: u32) -> Result<String, FrameForgeError>;
+```
+
+### ad-detector (TV ad-break detection)
+```rust
+pub enum SignalType { Black, SceneChange, AudioSilence, LoudnessJump, AspectChange, LogoChange, CcAbsence }
+
+pub struct SignalEvent {
+    pub signal_type: SignalType,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub strength: f32,
+}
+
+pub struct AdBlock {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub signal_events: Vec<SignalEvent>,
+    pub fingerprint_match: bool,
+}
+
+pub struct AdCandidate {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub confidence: f32,
+    pub signals: Vec<SignalType>,
+}
+
+pub struct AdDetectorConfig { /* min/max duration, confidence threshold, weights, thresholds, fingerprint options */ }
+
+pub struct EvaluationResult { pub hits, total_gt, hit_rate, false_alarms, fa_per_hour, precision, recall, f1, total_candidates, duration_sec, ... }
+
+pub fn detect_ads(path: &Path, config: &AdDetectorConfig, progress: Option<&dyn Fn(f64)>) -> Result<Vec<AdCandidate>, AdDetectorError>;
+pub fn load_truth(path: &Path) -> Result<Vec<(f64, f64, String)>, AdDetectorError>;
+pub fn evaluate_iou(candidates: &[AdCandidate], truth: &[(f64, f64, String)], iou_threshold: f64, duration_sec: f64) -> EvaluationResult;
+pub fn score_blocks(blocks: &[AdBlock], config: &AdDetectorConfig) -> Vec<AdCandidate>;
 ```
 
 ## 7.2 Tauri Commands (exact list from main.rs)
@@ -446,8 +512,8 @@ theme_set(theme: String) -> ThemeInfo
 
 // Scrubbing
 player_scrub_seek(path: String, seconds: f64) -> ScrubFrameResult
-player_scrub_next_frame() -> ScrubFrameResult
-player_scrub_prev_frame() -> ScrubFrameResult
+player_scrub_next_frame(path: String, seconds: f64) -> ScrubFrameResult
+player_scrub_prev_frame(path: String, seconds: f64) -> ScrubFrameResult
 scrub_latency() -> LatencyInfo
 
 // Player
@@ -495,8 +561,7 @@ save_project_dialog() -> Option<String>
 load_project_dialog() -> Option<String>
 open_file_dialog() -> Option<String>
 open_video_files_dialog() -> Option<Vec<String>>
-project_delete_ranges(source_path: String, duration: f64, delete_ranges: Vec<(f64, f64)>) -> String
-project_export_delete_ranges(source_path: String, duration: f64, delete_ranges: Vec<(f64, f64)>, output_path: String) -> ()
+project_export_delete_ranges(source_path: String, duration: f64, delete_ranges: Vec<(f64, f64)>, output_path: String, encoder_pref: String, quality_preset: String) -> ()
 split_video(source_path: String, segments: Vec<SplitSegment>) -> ()
 project_export_encoder() -> Option<String>
 media_probe_duration(path: String) -> Option<f64>
@@ -508,6 +573,19 @@ audio_sync_set(path: String, global: f64, ranges: Vec<SyncRegion>) -> ()
 player_set_audio_delay(seconds: f64) -> ()
 player_get_audio_delay() -> Option<f64>
 media_detect_av_offset(path: String) -> Option<f64>                  // suggestion only
+
+// Desktop-entry launch arguments (consumed once at startup)
+cli_take_pending() -> CliPending                                     // { open_path, new_project }
+
+// Ad detection (see crates/ad-detector)
+detect_ads(source_path: String, config: AdDetectConfig) -> AdDetectionResult
+fingerprint_add(input: FingerprintAddInput) -> FingerprintAddResult
+fingerprint_get_all(input: FingerprintGetAllInput) -> Vec<AdFingerprint>
+fingerprint_delete(input: FingerprintDeleteInput) -> bool
+fingerprint_confirm(input: FingerprintConfirmInput) -> bool
+ad_detect_export(input: AdExportInput) -> AdExportResult
+ad_detect_evaluate(input: AdEvaluateInput) -> AdEvaluateResult
+ad_detect_load_truth(input: AdLoadTruthInput) -> AdLoadTruthResult
 ```
 
 ## 7.3 TypeScript — `PlayerBackend` interface (web component)
@@ -606,6 +684,9 @@ frameforge-cli export --input input.mp4 --output out.mp4 --segments "0,5 10,15"
 
 # Validate EDL
 frameforge-cli validate-edl project.json
+
+# Detect ads
+frameforge-cli detect-ads input.mp4 --output ranges.json
 ```
 
 ## 7.5 EDL JSON schema (complete)
@@ -643,5 +724,5 @@ Times are seconds (display); internally stored as rational timebase timestamps. 
 
 ## Assumptions
 - serde + serde_json used for EDL serialization.
-- Fluent/ICU4X for TS i18n; selection to be confirmed by bundle-size measurement.
-- `frameforge_*` crate names are placeholders pending final crate naming.
+- i18n: neither Fluent nor ICU4X was adopted. The UI ships a hand-rolled string table (`STRINGS` in `apps/tauri-app/src/lib/i18n.js`) with `{param}` substitution, a runtime en/ar toggle, RTL mirroring, and an Arabic-Indic digits option. There are no `.ftl` files, and Arabic's six plural forms are **not** handled (strings are written to avoid plural-sensitive phrasing). Revisit Fluent/ICU4X only if pluralization or externalized-string tooling becomes a hard requirement.
+- `frameforge_*` crate names are the published crate names (not placeholders).
