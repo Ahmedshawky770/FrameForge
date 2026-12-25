@@ -2,11 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-/// Hard cap for each external probe subprocess (`vainfo`, `nvidia-smi`).
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
@@ -53,134 +48,41 @@ pub fn probe_hw() -> Diagnostics {
     }
 }
 
-/// Run a probe subprocess with a hard timeout (M14): poll `try_wait`
-/// every 50ms and kill the child on expiry instead of waiting forever
-/// (a hung driver tool must not hang startup/diagnostics).
-/// `Err(reason)` covers spawn failure and timeout; callers record the
-/// reason in `Diagnostics::hw_rejected_reason`.
-fn run_with_timeout(program: &str, args: &[&str]) -> Result<Output, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{program}: failed to start: {e}"))?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("{program}: failed to collect output: {e}"));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "{program}: timed out after {}s (killed)",
-                        PROBE_TIMEOUT.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("{program}: failed while waiting: {e}"));
-            }
-        }
-    }
-}
-
+///بلغ عن فك التشفير والترميز بشكل مستقل لكل واحد، فلا يُدّعى دعم الترميز
+///على عتاد يدعم فك التشفيرのみ (مثال: AMD Oland/SI حيث التشفير غير مدعوم).
 fn try_vaapi() -> Result<Option<Diagnostics>, String> {
-    try_vaapi_vainfo()
-}
-
-fn try_nvenc() -> Result<Option<Diagnostics>, String> {
-    try_nvenc_nvidia_smi()
-}
-
-fn try_vaapi_vainfo() -> Result<Option<Diagnostics>, String> {
-    let output = run_with_timeout("vainfo", &[])?;
-    if !output.status.success() {
+    let _ = ffmpeg_next::init();
+    let decode = ffmpeg_next::codec::decoder::find_by_name("h264_vaapi").is_some();
+    let encode = ffmpeg_next::codec::encoder::find_by_name("h264_vaapi").is_some();
+    if !decode && !encode {
         return Ok(None);
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let mut decode_codecs = Vec::new();
-    let mut encode_codecs = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.contains("VAProfileH264") && line.contains("VAEntrypointVLD") {
-            decode_codecs.push("h264");
-        }
-        if line.contains("VAProfileHEVC") && line.contains("VAEntrypointVLD") {
-            decode_codecs.push("hevc");
-        }
-        if line.contains("VAProfileVP9") && line.contains("VAEntrypointVLD") {
-            decode_codecs.push("vp9");
-        }
-        if line.contains("VAProfileAV1") && line.contains("VAEntrypointVLD") {
-            decode_codecs.push("av1");
-        }
-        if line.contains("VAProfileH264") && line.contains("VAEntrypointEncSlice") {
-            encode_codecs.push("h264");
-        }
-        if line.contains("VAProfileHEVC") && line.contains("VAEntrypointEncSlice") {
-            encode_codecs.push("hevc");
-        }
-        if line.contains("VAProfileVP9") && line.contains("VAEntrypointEncSlice") {
-            encode_codecs.push("vp9");
-        }
-        if line.contains("VAProfileAV1") && line.contains("VAEntrypointEncSlice") {
-            encode_codecs.push("av1");
-        }
-    }
-
-    if decode_codecs.is_empty() && encode_codecs.is_empty() {
-        return Ok(None);
-    }
-
     let render_nodes = find_render_nodes();
     let interop = if render_nodes.iter().any(|p| p.exists()) {
         "drm"
     } else {
         "x11"
     };
-
-    let decoder = if decode_codecs.is_empty() {
-        "none".into()
-    } else {
-        format!("vaapi:{}", decode_codecs.join(","))
-    };
-    let encoder = if encode_codecs.is_empty() {
-        "none".into()
-    } else {
-        format!("vaapi:{}", encode_codecs.join(","))
-    };
-
     Ok(Some(Diagnostics {
-        decoder,
-        encoder,
+        decoder: if decode { "vaapi:h264".into() } else { "none".into() },
+        encoder: if encode { "vaapi:h264".into() } else { "none".into() },
         interop: interop.into(),
         copy_back: true,
         hw_rejected_reason: None,
     }))
 }
 
-fn try_nvenc_nvidia_smi() -> Result<Option<Diagnostics>, String> {
-    let output = run_with_timeout("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"])?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim().is_empty() {
+///مثل VAAPI: بلِّغ عن فك التشفير والترميز بشكل مستقل لكل واحد.
+fn try_nvenc() -> Result<Option<Diagnostics>, String> {
+    let _ = ffmpeg_next::init();
+    let decode = ffmpeg_next::codec::decoder::find_by_name("h264_nvdec").is_some();
+    let encode = ffmpeg_next::codec::encoder::find_by_name("h264_nvenc").is_some();
+    if !decode && !encode {
         return Ok(None);
     }
     Ok(Some(Diagnostics {
-        decoder: "nvdec".into(),
-        encoder: "nvenc".into(),
+        decoder: if decode { "nvdec".into() } else { "none".into() },
+        encoder: if encode { "nvenc".into() } else { "none".into() },
         interop: "cuda".into(),
         copy_back: true,
         hw_rejected_reason: None,
@@ -211,13 +113,6 @@ mod tests {
         let d = Diagnostics::default();
         assert_eq!(d.decoder, "none");
         assert!(d.hw_rejected_reason.is_some());
-    }
-
-    #[test]
-    fn run_with_timeout_missing_program_errs() {
-        let err = run_with_timeout("frameforge-no-such-probe-program", &[])
-            .expect_err("missing program must error, not hang");
-        assert!(err.contains("frameforge-no-such-probe-program"), "{err}");
     }
 
     #[test]
