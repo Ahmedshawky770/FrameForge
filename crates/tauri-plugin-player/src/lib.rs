@@ -3,8 +3,13 @@
 
 use std::path::Path;
 
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine;
 use frameforge_core_types::FrameForgeError;
 use frameforge_mpv_adapter::MpvPlayer;
+use frameforge_scrub_engine::ScrubSession;
+use image::{ImageBuffer, Rgba, imageops};
+use png::Encoder;
 
 /// Single TrackInfo definition (owned by mpv-adapter, which is
 /// Serialize/Deserialize). Re-exported so app/plugin code shares one type
@@ -48,7 +53,64 @@ impl PlayerState {
     }
 }
 
-/// Load a media file into the player.
+/// Extract a thumbnail (RGBA) from a video file at a specific timestamp.
+/// Returns base64-encoded PNG data.
+pub fn extract_thumbnail(
+    path: &str,
+    timestamp_sec: f64,
+    width: u32,
+    height: u32,
+) -> std::result::Result<String, FrameForgeError> {
+    let path = Path::new(path);
+    let mut session = ScrubSession::new();
+    session.open_file(path)?;
+
+    let timestamp = frameforge_core_types::Timestamp::new(
+        (timestamp_sec * 1_000_000.0) as i64,
+        frameforge_core_types::Timebase::new(1, 1_000_000),
+    );
+
+    let result = session.seek(timestamp)?;
+
+    if let Some(frame) = result.frame {
+        // The DecodedFrame already contains RGBA data in frame.data
+        let src_w = frame.width;
+        let src_h = frame.height;
+
+        // أحضر frame بأبعاد الهدف (width/height) مع تغيير الحجم عند 필요
+        // حتى يحترم العقدة معاملات الطلب بدلاً من تجاهلها.
+        let data = frame.data;
+        let (out_w, out_h, rgba_data) = if src_w == width && src_h == height {
+            (width, height, data)
+        } else {
+            let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(src_w, src_h, data)
+                .ok_or_else(|| FrameForgeError::Probe("failed to create image buffer".into()))?;
+            let resized = imageops::resize(&img, width, height, imageops::FilterType::Triangle);
+            (width, height, resized.into_raw())
+        };
+
+        // Convert RGBA to PNG
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = Encoder::new(&mut png_bytes, out_w, out_h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| FrameForgeError::Probe(format!("png encoder failed: {e}")))?;
+            writer
+                .write_image_data(&rgba_data)
+                .map_err(|e| FrameForgeError::Probe(format!("png write failed: {e}")))?;
+            // writer is dropped here, releasing the borrow on png_bytes
+        };
+
+        Ok(BASE64_STANDARD.encode(&png_bytes))
+    } else {
+        Err(FrameForgeError::Probe("no frame at timestamp".into()))
+    }
+}
+
+/// Serializable player state sent to the WebView on every change.
 /// If `wid` is provided, sets the mpv `wid` property before loading
 /// (required for X11/XWayland video embedding into the Tauri window).
 /// If `is_wayland` is true, configures mpv for Wayland native window
@@ -60,9 +122,9 @@ pub fn player_load_inner(
     is_wayland: bool,
 ) -> std::result::Result<(), FrameForgeError> {
     if is_wayland {
-        p.set_wayland_mode();
+        p.set_wayland_mode()?;
     } else if let Some(w) = wid {
-        p.set_wid(w);
+        p.set_wid(w)?;
         // Force mpv to render into the provided child window (not the whole WebView).
         // These must be set AFTER set_wid() because set_wid() resets force-window to "no".
         let _ = p.set_property("force-window", "yes");
@@ -81,46 +143,46 @@ pub fn player_load_inner(
 }
 
 /// Toggle play/pause.
-pub fn player_play_pause_inner(p: &mut MpvPlayer) {
-    p.play_pause();
+pub fn player_play_pause_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.play_pause()
 }
 
 /// Seek to a position (seconds).
-pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) {
-    p.seek_absolute(seconds);
+pub fn player_seek_inner(p: &mut MpvPlayer, seconds: f64) -> Result<(), FrameForgeError> {
+    p.seek_absolute(seconds)
 }
 
 /// Set playback speed. Non-finite rates are ignored; finite rates are
 /// clamped to a sane positive range (mpv-adapter re-validates as well).
-pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) {
+pub fn player_set_speed_inner(p: &mut MpvPlayer, rate: f64) -> Result<(), FrameForgeError> {
     if !rate.is_finite() {
-        return;
+        return Ok(());
     }
-    p.set_speed(rate.clamp(0.01, 100.0));
+    p.set_speed(rate.clamp(0.01, 100.0))
 }
 
 /// Set volume (0.0 - 1.0). Non-finite values are ignored; finite values
 /// are clamped to 0.0..=1.0 (mpv-adapter re-validates as well).
-pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) {
+pub fn player_set_volume_inner(p: &mut MpvPlayer, volume: f64) -> Result<(), FrameForgeError> {
     if !volume.is_finite() {
-        return;
+        return Ok(());
     }
-    p.set_volume(volume.clamp(0.0, 1.0));
+    p.set_volume(volume.clamp(0.0, 1.0))
 }
 
 /// Set muted.
-pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) {
-    p.set_muted(muted);
+pub fn player_set_muted_inner(p: &mut MpvPlayer, muted: bool) -> Result<(), FrameForgeError> {
+    p.set_muted(muted)
 }
 
 /// Step forward one frame.
-pub fn player_step_frame_inner(p: &mut MpvPlayer) {
-    p.step_frame();
+pub fn player_step_frame_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.step_frame()
 }
 
 /// Toggle fullscreen.
-pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) {
-    p.toggle_fullscreen();
+pub fn player_toggle_fullscreen_inner(p: &mut MpvPlayer) -> Result<(), FrameForgeError> {
+    p.toggle_fullscreen()
 }
 
 /// Load an external subtitle file (e.g. .srt, .ass).
@@ -193,8 +255,8 @@ pub fn player_last_error(p: &MpvPlayer) -> String {
 }
 
 /// Set hardware decoding mode
-pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) {
-    p.set_hwdec(mode);
+pub fn player_set_hwdec(p: &mut MpvPlayer, mode: &str) -> Result<(), FrameForgeError> {
+    p.set_hwdec(mode)
 }
 
 /// Get current hardware decoding mode
@@ -213,8 +275,8 @@ pub fn player_get_speed(p: &MpvPlayer) -> Option<f64> {
 }
 
 /// Set video output driver
-pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) {
-    p.set_vo(vo);
+pub fn player_set_vo(p: &mut MpvPlayer, vo: &str) -> Result<(), FrameForgeError> {
+    p.set_vo(vo)
 }
 
 /// Get current video output driver
