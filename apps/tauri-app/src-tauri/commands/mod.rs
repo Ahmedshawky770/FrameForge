@@ -1,3 +1,4 @@
+pub mod ad_detect;
 pub mod audio_sync;
 pub mod cli_args;
 pub mod locale_theme;

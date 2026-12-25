@@ -9,6 +9,7 @@ members = [
   "crates/mpv-adapter",
   "crates/hw-diagnostics",
   "crates/tauri-plugin-player",
+  "crates/ad-detector",
   "cli",
   "bench",
   "apps/tauri-app",
@@ -37,3 +38,18 @@ criterion = "0.5"
 # Tauri 2 (cargo-tauri 2.12.4 installed)
 tauri = { version = "2" }
 tauri-build = { version = "2" }
+
+# SQLite for ad fingerprint database
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+[profile.dev.package.frameforge-export-engine]
+opt-level = 3
+
+[profile.dev.package.frameforge-media-probe]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

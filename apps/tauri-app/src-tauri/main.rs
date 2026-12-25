@@ -2,11 +2,12 @@
 
 use frameforge_mpv_adapter::MpvPlayer;
 use frameforge_tauri_app::commands::{
-    audio_sync, cli_args, locale_theme, player, project, scrub, subtitle,
+    ad_detect, audio_sync, cli_args, locale_theme, player, project, scrub, subtitle,
 };
 use frameforge_tauri_app::setup;
 use frameforge_tauri_app::state::{
-    CliArgsState, ExportState, LocaleState, ScrubState, ThemeState, WaylandState, WindowXidState,
+    CliArgsState, ExportState, LocaleState, ProjectState, ScrubGeneration, ScrubState, ThemeState,
+    WaylandState, WindowXidState,
 };
 use std::sync::{Arc, Mutex};
 
@@ -42,15 +43,18 @@ fn main() {
     // Export progress / cancellation state shared between project_export and
     // the cancel/progress poll commands.
     let export_state = Arc::new(Mutex::new(ExportState::default()));
+    let project_state = Arc::new(Mutex::new(ProjectState::new()));
 
     tauri::Builder::default()
         .manage(player)
         .manage(Mutex::new(LocaleState::default()))
         .manage(Mutex::new(ThemeState::default()))
         .manage(Arc::new(Mutex::new(ScrubState::default())))
+        .manage(ScrubGeneration::default())
         .manage(Mutex::new(WindowXidState::default()))
         .manage(Mutex::new(WaylandState::default()))
         .manage(export_state)
+        .manage(project_state)
         .manage(Mutex::new(cli_args_state))
         .invoke_handler(tauri::generate_handler![
             // i18n
@@ -109,9 +113,25 @@ fn main() {
             project::load_project_dialog,
             project::open_file_dialog,
             project::open_video_files_dialog,
+            project::open_folder_dialog,
             project::project_export_delete_ranges,
+            project::project_add_delete_ranges,
+            project::project_get_delete_ranges,
+            project::project_remove_delete_range,
+            project::project_clear_delete_ranges,
+            project::project_get_info,
+            ad_detect::detect_ads,
+            ad_detect::fingerprint_add,
+            ad_detect::fingerprint_get_all,
+            ad_detect::fingerprint_delete,
+            ad_detect::fingerprint_confirm,
+            ad_detect::ad_detect_export,
+            ad_detect::ad_detect_evaluate,
+            ad_detect::ad_detect_load_truth,
             project::split_video,
             project::media_probe_duration,
+            project::convert_probe_plan,
+            project::convert_last_report,
             // A/V sync (audio-delay) + per-file persistence
             audio_sync::audio_sync_get,
             audio_sync::audio_sync_set,
