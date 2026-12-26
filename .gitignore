@@ -32,3 +32,6 @@ apps/tauri-app/ad_fingerprints.db
 AAA/
 vedios/
 crates/export-engine/tests/fixtures/large/
+
+# Broken local target dirs
+target_broken_*/

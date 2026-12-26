@@ -44,6 +44,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.dev.package.frameforge-export-engine]
 opt-level = 3
+codegen-units = 1
 
 [profile.dev.package.frameforge-media-probe]
 opt-level = 3

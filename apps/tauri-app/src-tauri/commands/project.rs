@@ -555,6 +555,34 @@ pub async fn project_export(
                     {
                         return Err(e.to_string());
                     }
+                    // Honor an explicit "Copy" selection: do not silently
+                    // turn a copy failure into a full-video re-encode. Surface
+                    // the original cause so the user can act on it.
+                    if is_copy_pref(&encoder_pref) {
+                        let snapped: Vec<String> = plan
+                            .segments
+                            .iter()
+                            .map(|seg| {
+                                if seg.cut_points.len() >= 2 {
+                                    format!(
+                                        "{:.3}..{:.3}",
+                                        seg.cut_points[0].to_seconds(),
+                                        seg.cut_points[1].to_seconds()
+                                    )
+                                } else {
+                                    format!(
+                                        "{:.3}..{:.3}",
+                                        seg.range.start.to_seconds(),
+                                        seg.range.end.to_seconds()
+                                    )
+                                }
+                            })
+                            .collect();
+                        return Err(format!(
+                            "smart copy failed (video not re-encoded): {e}; keyframe-snapped cuts: [{}]; try Smart mode",
+                            snapped.join(", ")
+                        ));
+                    }
                     eprintln!("smart render failed ({e}); falling back to full re-encode");
                     clear_last_encoder_report();
                     let mut fallback =
@@ -572,7 +600,7 @@ pub async fn project_export(
                             .with_force_reencode(true);
                     fallback
                         .run(&plan, &progress, &cancel_token)
-                        .map_err(|e2| e2.to_string())
+                        .map_err(|e2| format!("smart copy failed ({e}); full re-encode fallback also failed ({e2})"))
                 }
             }
         } else if smart_container {
@@ -1100,6 +1128,15 @@ pub async fn convert_probe_plan(path: String) -> Result<String, String> {
     let path = PathBuf::from(&path);
     tokio::task::spawn_blocking(move || {
         let probed = frameforge_media_probe::probe(&path).map_err(|e| e.to_string())?;
+        let is_ts = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                e.eq_ignore_ascii_case("ts")
+                    || e.eq_ignore_ascii_case("mts")
+                    || e.eq_ignore_ascii_case("m2ts")
+            })
+            .unwrap_or(false);
         let mut video = "none".to_string();
         let mut audio = "none".to_string();
         let mut dropped = 0usize;
@@ -1107,8 +1144,8 @@ pub async fn convert_probe_plan(path: String) -> Result<String, String> {
             match st.kind {
                 frameforge_media_probe::StreamKind::Video => {
                     let codec = st.codec.to_lowercase();
-                    let plan = if codec.contains("h264") || codec.contains("hevc") {
-                        "copy"
+                    let plan = if codec.contains("h264") {
+                        "smart-copy (boundary GOPs may be re-encoded)"
                     } else {
                         "re-encode to H.264"
                     };
@@ -1116,8 +1153,12 @@ pub async fn convert_probe_plan(path: String) -> Result<String, String> {
                 }
                 frameforge_media_probe::StreamKind::Audio => {
                     let codec = st.codec.to_lowercase();
-                    let plan = if codec.contains("aac") {
-                        "copy"
+                    // TS audio is always transcoded to AAC when targeting MP4,
+                    // even when the source codec is already AAC (ADTS handling).
+                    let plan = if is_ts {
+                        "re-encode to AAC"
+                    } else if codec.contains("aac") {
+                        "copy (if compatible)"
                     } else {
                         "re-encode to AAC"
                     };
@@ -1376,7 +1417,34 @@ pub async fn project_export_delete_ranges(
                         }
                     }
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => {
+                    eprintln!("smart render failed ({e}); falling back to full re-encode");
+                    clear_last_encoder_report();
+                    let mut fallback = SmartRenderExecutor::new(
+                        clips.clone(),
+                        dest.clone(),
+                        encoder_pref.clone(),
+                        quality_preset.clone(),
+                    )
+                    .with_avc3(true)
+                    .with_force_reencode(true);
+                    match fallback.run(&plan, &progress, &cancel_token) {
+                        Ok(()) => Ok(()),
+                        Err(e2) => {
+                            eprintln!("full re-encode fallback failed ({e2}); trying plain re-encode");
+                            clear_last_encoder_report();
+                            let mut plain = frameforge_export_engine::ReencodeExecutor::new(
+                                clips,
+                                dest.clone(),
+                                encoder_pref,
+                                quality_preset,
+                            );
+                            plain
+                                .run(&plan, &progress, &cancel_token)
+                                .map_err(|e3| e3.to_string())
+                        }
+                    }
+                }
             }
         } else {
             let mut executor = ReencodeExecutor::new(

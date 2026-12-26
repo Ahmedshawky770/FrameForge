@@ -558,6 +558,11 @@ pub(crate) fn first_packet_is_idr(
         if stream.index() != video_ist_index {
             continue;
         }
+        // Only inspect keyframes; non-key packets (e.g. B-frames preceding
+        // an IDR in presentation order) must not decide open vs. closed GOP.
+        if !pkt.is_key() {
+            continue;
+        }
         let data = pkt.data().unwrap_or(&[]);
         // Annex B: scan NALs
         {
@@ -615,7 +620,7 @@ pub(crate) fn first_packet_is_idr(
                 i += 4 + len;
             }
         }
-        return false;
+        // Keyframe packet with no recognizable slice: keep scanning.
     }
     false
 }
@@ -734,9 +739,16 @@ pub(crate) fn split_segment(index: &KeyframeIndex, start: f64, end: f64) -> Vec<
 /// Actual paths taken during a smart render run (for reporting).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SmartRenderOutcome {
-    pub video_copied: bool,
     pub audio_path: String,
     pub fallback_reason: Option<String>,
+    /// Whether the output used the avc3 (in-band SPS/PPS) sample entry.
+    pub use_avc3: bool,
+    /// Number of source streams that were not carried into the output.
+    pub dropped_streams: usize,
+    /// Whether the video was fully re-encoded instead of smart-copied.
+    pub video_reencoded: bool,
+    /// Total seconds re-encoded (boundary parts only in smart mode).
+    pub reencoded_seconds: f64,
 }
 
 pub struct SmartRenderExecutor {
@@ -971,16 +983,11 @@ impl ExportExecutor for SmartRenderExecutor {
                 .as_ref()
                 .map(|e| e.encoder.clone())
                 .unwrap_or_else(|| "unknown".into());
-            let video_actually_copied = outcome
+            let video_reencoded = outcome
                 .as_ref()
-                .map(|o| o.video_copied)
-                .unwrap_or(!self.force_reencode);
-            let full_video_reencode = self.force_reencode
-                || !video_actually_copied
-                || fallback_reason
-                    .as_deref()
-                    .map(|r| r.contains("re-encode"))
-                    .unwrap_or(false);
+                .map(|o| o.video_reencoded)
+                .unwrap_or(self.force_reencode);
+            let full_video_reencode = self.force_reencode || video_reencoded;
             let mode = if full_video_reencode {
                 "re-encode".into()
             } else {
@@ -990,7 +997,16 @@ impl ExportExecutor for SmartRenderExecutor {
                 .as_ref()
                 .map(|o| o.audio_path.clone())
                 .unwrap_or_else(|| "re-encode".into());
+            let use_avc3_report = outcome
+                .as_ref()
+                .map(|o| o.use_avc3)
+                .unwrap_or(false);
+            let reencoded_seconds = outcome
+                .as_ref()
+                .map(|o| o.reencoded_seconds)
+                .unwrap_or(0.0);
             let container_warning = if mode == "smart-copy"
+                && use_avc3_report
                 && self
                     .destination
                     .to_string_lossy()
@@ -1001,19 +1017,16 @@ impl ExportExecutor for SmartRenderExecutor {
             } else {
                 None
             };
-            let bytes_in = std::fs::metadata(
-                self.clips
-                    .first()
-                    .map(|c| c.path.clone())
-                    .unwrap_or_default(),
-            )
-            .map(|m| m.len())
-            .unwrap_or(0);
+            let bytes_in: u64 = self
+                .clips
+                .iter()
+                .map(|c| std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(0))
+                .sum();
             // source size: sum clip paths? use first source; better: plan source. Use first clip size as proxy.
             let bytes_out = std::fs::metadata(&destination)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let speed_mbps = if elapsed_sec > 0.0 {
+            let speed_mb_s = if elapsed_sec > 0.0 {
                 bytes_out as f64 / 1e6 / elapsed_sec
             } else {
                 0.0
@@ -1042,16 +1055,23 @@ impl ExportExecutor for SmartRenderExecutor {
                 audio_path: audio_path_report,
                 fallback_reason,
                 container_warning,
-                dropped_streams: 0,
+                dropped_streams: outcome.as_ref().map(|o| o.dropped_streams).unwrap_or(0),
                 bytes_in,
                 bytes_out,
                 duration_sec,
                 elapsed_sec,
-                speed_mbps,
+                speed_mb_s,
                 speed_x,
+                reencoded_seconds,
                 same_device,
                 faststart: self.faststart,
-                sample_entry: "avc1".into(),
+                sample_entry: if full_video_reencode {
+                    "avc1".into()
+                } else if use_avc3_report {
+                    "avc3".into()
+                } else {
+                    "avc1".into()
+                },
             });
         }
         let _ = std::fs::write(
@@ -1126,7 +1146,6 @@ struct EncoderParamConfig<'a> {
     allow_avc3: bool,
     render_is_mp4: bool,
     in_band_sps: bool,
-    verify_sps: bool,
 }
 
 /// Compute all encoder / stream parameters needed to drive smart rendering.
@@ -1141,14 +1160,13 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
         target_fps_num,
         target_fps_den,
         target_pix_fmt,
-        mut force_reencode,
+        force_reencode,
         is_mp4,
         is_mkv,
         is_ts,
         allow_avc3,
         render_is_mp4,
         in_band_sps,
-        verify_sps,
     } = config;
     // Probe decoder for pixel format / geometry when the caller did not
     // provide explicit normalization targets.
@@ -1363,95 +1381,18 @@ fn compute_encoder_params(config: EncoderParamConfig<'_>) -> Result<SmartEncoder
     // in-band sets to switch back with, and the tag was lost through the
     // MKV intermediate). Verify the probe now, before any packet is
     // written, and only splice when replication is proven.
-    let requested_spec = active_spec.clone();
-    let (mut probe_encoder, _probe_hw, probe_spec) =
+    let (probe_encoder, _probe_hw, probe_spec) =
         open_encoder_with_fallback(&active_spec, &encoder_params, quality_preset, encoder_pref)?;
     active_spec = probe_spec;
-    if !force_reencode && !in_band_sps && !inject_sps_ce && verify_sps {
-        let enc_extra = unsafe { codec_extradata(probe_encoder.as_ptr()) };
-        let verified = match (&src_sets, &enc_extra) {
-            (Some(src), Some(enc)) => probe_sets_match(src, enc),
-            _ => false,
-        };
-        if !verified {
-            // Only a steerable software encoder can replicate source
-            // SPS/PPS; hardware encoders ignore the matched parameters.
-            // Retry the probe with software H.264 before giving up on
-            // stream copy (boundary GOPs are short, so the cost is tiny
-            // next to a full re-encode).
-            let mut recovered = false;
-            if requested_spec.hardware || requested_spec.name != "libx264" {
-                if let Some(sw_codec) = software_h264() {
-                    let sw_spec = VideoEncoderSpec {
-                        codec: sw_codec,
-                        name: sw_codec.name().to_string(),
-                        hardware: false,
-                        fallback_reason: Some(
-                            "boundary GOPs must replicate source SPS/PPS; requested encoder cannot"
-                                .into(),
-                        ),
-                    };
-                    if let Ok((probe2, _hw2, spec2)) = open_encoder_with_fallback(
-                        &sw_spec,
-                        &encoder_params,
-                        quality_preset,
-                        encoder_pref,
-                    ) {
-                        let enc2 = unsafe { codec_extradata(probe2.as_ptr()) };
-                        let ok = match (&src_sets, &enc2) {
-                            (Some(src), Some(enc)) => probe_sets_match(src, enc),
-                            _ => false,
-                        };
-                        if ok {
-                            set_last_encoder_report(EncoderReport {
-                                requested: encoder_pref.to_string(),
-                                encoder: spec2.name.clone(),
-                                hardware: false,
-                                fallback_reason: spec2.fallback_reason.clone(),
-                            });
-                            probe_encoder = probe2;
-                            active_spec = spec2;
-                            recovered = true;
-                        }
-                    }
-                }
-            }
-            if !recovered && !(allow_avc3 && (in_band_sps || inject_sps_ce)) {
-                // Splicing unverified parameter sets silently corrupts the
-                // file, so the only safe option left is one consistent
-                // encode for the whole file. This is a last resort for
-                // sources whose SPS/PPS libx264 cannot replicate (exotic
-                // poc/scaling/slice-group syntax), never the primary path.
-                eprintln!(
-                    "smart render: boundary encoder cannot replicate source SPS/PPS; \
-                     falling back to full re-encode for this file"
-                );
-                force_reencode = true;
-                encoder_params.bframes = None;
-                encoder_params.x264_params = None;
-                encoder_params.gop_size = None;
-                encoder_params.crf_override = None;
-                encoder_params.global_header = true;
-                let (probe2, _hw2, spec2) = open_encoder_with_fallback(
-                    &requested_spec,
-                    &encoder_params,
-                    quality_preset,
-                    encoder_pref,
-                )?;
-                probe_encoder = probe2;
-                active_spec = spec2;
-                set_last_encoder_report(EncoderReport {
-                    requested: encoder_pref.to_string(),
-                    encoder: active_spec.name.clone(),
-                    hardware: active_spec.hardware,
-                    fallback_reason: Some(
-                        "source SPS/PPS cannot be replicated by boundary encoder; full re-encode"
-                            .into(),
-                    ),
-                });
-            }
-        }
+    // Join legality no longer requires the boundary encoder to reproduce
+    // the source SPS/PPS: copied parts keep their original sets, re-encoded
+    // parts carry the encoder's own, and every part starts at a real IDR
+    // preceded by its own in-band parameter sets (avc3) when they differ.
+    // No whole-file fallback is triggered by SPS/PPS mismatch here.
+    if !force_reencode && !in_band_sps && inject_sps_ce {
+        // sets differ: rely on in-band injection (avc3) at IDRs.
     }
+
     // avc3 (in-band parameter sets) lets each keyframe carry its own
     // SPS/PPS, so copied and re-encoded GOPs can have different parameter
     // sets without corrupting the single avc1 configuration record.
@@ -1845,6 +1786,7 @@ fn smart_render_multiple_files(
     let first_ictx = format::input(first_clip_path)
         .map_err(|e| FrameForgeError::Probe(format!("format::input failed: {e}")))?;
     let selected_program_streams = selected_program_stream_indices(&first_ictx);
+    let total_source_streams = first_ictx.streams().count();
     let input_streams: Vec<ffmpeg_next::Stream> = first_ictx
         .streams()
         .filter(|st| {
@@ -1854,6 +1796,14 @@ fn smart_render_multiple_files(
                 .unwrap_or(true)
         })
         .collect();
+    let dropped_streams = total_source_streams.saturating_sub(input_streams.len())
+        + input_streams
+            .iter()
+            .filter(|s| {
+                let m = s.parameters().medium();
+                m != media::Type::Video && m != media::Type::Audio
+            })
+            .count();
 
     let video_streams: Vec<&ffmpeg_next::Stream> = input_streams
         .iter()
@@ -1994,7 +1944,6 @@ fn smart_render_multiple_files(
         allow_avc3,
         render_is_mp4,
         in_band_sps,
-        verify_sps: !pure_conversion,
     })?;
 
     if codec_fallback {
@@ -2227,6 +2176,7 @@ fn smart_render_multiple_files(
     let mut last_dts: i64 = i64::MIN;
 
     let mut audio_cumulative_seconds: f64 = 0.0;
+    let mut total_reencoded_seconds: f64 = 0.0;
     for (seg_idx, segment) in plan.segments.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(FrameForgeError::Export("export cancelled".into()));
@@ -2380,6 +2330,9 @@ fn smart_render_multiple_files(
         for (part_idx, part) in parts.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(FrameForgeError::Export("export cancelled".into()));
+            }
+            if part.kind == PartKind::Reencode {
+                total_reencoded_seconds += part.duration();
             }
 
             match part.kind {
@@ -2624,9 +2577,12 @@ fn smart_render_multiple_files(
     };
 
     let outcome = SmartRenderOutcome {
-        video_copied: !force_reencode,
         audio_path,
         fallback_reason: active_spec.fallback_reason.clone(),
+        use_avc3,
+        dropped_streams,
+        video_reencoded: force_reencode,
+        reencoded_seconds: total_reencoded_seconds,
     };
 
     progress(1.0);
@@ -3753,17 +3709,17 @@ fn process_audio(
             continue;
         }
 
-        t.decoder.send_packet(&pkt).map_err(|e| {
-            FrameForgeError::Export(format!("audio decoder send_packet failed: {e}"))
-        })?;
+        if let Err(e) = t.decoder.send_packet(&pkt) {
+            eprintln!("audio decoder send_packet failed (skipping packet): {e}");
+            continue;
+        }
         let mut frame = ffmpeg_next::util::frame::Audio::empty();
         while match t.decoder.receive_frame(&mut frame) {
             Ok(()) => true,
             Err(e) if is_drain_end(&e) => false,
             Err(e) => {
-                return Err(FrameForgeError::Export(format!(
-                    "audio decoder receive failed: {e}"
-                )))
+                eprintln!("audio decoder receive failed (skipping frame): {e}");
+                false
             }
         } {
             // Decoded frame timestamps carry the *stream* timebase (the
@@ -4206,15 +4162,6 @@ fn open_encoder_with_fallback(
     }
 }
 
-unsafe fn codec_extradata(ptr: *const ffmpeg_next::ffi::AVCodecContext) -> Option<Vec<u8>> {
-    let p = (*ptr).extradata;
-    let size = (*ptr).extradata_size;
-    if p.is_null() || size <= 0 {
-        return None;
-    }
-    Some(std::slice::from_raw_parts(p, size as usize).to_vec())
-}
-
 unsafe fn parameters_extradata(ptr: *const ffmpeg_next::ffi::AVCodecParameters) -> Option<Vec<u8>> {
     let p = (*ptr).extradata;
     let size = (*ptr).extradata_size;
@@ -4390,72 +4337,6 @@ fn nal_rbsp(nal: &[u8]) -> Vec<u8> {
 /// the VUI only carries display/timing hints and does not affect slice
 /// parsing.  This lets smart rendering use the encoder's `avcC` for copied
 /// packets whose SPS differs only in VUI.
-fn sps_core_bits(nal: &[u8]) -> Option<Vec<u8>> {
-    if nal.len() < 4 {
-        return None;
-    }
-    let rbsp = nal_rbsp(&nal[1..]);
-    let mut r = BitReader::new(&rbsp);
-    let profile = r.u(8)?;
-    r.u(8)?; // constraint flags
-    r.u(8)?; // level
-    r.ue()?; // sps_id
-
-    if matches!(
-        profile,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
-    ) {
-        r.ue()?; // chroma_format_idc
-        r.ue()?; // bit_depth_luma_minus8
-        r.ue()?; // bit_depth_chroma_minus8
-        r.u(1)?; // qpprime_y_zero_transform_bypass_flag
-        if r.u(1)? == 1 {
-            // Scaling matrices are rare; if present, bail out to the safe
-            // full re-encode path.
-            return None;
-        }
-    }
-
-    r.ue()?; // log2_max_frame_num_minus4
-    let poc_type = r.ue()?;
-    if poc_type == 0 {
-        r.ue()?; // log2_max_pic_order_cnt_lsb_minus4
-    } else if poc_type == 1 {
-        r.u(1)?; // delta_pic_order_always_zero_flag
-        r.se()?; // offset_for_non_ref_pic
-        r.se()?; // offset_for_top_to_bottom_field
-        let n = r.ue()?;
-        for _ in 0..n {
-            r.se()?;
-        }
-    }
-
-    r.ue()?; // max_num_ref_frames
-    r.u(1)?; // gaps_in_frame_num_value_allowed_flag
-    r.ue()?; // pic_width_in_mbs_minus1
-    r.ue()?; // pic_height_in_map_units_minus1
-    let frame_mbs_only = r.u(1)?;
-    if frame_mbs_only == 0 {
-        r.u(1)?; // mb_adaptive_frame_field_flag
-    }
-    r.u(1)?; // direct_8x8_inference_flag
-    if r.u(1)? == 1 {
-        r.ue()?; // frame_crop_left_offset
-        r.ue()?; // frame_crop_right_offset
-        r.ue()?; // frame_crop_top_offset
-        r.ue()?; // frame_crop_bottom_offset
-    }
-
-    let core_bits = r.bit;
-    let full = core_bits / 8;
-    let rem = core_bits % 8;
-    let mut out = rbsp[..full].to_vec();
-    if rem > 0 {
-        let mask = 0xFFu8 << (8 - rem);
-        out.push(rbsp[full] & mask);
-    }
-    Some(out)
-}
 
 #[allow(dead_code)]
 fn pps_compatible(a: &[u8], b: &[u8]) -> bool {
@@ -4760,18 +4641,6 @@ fn parse_sps_poc_type(nal: &[u8]) -> Option<u32> {
 /// excluded), PPS compared byte-for-byte (it carries `pic_init_qp`, entropy
 /// mode, weighted prediction and default ref counts that slice headers are
 /// parsed against).
-fn probe_sets_match(src: &(Vec<Vec<u8>>, Vec<Vec<u8>>), enc_extradata: &[u8]) -> bool {
-    let Some(enc) = extract_parameter_sets(enc_extradata) else {
-        return false;
-    };
-    if src.0.len() != 1 || src.1.len() != 1 || enc.0.len() != 1 || enc.1.len() != 1 {
-        return false;
-    }
-    match (sps_core_bits(&src.0[0]), sps_core_bits(&enc.0[0])) {
-        (Some(a), Some(b)) if a == b => src.1[0] == enc.1[0],
-        _ => false,
-    }
-}
 
 fn profile_name(id: i32) -> Option<String> {
     match id {

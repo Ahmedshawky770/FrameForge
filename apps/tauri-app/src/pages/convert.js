@@ -58,7 +58,7 @@ export function renderConvertList() {
            const baseDir = convertOutputDir || srcDir || '.';
            const safeBase = ctx.sanitizeSegmentName(val || 'output.mp4') || 'output.mp4';
            const safeName = /\.mp4$/i.test(safeBase) ? safeBase : safeBase + '.mp4';
-           const outPath = (String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName).toLowerCase();
+           const outPath = String(baseDir).replace(/\\/g, '/').replace(/\/$/, '') + '/' + safeName;
            const outPathEl = div?.querySelector('.convert-outpath');
            if (outPathEl) {
              outPathEl.textContent = outPath;

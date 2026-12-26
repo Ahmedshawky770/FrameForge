@@ -141,8 +141,10 @@ pub struct TsToMp4Report {
     pub duration_sec: f64,
     pub elapsed_sec: f64,
     /// Megabytes per second.
-    pub speed_mbps: f64,
+    pub speed_mb_s: f64,
     pub speed_x: f64,
+    /// Seconds of video that were re-encoded (boundary parts only in smart mode).
+    pub reencoded_seconds: f64,
     /// Whether source and destination are on the same device.
     pub same_device: bool,
     /// Whether +faststart (moov at front) was applied.
