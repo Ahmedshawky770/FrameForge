@@ -3677,6 +3677,9 @@ fn process_audio(
         t.decoder.flush();
     }
 
+    let segment_output_bases: Vec<i64> =
+        audio_transcoders.iter().map(|t| t.as_ref().map(|x| x.next_pts).unwrap_or(0)).collect();
+
     if audio_transcoders.iter().all(Option::is_none) {
         return Ok(());
     }
@@ -3711,6 +3714,14 @@ fn process_audio(
 
         if let Err(e) = t.decoder.send_packet(&pkt) {
             eprintln!("audio decoder send_packet failed (skipping packet): {e}");
+            let dur_sec = pkt.duration() as f64 * tb_sec;
+            let src_rate = t.decoder.rate() as f64;
+            let src_samples = if dur_sec > 0.0 && src_rate > 0.0 {
+                (dur_sec * src_rate).round() as i64
+            } else {
+                0
+            };
+            t.source_pts += src_samples;
             continue;
         }
         let mut frame = ffmpeg_next::util::frame::Audio::empty();
@@ -3789,6 +3800,16 @@ fn process_audio(
                 }
             }
 
+            // Align this frame to its presentation time: fill mid-stream gaps
+            // (missing/invalid audio) with silence to keep A/V in sync.
+            let out_rate = t.time_base.1 as f64;
+            let base = segment_output_bases.get(ist_index).copied().unwrap_or(t.next_pts);
+            let desired = base + ((frame_seconds - seg_start) * out_rate).round() as i64;
+            let gap = desired - t.next_pts;
+            if gap > 0 {
+                write_audio_silence(t, octx, gap as usize)?;
+            }
+
             // One continuous sample counter across the whole output.
             if let Some(resampler) = t.resampler.as_mut() {
                 let mut out_frame = ffmpeg_next::util::frame::Audio::empty();
@@ -3821,6 +3842,19 @@ fn process_audio(
             } else {
                 let seg_end_samples = ((seg_end - seg_start) * t.time_base.1 as f64).round() as i64;
                 enqueue_audio_frame(t, octx, &mut frame, seg_end_samples)?;
+            }
+        }
+    }
+
+    // Pad tail to segment end so audio duration matches video duration.
+    for (ist_index, t) in audio_transcoders.iter_mut().enumerate() {
+        if let Some(t) = t.as_mut() {
+            let out_rate = t.time_base.1 as f64;
+            let base = segment_output_bases.get(ist_index).copied().unwrap_or(t.next_pts);
+            let desired = base + ((seg_end - seg_start) * out_rate).round() as i64;
+            let gap = desired - t.next_pts;
+            if gap > 0 {
+                write_audio_silence(t, octx, gap as usize)?;
             }
         }
     }
