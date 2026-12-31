@@ -480,7 +480,7 @@ mod tests {
             assert!(s.cancel.is_cancelled());
         }
         {
-            let mut s = state.lock().unwrap();
+            let s = state.lock().unwrap();
             s.progress.store(0.7f32.to_bits(), Ordering::Relaxed);
         }
         let guard = ExportState::begin_export(&state).expect("export should start");

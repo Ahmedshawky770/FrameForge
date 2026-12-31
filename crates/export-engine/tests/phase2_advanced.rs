@@ -5,18 +5,18 @@ use frameforge_core_types::{
     Timestamp, Track, TrackKind,
 };
 use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
-use std::path::PathBuf;
+use std::path::Path;
 
 fn ts(s: f64) -> Timestamp {
     Timestamp::from_seconds(s, Timebase::new(1, 1_000_000))
 }
 
-fn make_edl(src: &PathBuf, dur: f64, dst: &PathBuf) -> Edl {
+fn make_edl(src: &Path, dur: f64, dst: &Path) -> Edl {
     Edl {
         version: 1,
         clips: vec![Clip {
             id: SourceId(1),
-            path: src.clone(),
+            path: src.to_path_buf(),
             segments: vec![Segment {
                 range: TimeRange::new(ts(0.0), ts(dur)),
                 source_id: SourceId(1),
@@ -45,7 +45,7 @@ fn make_edl(src: &PathBuf, dur: f64, dst: &PathBuf) -> Edl {
             fps_den: None,
             audio_sample_rate: None,
             audio_channels: None,
-            destination: dst.clone(),
+            destination: dst.to_path_buf(),
         },
     }
 }

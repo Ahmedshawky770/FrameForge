@@ -54,12 +54,9 @@ fn gen_av_source(path: &Path, duration_secs: f64) -> std::io::Result<()> {
         ])
         .arg(path)
         .status()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
     if !status.success() {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "ffmpeg failed to generate source",
-        ))
+        Err(std::io::Error::other("ffmpeg failed to generate source"))
     } else {
         Ok(())
     }

@@ -262,6 +262,7 @@ fn gen_ts_annexb(path: &Path, frames: usize) -> Result<(), Box<dyn std::error::E
 }
 
 /// Build an EDL for stream-copy export of a single source range.
+#[allow(clippy::type_complexity)]
 fn make_edl_streamcopy(src: &Path, start: f64, end: f64) -> Edl {
     let tb = frameforge_core_types::Timebase::new(1, 1_000_000);
     let ts = |s: f64| frameforge_core_types::Timestamp::from_seconds(s, tb);
@@ -270,8 +271,7 @@ fn make_edl_streamcopy(src: &Path, start: f64, end: f64) -> Edl {
         source_id: SourceId(1),
     }];
 
-    let mut video_items = Vec::new();
-    video_items.push(TimelineItem {
+    let video_items = vec![TimelineItem {
         id: ItemId::default(),
         source_id: SourceId(1),
         name: "clip".into(),
@@ -285,7 +285,7 @@ fn make_edl_streamcopy(src: &Path, start: f64, end: f64) -> Edl {
         opacity: 1.0,
         enabled: true,
         locked: false,
-    });
+    }];
 
     Edl {
         version: 1,
@@ -552,6 +552,7 @@ fn all_samples_nonzero(path: &Path) -> bool {
 
 /// Run one scenario: build source, export via SmartRenderExecutor to .mp4,
 /// validate output. Returns (test_name, pass, diagnostic_message).
+#[allow(clippy::type_complexity)]
 fn run_scenario(
     name: &str,
     gen_src: Box<dyn Fn(&Path) -> Result<(), Box<dyn std::error::Error>>>,

@@ -6,7 +6,6 @@ use frameforge_core_types::{
     TrackKind,
 };
 use frameforge_export_engine::{ExportExecutor, SmartRenderExecutor};
-use frameforge_media_probe;
 
 fn generate_ts(path: &std::path::Path) {
     fixtures::gen_ts_video(path, 150, 30, 0.0).expect("gen_ts_video");

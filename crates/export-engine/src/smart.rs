@@ -997,14 +997,8 @@ impl ExportExecutor for SmartRenderExecutor {
                 .as_ref()
                 .map(|o| o.audio_path.clone())
                 .unwrap_or_else(|| "re-encode".into());
-            let use_avc3_report = outcome
-                .as_ref()
-                .map(|o| o.use_avc3)
-                .unwrap_or(false);
-            let reencoded_seconds = outcome
-                .as_ref()
-                .map(|o| o.reencoded_seconds)
-                .unwrap_or(0.0);
+            let use_avc3_report = outcome.as_ref().map(|o| o.use_avc3).unwrap_or(false);
+            let reencoded_seconds = outcome.as_ref().map(|o| o.reencoded_seconds).unwrap_or(0.0);
             let container_warning = if mode == "smart-copy"
                 && use_avc3_report
                 && self
@@ -3677,8 +3671,10 @@ fn process_audio(
         t.decoder.flush();
     }
 
-    let segment_output_bases: Vec<i64> =
-        audio_transcoders.iter().map(|t| t.as_ref().map(|x| x.next_pts).unwrap_or(0)).collect();
+    let segment_output_bases: Vec<i64> = audio_transcoders
+        .iter()
+        .map(|t| t.as_ref().map(|x| x.next_pts).unwrap_or(0))
+        .collect();
 
     if audio_transcoders.iter().all(Option::is_none) {
         return Ok(());
@@ -3803,7 +3799,10 @@ fn process_audio(
             // Align this frame to its presentation time: fill mid-stream gaps
             // (missing/invalid audio) with silence to keep A/V in sync.
             let out_rate = t.time_base.1 as f64;
-            let base = segment_output_bases.get(ist_index).copied().unwrap_or(t.next_pts);
+            let base = segment_output_bases
+                .get(ist_index)
+                .copied()
+                .unwrap_or(t.next_pts);
             let desired = base + ((frame_seconds - seg_start) * out_rate).round() as i64;
             let gap = desired - t.next_pts;
             if gap > 0 {
@@ -3850,7 +3849,10 @@ fn process_audio(
     for (ist_index, t) in audio_transcoders.iter_mut().enumerate() {
         if let Some(t) = t.as_mut() {
             let out_rate = t.time_base.1 as f64;
-            let base = segment_output_bases.get(ist_index).copied().unwrap_or(t.next_pts);
+            let base = segment_output_bases
+                .get(ist_index)
+                .copied()
+                .unwrap_or(t.next_pts);
             let desired = base + ((seg_end - seg_start) * out_rate).round() as i64;
             let gap = desired - t.next_pts;
             if gap > 0 {
@@ -4371,7 +4373,6 @@ fn nal_rbsp(nal: &[u8]) -> Vec<u8> {
 /// the VUI only carries display/timing hints and does not affect slice
 /// parsing.  This lets smart rendering use the encoder's `avcC` for copied
 /// packets whose SPS differs only in VUI.
-
 #[allow(dead_code)]
 fn pps_compatible(a: &[u8], b: &[u8]) -> bool {
     fn parse(nal: &[u8]) -> Option<(u32, u32, u32)> {
@@ -4669,13 +4670,6 @@ fn parse_sps_poc_type(nal: &[u8]) -> Option<u32> {
     r.ue() // pic_order_cnt_type
 }
 
-/// True when a probe encoder's extradata replicates the source parameter
-/// sets exactly enough for copied and boundary slices to share one avc1
-/// configuration record: SPS compared on decode-relevant core bits (VUI
-/// excluded), PPS compared byte-for-byte (it carries `pic_init_qp`, entropy
-/// mode, weighted prediction and default ref counts that slice headers are
-/// parsed against).
-
 fn profile_name(id: i32) -> Option<String> {
     match id {
         66 | 578 => Some("baseline".into()),
@@ -4691,6 +4685,52 @@ fn profile_name(id: i32) -> Option<String> {
 fn pixel_format_name(p: ffmpeg_next::format::Pixel) -> String {
     format!("{:?}", p).to_lowercase()
 }
+
+/// Alias for the TS→MP4 conversion mode of the smart render executor.
+/// Remux `input` to `output` applying +faststart (moov at front). In-process.
+pub fn apply_faststart(input: &Path, output: &Path) -> Result<()> {
+    let mut ictx = format::input(input)
+        .map_err(|e| FrameForgeError::Export(format!("faststart: open input failed: {e}")))?;
+    let mut octx = format::output_as(output, "mp4")
+        .map_err(|e| FrameForgeError::Export(format!("faststart: create output failed: {e}")))?;
+    // Map streams.
+    let input_streams: Vec<ffmpeg_next::Stream> = ictx.streams().collect();
+    let mut stream_map: Vec<i32> = vec![-1; input_streams.len()];
+    let mut out_idx = 0i32;
+    for (i, ist) in input_streams.iter().enumerate() {
+        let medium = ist.parameters().medium();
+        if medium != media::Type::Video && medium != media::Type::Audio {
+            continue;
+        }
+        stream_map[i] = out_idx;
+        out_idx += 1;
+        let mut ost = octx
+            .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
+            .map_err(|e| FrameForgeError::Export(format!("faststart: add_stream failed: {e}")))?;
+        ost.set_parameters(ist.parameters());
+        ost.set_time_base(ist.time_base());
+    }
+    let mut opts = Dictionary::new();
+    opts.set("movflags", "+faststart");
+    octx.write_header_with(opts)
+        .map_err(|e| FrameForgeError::Export(format!("faststart: write_header failed: {e}")))?;
+    for (stream, mut pkt) in ictx.packets() {
+        let idx = stream.index();
+        if idx >= stream_map.len() || stream_map[idx] < 0 {
+            continue;
+        }
+        let ost_i = stream_map[idx] as usize;
+        pkt.set_stream(ost_i);
+        pkt.write_interleaved(&mut octx)
+            .map_err(|e| FrameForgeError::Export(format!("faststart: write failed: {e}")))?;
+    }
+    octx.write_trailer()
+        .map_err(|e| FrameForgeError::Export(format!("faststart: trailer failed: {e}")))?;
+    Ok(())
+}
+
+pub type TsToMp4Executor = SmartRenderExecutor;
+pub type ConvertTsToMp4Executor = SmartRenderExecutor;
 
 #[cfg(test)]
 mod tests {
@@ -5164,8 +5204,6 @@ mod tests {
     #[test]
     fn extract_sps_pps_nals_avcc() {
         // avcC with 1 sps (len 3) + 1 pps (len 2)
-        let mut avcc = vec![1u8, 0x42, 0, 0x1e, 0xff, 1]; // version/profile/compat/level + num_sps count in low 5 bits? Actually extradata[5]=num_sps
-                                                          // extradata[5] should be 0xE1? Let's build manually: bytes: 0 version, profile, compat, level, length_size-1=3 (0xff), num_sps=1 (0x01? low 5 bits). Use 0x01.
         let mut v = vec![1u8, 0x42, 0x00, 0x1e, 0xff, 0x01];
         v.extend_from_slice(&[0, 3, 7, 1, 2]);
         v.push(1);
@@ -5176,49 +5214,3 @@ mod tests {
         assert_eq!(nals[1][0] & 0x1f, 8);
     }
 }
-
-/// Alias for the TS→MP4 conversion mode of the smart render executor.
-/// Remux `input` to `output` applying +faststart (moov at front). In-process.
-pub fn apply_faststart(input: &Path, output: &Path) -> Result<()> {
-    let mut ictx = format::input(input)
-        .map_err(|e| FrameForgeError::Export(format!("faststart: open input failed: {e}")))?;
-    let mut octx = format::output_as(output, "mp4")
-        .map_err(|e| FrameForgeError::Export(format!("faststart: create output failed: {e}")))?;
-    // Map streams.
-    let input_streams: Vec<ffmpeg_next::Stream> = ictx.streams().collect();
-    let mut stream_map: Vec<i32> = vec![-1; input_streams.len()];
-    let mut out_idx = 0i32;
-    for (i, ist) in input_streams.iter().enumerate() {
-        let medium = ist.parameters().medium();
-        if medium != media::Type::Video && medium != media::Type::Audio {
-            continue;
-        }
-        stream_map[i] = out_idx;
-        out_idx += 1;
-        let mut ost = octx
-            .add_stream(ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::None))
-            .map_err(|e| FrameForgeError::Export(format!("faststart: add_stream failed: {e}")))?;
-        ost.set_parameters(ist.parameters());
-        ost.set_time_base(ist.time_base());
-    }
-    let mut opts = Dictionary::new();
-    opts.set("movflags", "+faststart");
-    octx.write_header_with(opts)
-        .map_err(|e| FrameForgeError::Export(format!("faststart: write_header failed: {e}")))?;
-    for (stream, mut pkt) in ictx.packets() {
-        let idx = stream.index();
-        if idx >= stream_map.len() || stream_map[idx] < 0 {
-            continue;
-        }
-        let ost_i = stream_map[idx] as usize;
-        pkt.set_stream(ost_i);
-        pkt.write_interleaved(&mut octx)
-            .map_err(|e| FrameForgeError::Export(format!("faststart: write failed: {e}")))?;
-    }
-    octx.write_trailer()
-        .map_err(|e| FrameForgeError::Export(format!("faststart: trailer failed: {e}")))?;
-    Ok(())
-}
-
-pub type TsToMp4Executor = SmartRenderExecutor;
-pub type ConvertTsToMp4Executor = SmartRenderExecutor;

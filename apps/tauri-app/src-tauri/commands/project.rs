@@ -1431,7 +1431,9 @@ pub async fn project_export_delete_ranges(
                     match fallback.run(&plan, &progress, &cancel_token) {
                         Ok(()) => Ok(()),
                         Err(e2) => {
-                            eprintln!("full re-encode fallback failed ({e2}); trying plain re-encode");
+                            eprintln!(
+                                "full re-encode fallback failed ({e2}); trying plain re-encode"
+                            );
                             clear_last_encoder_report();
                             let mut plain = frameforge_export_engine::ReencodeExecutor::new(
                                 clips,
@@ -1948,67 +1950,6 @@ mod tests {
                 .is_some_and(|n| n.to_string_lossy().starts_with(".tmp.")),
             "temp files stay hidden: {a:?}"
         );
-    }
-
-    // ========================================================================
-    // Ad Detection Commands
-    // ========================================================================
-
-    #[derive(Debug, Deserialize, Serialize)]
-    pub struct AdDetectConfig {
-        pub min_ad_duration_sec: f64,
-        pub max_ad_duration_sec: f64,
-        pub periodicity_sec: f64,
-        pub periodicity_tolerance_sec: f64,
-        pub min_cluster_size: usize,
-        pub max_cluster_size: usize,
-        pub black_threshold: u8,
-        pub scene_change_threshold: f64,
-        pub silence_rms_threshold: f64,
-        pub loudness_jump_threshold: f64,
-        pub weight_black: f32,
-        pub weight_scene: f32,
-        pub weight_silence: f32,
-        pub weight_loudness: f32,
-        pub weight_logo: f32,
-    }
-
-    impl Default for AdDetectConfig {
-        fn default() -> Self {
-            Self {
-                min_ad_duration_sec: 30.0,
-                max_ad_duration_sec: 480.0,
-                periodicity_sec: 1500.0,
-                periodicity_tolerance_sec: 600.0,
-                min_cluster_size: 2,
-                max_cluster_size: 4,
-                black_threshold: 22,
-                scene_change_threshold: 35.0,
-                silence_rms_threshold: 0.018,
-                loudness_jump_threshold: 0.05,
-                weight_black: 1.0,
-                weight_scene: 1.5,
-                weight_silence: 1.0,
-                weight_loudness: 2.0,
-                weight_logo: 3.0,
-            }
-        }
-    }
-
-    #[derive(Debug, Deserialize, Serialize)]
-    pub struct AdCandidate {
-        pub start_sec: f64,
-        pub end_sec: f64,
-        pub confidence: f32,
-        pub signals: Vec<String>,
-    }
-
-    #[derive(Debug, Deserialize, Serialize)]
-    pub struct AdDetectionResult {
-        pub candidates: Vec<AdCandidate>,
-        pub duration_sec: f64,
-        pub video_codec: String,
-        pub audio_codec: String,
     }
 
     #[tokio::test]

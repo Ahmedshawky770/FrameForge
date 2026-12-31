@@ -1,24 +1,23 @@
 //! Phase 2 tests (ignored). Run:
-//!   cargo test -p frameforge-export-engine --test phase2_large -- --ignored --nocapture
+//! cargo test -p frameforge-export-engine --test phase2_large -- --ignored --nocapture
 
 use frameforge_core_types::{
     Clip, Container, Edl, ExportMode, ExportSettings, Segment, SourceId, TimeRange, Timebase,
     Timestamp, Track, TrackKind,
 };
 use frameforge_export_engine::{CancelToken, ExportExecutor, SmartRenderExecutor};
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
 
 fn ts(s: f64) -> Timestamp {
     Timestamp::from_seconds(s, Timebase::new(1, 1_000_000))
 }
 
-fn make_edl(src: &PathBuf, dur: f64) -> Edl {
+fn make_edl(src: &Path, dur: f64) -> Edl {
     Edl {
         version: 1,
         clips: vec![Clip {
             id: SourceId(1),
-            path: src.clone(),
+            path: src.to_path_buf(),
             segments: vec![Segment {
                 range: TimeRange::new(ts(0.0), ts(dur)),
                 source_id: SourceId(1),
@@ -135,7 +134,7 @@ fn phase2_no_leftover_temp_on_failure() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.ts");
-    let out = dir.join("out.mp4");
+    let _out = dir.join("out.mp4");
     let _ = std::process::Command::new("ffmpeg")
         .args([
             "-y",

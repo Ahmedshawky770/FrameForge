@@ -588,8 +588,8 @@ pub fn gen_av_second_tones(path: &Path, seconds: usize) -> Result<(), Box<dyn st
     }
 
     // Audio: one tone per second, frequency = (second_index + 2) * 100 Hz.
-    let sample_rate = 48000;
-    let samples_per_second = sample_rate as u32;
+    let sample_rate: u32 = 48000;
+    let samples_per_second = sample_rate;
     let frame_size = 1024;
     let mut sample_pts: i64 = 0;
     for sec in 0..seconds {
@@ -659,8 +659,7 @@ pub fn make_edl(path: &Path, start: f64, end: f64, mode: ExportMode) -> Edl {
         source_id: SourceId(1),
     }];
 
-    let mut video_items = Vec::new();
-    video_items.push(TimelineItem {
+    let video_items = vec![TimelineItem {
         id: ItemId::default(),
         source_id: SourceId(1),
         name: "clip".into(),
@@ -674,7 +673,7 @@ pub fn make_edl(path: &Path, start: f64, end: f64, mode: ExportMode) -> Edl {
         opacity: 1.0,
         enabled: true,
         locked: false,
-    });
+    }];
 
     Edl {
         version: 1,

@@ -554,17 +554,33 @@ pub fn plan_export(edl: &Edl) -> Result<ExportPlan> {
     let copy_compatible = report.lossless_possible;
     // Smart rendering only supports copying H.264 video; other codecs (HEVC,
     // AV1, ...) always re-encode. Do not advertise them as copy-compatible.
-    let source_is_h264 = edl.clips.iter().filter_map(|c| {
-        frameforge_media_probe::probe(&c.path).ok()
-    }).next().map(|p| {
-        p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video) && s.codec.eq_ignore_ascii_case("h264"))
-    }).unwrap_or(false);
+    let source_is_h264 = edl
+        .clips
+        .iter()
+        .filter_map(|c| frameforge_media_probe::probe(&c.path).ok())
+        .next()
+        .map(|p| {
+            p.streams.iter().any(|s| {
+                matches!(s.kind, frameforge_media_probe::StreamKind::Video)
+                    && s.codec.eq_ignore_ascii_case("h264")
+            })
+        })
+        .unwrap_or(false);
     // Also require every clip's video codec to be H.264.
     let all_h264 = edl.clips.iter().all(|c| {
-        frameforge_media_probe::probe(&c.path).ok().map(|p| {
-            p.streams.iter().any(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video) && s.codec.eq_ignore_ascii_case("h264"))
-                && p.streams.iter().filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video)).all(|s| s.codec.eq_ignore_ascii_case("h264"))
-        }).unwrap_or(false)
+        frameforge_media_probe::probe(&c.path)
+            .ok()
+            .map(|p| {
+                p.streams.iter().any(|s| {
+                    matches!(s.kind, frameforge_media_probe::StreamKind::Video)
+                        && s.codec.eq_ignore_ascii_case("h264")
+                }) && p
+                    .streams
+                    .iter()
+                    .filter(|s| matches!(s.kind, frameforge_media_probe::StreamKind::Video))
+                    .all(|s| s.codec.eq_ignore_ascii_case("h264"))
+            })
+            .unwrap_or(false)
     });
     let video_copy_compatible = video_report.lossless_possible && source_is_h264 && all_h264;
 
